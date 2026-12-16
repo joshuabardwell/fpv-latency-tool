@@ -6,7 +6,7 @@ from pyqtgraph.graphicsItems.ScatterPlotItem import Symbols
 
 from core.manual import EditTarget, ManualEdit
 from core.view_range import MIN_ZOOM_FRAMES
-from ui.brightness_graph import BrightnessGraphWidget
+from ui.brightness_graph import AUTO_MAX_LATENCY, BrightnessGraphWidget
 
 
 def make_graph(qtbot):
@@ -1107,6 +1107,148 @@ class TestManualEditingRendering:
         g = load_graph_with_ramps(qtbot)
         g.set_manual_edits([ManualEdit("display", "rising", 999, deleted=True)])
         assert list(g._sc_deleted.data["x"]) == []
+
+
+def _false_read_arrays():
+    """Source steps at 95. Display steps at 100 (+180, the real transition) and
+    again at 103 (+8, a false read). At Min DeltaBrightness 6 both display steps
+    are detected; at 9 and above only the real one is."""
+    orig = np.concatenate([np.full(95, 20.0), np.full(105, 200.0)])
+    disp = np.concatenate([np.full(100, 20.0), np.full(3, 200.0), np.full(97, 208.0)])
+    return orig, disp
+
+
+def _rising_pairs(g):
+    return [(p.orig_frame, p.disp_frame) for p in g.get_pairs_for("rising")]
+
+
+DELETED_FALSE_READ = [ManualEdit("display", "rising", 103, deleted=True)]
+
+
+class TestManualEditIdentity:
+    """An edit stays on its own transition while the anchors around it come and
+    go. Regression for a deletion on a false read moving onto the real
+    transition three frames away."""
+
+    def _reviewed(self, qtbot):
+        g = make_graph(qtbot)
+        g.set_data(*_false_read_arrays(), 0, delta=6.0)
+        assert g._rise_disp_frames == [100, 103]
+        g.set_manual_edits(DELETED_FALSE_READ)
+        assert _rising_pairs(g) == [(95, 100)]
+        return g
+
+    def test_raising_and_restoring_delta_keeps_the_edit_on_its_transition(self, qtbot):
+        g = self._reviewed(qtbot)
+        g.set_delta(9.0)
+        assert g.get_manual_edits() == DELETED_FALSE_READ  # dormant, not moved
+        assert _rising_pairs(g) == [(95, 100)]
+        g.set_delta(6.0)
+        assert g.get_manual_edits() == DELETED_FALSE_READ
+        assert _rising_pairs(g) == [(95, 100)]
+
+    def test_typing_a_delta_digit_by_digit_keeps_the_edit(self, qtbot):
+        """Typing 25 into the spinbox applies 2, then 25."""
+        g = self._reviewed(qtbot)
+        for delta in (2.0, 25.0, 6.0):
+            g.set_delta(delta)
+            assert g.get_manual_edits() == DELETED_FALSE_READ
+            assert _rising_pairs(g) == [(95, 100)]
+
+    def test_reloading_the_same_data_keeps_the_edit(self, qtbot):
+        g = self._reviewed(qtbot)
+        g.set_data(*_false_read_arrays(), 0, delta=6.0)
+        assert g.get_manual_edits() == DELETED_FALSE_READ
+        assert _rising_pairs(g) == [(95, 100)]
+
+    def test_no_rebound_signal_while_the_edit_stays_put(self, qtbot):
+        g = self._reviewed(qtbot)
+        seen = []
+        g.manual_edits_rebound.connect(seen.append)
+        g.set_delta(9.0)
+        g.set_delta(6.0)
+        assert seen == []
+
+    def test_clear_data_forgets_the_previous_anchors(self, qtbot):
+        """After clear_data nothing of the old clip's anchors is left to match
+        against, so the next data binds edits by proximity alone, as on a first
+        load: the dormant edit at 103 takes the only anchor within reach."""
+        g = self._reviewed(qtbot)
+        g.clear_data()
+        assert g._detected_anchors == {}
+        g.set_data(*_false_read_arrays(), 0, delta=9.0)
+        assert g.get_manual_edits() == [ManualEdit("display", "rising", 100, deleted=True)]
+
+
+class TestSinglePassSetData:
+    def test_set_data_runs_the_pipeline_once(self, qtbot):
+        g = make_graph(qtbot)
+        fired = []
+        g.pairs_updated.connect(lambda: fired.append(1))
+        g.set_data(*_false_read_arrays(), 0, delta=6.0, max_latency=AUTO_MAX_LATENCY)
+        assert len(fired) == 1
+
+    def test_given_delta_is_the_one_detected_with(self, qtbot):
+        g = make_graph(qtbot)
+        auto = g.set_data(*_false_read_arrays(), 0, delta=6.0)
+        assert g.get_delta() == 6.0
+        assert g._rise_disp_frames == [100, 103]
+        # The return value is still the auto delta, used or not.
+        assert auto == pytest.approx(18.8)
+        assert auto == BrightnessGraphWidget.auto_delta(*_false_read_arrays())
+
+    def test_default_delta_is_the_unrounded_auto_value(self, qtbot):
+        g = make_graph(qtbot)
+        g.set_data(*_false_read_arrays(), 0)
+        assert g.get_delta() == pytest.approx(18.8)
+
+    def test_delta_is_clamped_like_set_delta(self, qtbot):
+        g = make_graph(qtbot)
+        g.set_data(*_false_read_arrays(), 0, delta=0.0)
+        assert g.get_delta() == 1.0
+
+    def test_default_max_latency_keeps_the_current_cap(self, qtbot):
+        g = make_graph(qtbot)
+        g.set_max_latency(7)
+        g.set_data(*_false_read_arrays(), 0)
+        assert g.get_max_latency() == 7
+
+    def test_explicit_max_latency_is_applied_before_pairing(self, qtbot):
+        g = make_graph(qtbot)
+        g.set_data(*_false_read_arrays(), 0, delta=6.0, max_latency=3)
+        assert g.get_max_latency() == 3
+        assert _rising_pairs(g) == []  # 95 -> 100 is 5 frames, over the cap
+
+    def test_auto_max_latency_is_half_the_period_at_the_given_delta(self, qtbot):
+        """Three source steps 40 frames apart, the middle one only +8: at
+        delta 6 the period is 40 (cap 20), at delta 20 it is 80 (cap 40)."""
+        orig = np.concatenate([
+            np.full(20, 20.0), np.full(40, 120.0), np.full(40, 128.0), np.full(40, 228.0),
+        ])
+        disp = np.roll(orig, 2)
+        g = make_graph(qtbot)
+        g.set_data(orig, disp, 0, delta=6.0, max_latency=AUTO_MAX_LATENCY)
+        assert g.get_max_latency() == 20
+        g.set_data(orig, disp, 0, delta=20.0, max_latency=AUTO_MAX_LATENCY)
+        assert g.get_max_latency() == 40
+        # Auto is a one-pass request, not a standing mode.
+        g.set_delta(6.0)
+        assert g.get_max_latency() == 40
+
+    def test_auto_max_latency_is_measured_after_manual_deletions(self, qtbot):
+        orig = np.concatenate([
+            np.full(20, 20.0), np.full(40, 120.0), np.full(40, 128.0), np.full(40, 228.0),
+        ])
+        g = make_graph(qtbot)
+        g.set_manual_edits([ManualEdit("original", "rising", 60, deleted=True)])
+        g.set_data(orig, np.roll(orig, 2), 0, delta=6.0, max_latency=AUTO_MAX_LATENCY)
+        assert g._rise_orig_frames == [20, 100]
+        assert g.get_max_latency() == 40
+
+    def test_unknown_max_latency_mode_is_rejected(self, qtbot):
+        g = make_graph(qtbot)
+        with pytest.raises(ValueError):
+            g.set_data(*_false_read_arrays(), 0, max_latency="half")
 
 
 class TestManualEditingSelection:

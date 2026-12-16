@@ -17,6 +17,7 @@ from PyQt6.QtGui import QDragEnterEvent, QDropEvent
 from core.edges import (TransitionEdge, W_AMBIGUOUS_EDGE, W_LOW_SNR,
                         W_UNSTEADY_LEVEL)
 from core.latency import LatencyPair
+from core.manual import ManualEdit
 from core.roi import ROI
 from core.session import load_session, sidecar_path_for
 from tests.conftest import SYNTH_LATENCY, SYNTH_W, SYNTH_H
@@ -1652,3 +1653,121 @@ class TestEditPanelEdgeCases:
         qtbot.keyClick(loaded, Qt.Key.Key_Down, SHIFT)
         qtbot.keyClick(loaded, Qt.Key.Key_Up, SHIFT)
         assert loaded.brightness_graph.selection() is not None
+
+
+def _false_read_arrays():
+    """Source steps at 95. Display steps at 100 (+180, the real transition) and
+    again at 103 (+8, a false read). At Min DeltaBrightness 6 both display steps
+    are detected; at 9 and above, and at the auto value of 19, only the real
+    one is."""
+    orig = np.concatenate([np.full(95, 20.0), np.full(105, 200.0)])
+    disp = np.concatenate([np.full(100, 20.0), np.full(3, 200.0), np.full(97, 208.0)])
+    return orig, disp
+
+
+class TestManualEditStaysOnItsTransition:
+    """Regression: with a false read deleted three frames after a real display
+    transition, re-running the analysis or moving Min DeltaBrightness away and
+    back moved the deletion onto the real transition."""
+
+    DELETED = [ManualEdit("display", "rising", 103, deleted=True)]
+
+    def _reviewed(self, win):
+        win.delta_spin.setValue(6)
+        win._on_extract_finished(*_false_read_arrays(), 0)
+        g = win.brightness_graph
+        assert g._rise_disp_frames == [100, 103]
+        assert g.select_frame(103)
+        win._delete_selected()
+        assert win._manual_edits == self.DELETED
+        assert self._pairs(win) == [(95, 100)]
+        return g
+
+    @staticmethod
+    def _pairs(win):
+        return [
+            (p.orig_frame, p.disp_frame)
+            for p in win.brightness_graph.get_pairs_for("rising")
+        ]
+
+    def test_reanalysis_keeps_the_edit(self, loaded, qtbot):
+        g = self._reviewed(loaded)
+        loaded._on_extract_finished(*_false_read_arrays(), 0)
+        assert loaded._manual_edits == self.DELETED
+        assert g.get_manual_edits() == self.DELETED
+        assert self._pairs(loaded) == [(95, 100)]
+
+    def test_delta_away_and_back_keeps_the_edit(self, loaded, qtbot):
+        g = self._reviewed(loaded)
+        loaded.delta_spin.setValue(9)
+        assert self._pairs(loaded) == [(95, 100)]
+        loaded.delta_spin.setValue(6)
+        assert loaded._manual_edits == self.DELETED
+        assert g.get_manual_edits() == self.DELETED
+        assert self._pairs(loaded) == [(95, 100)]
+
+    def test_typing_a_delta_digit_by_digit_keeps_the_edit(self, loaded, qtbot):
+        self._reviewed(loaded)
+        for value in (2, 25, 6):
+            loaded.delta_spin.setValue(value)
+            assert loaded._manual_edits == self.DELETED
+        assert self._pairs(loaded) == [(95, 100)]
+
+    def test_opening_a_file_resets_the_previous_anchors(self, loaded, qtbot, synth_video):
+        self._reviewed(loaded)
+        loaded.set_sidecar_enabled(False)
+        loaded.open_file(synth_video)
+        assert loaded.brightness_graph._detected_anchors == {}
+        assert loaded._manual_edits == []
+
+
+class TestAnalysisIsOnePass:
+    def _count(self, win):
+        fired = []
+        win.brightness_graph.pairs_updated.connect(lambda: fired.append(1))
+        return fired
+
+    def test_pairs_updated_fires_once_per_analysis(self, loaded, qtbot):
+        loaded._results_polarity = "both"
+        fired = self._count(loaded)
+        loaded._on_extract_finished(*_multi_pair_arrays(), 0)
+        assert len(fired) == 1
+        assert loaded._rise_results_model.rowCount() == 3
+
+    def test_pairs_updated_fires_once_with_user_set_parameters(self, loaded, qtbot):
+        loaded.delta_spin.setValue(6)
+        loaded.max_latency_spin.setValue(12)
+        fired = self._count(loaded)
+        loaded._on_extract_finished(*_false_read_arrays(), 0)
+        assert len(fired) == 1
+        assert loaded.brightness_graph.get_delta() == 6.0
+        assert loaded.brightness_graph.get_max_latency() == 12
+        assert loaded.max_latency_spin.value() == 12
+
+    def test_auto_values_are_unchanged(self, loaded, qtbot):
+        """Auto delta is 10% of the range, rounded; auto max latency is half
+        the original period at that delta."""
+        orig, disp = _multi_pair_arrays()
+        loaded._on_extract_finished(orig, disp, 0)
+        g = loaded.brightness_graph
+        expected_delta = float(int(round(max(
+            5.0, 0.1 * (max(orig.max(), disp.max()) - min(orig.min(), disp.min()))))))
+        assert g.get_delta() == expected_delta
+        assert loaded.delta_spin.value() == int(expected_delta)
+        rises = g._rise_orig_frames
+        period = (rises[-1] - rises[0]) / (len(rises) - 1)
+        assert g.get_max_latency() == round(0.5 * period)
+        assert loaded.max_latency_spin.value() == g.get_max_latency()
+        assert loaded._delta_user_set is False
+        assert loaded._max_latency_user_set is False
+
+    def test_cli_values_outrank_user_set_ones_once(self, loaded, qtbot):
+        loaded.delta_spin.setValue(30)
+        loaded.max_latency_spin.setValue(12)
+        loaded._cli_args = SimpleNamespace(min_delta=6, max_latency=4)
+        loaded._on_extract_finished(*_false_read_arrays(), 0)
+        g = loaded.brightness_graph
+        assert (g.get_delta(), g.get_max_latency()) == (6.0, 4)
+        assert (loaded.delta_spin.value(), loaded.max_latency_spin.value()) == (6, 4)
+        assert loaded._cli_args.min_delta is None
+        assert loaded._cli_args.max_latency is None

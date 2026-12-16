@@ -102,6 +102,96 @@ def test_rebind_never_gives_one_anchor_to_two_edits():
     assert out[1].anchor_frame == 101  # unbound, left dormant
 
 
+# ---- continuity: with the previous pass's anchors, an edit follows ITS anchor
+
+
+def test_rebind_does_not_hop_onto_a_neighbouring_transition():
+    """Regression: a deletion on a false read at 103 moved onto the real
+    transition at 100 as soon as 103 stopped being detected, because 100 was
+    within the window. 100 was detected last pass too, so it is its own
+    predecessor and not available to the edit."""
+    edits = [ManualEdit("display", "rising", 103, deleted=True)]
+    out = rebind(edits, [100], [], "display", prev_rise_anchors={100, 103})
+    assert out == edits  # dormant at 103, untouched
+
+
+def test_rebind_dormant_edit_returns_to_its_own_anchor_not_the_neighbour():
+    edits = [ManualEdit("display", "rising", 103, deleted=True)]
+    dormant = rebind(edits, [100], [], "display", prev_rise_anchors={100, 103})
+    # Next pass: only 100 was detected last time; 103 is detected again.
+    revived = rebind(dormant, [100, 103], [], "display", prev_rise_anchors={100})
+    assert revived[0].anchor_frame == 103
+    assert delete_anchors(revived, [100, 103], [], "display") == ([100], [])
+
+
+def test_rebind_dormant_edit_cannot_take_an_anchor_its_predecessor_claims():
+    """The edit's transition (103) is still undetected; the unedited anchor at
+    100 is detected again a frame later. The edit must not take it even though
+    it is within the window."""
+    edits = [ManualEdit("display", "rising", 103, deleted=True)]
+    out = rebind(edits, [101], [], "display", prev_rise_anchors={100})
+    assert out[0].anchor_frame == 103
+
+
+def test_rebind_edit_follows_its_previous_anchor_when_it_shifts():
+    edits = [ManualEdit("display", "rising", 103, first_frame=102, full_frame=104)]
+    out = rebind(edits, [100, 105], [], "display", prev_rise_anchors={100, 103})
+    assert out[0].anchor_frame == 105
+    assert (out[0].first_frame, out[0].full_frame) == (102, 104)
+
+
+def test_rebind_tie_goes_to_the_previous_anchor_over_a_dormant_edit():
+    """Anchor 102 is two frames from the previously detected 100 and two from
+    the dormant edit at 104. The previously detected anchor wins."""
+    edits = [ManualEdit("display", "rising", 104, deleted=True)]
+    out = rebind(edits, [102], [], "display", prev_rise_anchors={100})
+    assert out[0].anchor_frame == 104
+
+
+def test_rebind_nearer_dormant_edit_beats_a_farther_previous_anchor():
+    edits = [ManualEdit("display", "rising", 103, deleted=True)]
+    out = rebind(edits, [103], [], "display", prev_rise_anchors={100})
+    assert out[0].anchor_frame == 103
+
+
+def test_rebind_tie_between_previous_anchors_goes_to_the_lower_frame():
+    edits = [
+        ManualEdit("display", "rising", 104, deleted=True),
+        ManualEdit("display", "rising", 100, deleted=True),
+    ]
+    out = rebind(edits, [102], [], "display", prev_rise_anchors={100, 104})
+    assert [e.anchor_frame for e in out] == [104, 102]
+    # Same result whichever order the edits were made in.
+    out = rebind(edits[::-1], [102], [], "display", prev_rise_anchors={100, 104})
+    assert [e.anchor_frame for e in out] == [102, 104]
+
+
+def test_rebind_previous_anchors_are_per_polarity():
+    """A previously detected FALLING anchor at 100 says nothing about rising
+    anchors, so the dormant rising edit binds by proximity as before."""
+    edits = [ManualEdit("display", "rising", 103, deleted=True)]
+    out = rebind(
+        edits, [100], [], "display",
+        prev_rise_anchors=set(), prev_fall_anchors={100},
+    )
+    assert out[0].anchor_frame == 100
+
+
+@pytest.mark.parametrize("prev", [None, set()])
+def test_rebind_without_previous_anchors_matches_by_proximity(prev):
+    """First pass after a clip is loaded: nothing to be continuous with."""
+    edits = [
+        ManualEdit("display", "rising", 104),
+        ManualEdit("display", "rising", 100),
+        ManualEdit("display", "falling", 50),
+    ]
+    out = rebind(
+        edits, [101, 105], [52], "display",
+        prev_rise_anchors=prev, prev_fall_anchors=prev,
+    )
+    assert [e.anchor_frame for e in out] == [105, 101, 52]
+
+
 def test_rebind_does_not_mix_polarities_or_rois():
     edits = [
         ManualEdit("display", "falling", 100),

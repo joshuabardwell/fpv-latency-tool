@@ -8,7 +8,7 @@ Transition detection:
   - Consecutive frames that all exceed the threshold are collapsed into one event
     at the frame of steepest change.
   - Delta is auto-computed on set_data() (10% of combined brightness range, min 5)
-    and can be overridden via set_delta().
+    unless set_data() is given one, and can be changed later via set_delta().
 
 Pairing:
   - Each Original transition is paired with the nearest following Display transition
@@ -32,7 +32,7 @@ from PyQt6.QtGui import QPainterPath
 
 from core.detection import apply_min_spacing, find_falling, find_rising
 from core.edges import DEFAULT_SIGMA_K, SignalQuality, TransitionEdge, characterize_signal
-from core.latency import LatencyPair, pair_transitions
+from core.latency import LatencyPair, default_max_latency_frames, pair_transitions
 from core.manual import (
     EditTarget,
     ManualEdit,
@@ -100,6 +100,11 @@ _PLAYHEAD_TRI_H_PX       = 7   # matches TimelineWidget's playhead triangle heig
 _PLAYHEAD_EDGE_MARGIN_PX = 2   # antialiasing safety gap above the ViewBox's
                                # rendered bottom edge (belt-and-braces on top of
                                # the structural anchor-at-base fix)
+
+
+# Passed as set_data(max_latency=...) to have the cap derived from the detected
+# original period instead of given.
+AUTO_MAX_LATENCY = "auto"
 
 
 def _make_playhead_symbol() -> QPainterPath:
@@ -350,12 +355,58 @@ class BrightnessGraphWidget(pg.PlotWidget):
         # A deleted transition has no edge and no anchor left downstream, so
         # this is what says whether one is genuinely deleted (draw the cross)
         # or merely dormant because detection no longer finds it at all.
+        # It is also the "previous pass" that rebind matches the next pass's
+        # anchors against, so it is kept until the next _redetect replaces it
+        # and emptied by clear_data.
         self._detected_anchors: dict[tuple[str, str], set[int]] = {}
+        # Set by set_data(max_latency=AUTO_MAX_LATENCY): the next _redetect
+        # derives the cap from the anchors it detects, before pairing.
+        self._max_latency_auto_pending: bool = False
 
     # ------------------------------------------------------------------ public
 
-    def set_data(self, orig: np.ndarray, disp: np.ndarray, in_point: int) -> float:
-        """Load brightness arrays and run detection. Returns the auto-computed delta."""
+    @staticmethod
+    def auto_delta(orig: np.ndarray, disp: np.ndarray) -> float:
+        """The Min DeltaBrightness used when none is given: 10% of the combined
+        brightness range of both traces, and at least 5."""
+        ymin = min(float(orig.min()), float(disp.min()))
+        ymax = max(float(orig.max()), float(disp.max()))
+        return max(5.0, 0.1 * (ymax - ymin))
+
+    def get_delta(self) -> float:
+        """The Min DeltaBrightness the last detection pass used."""
+        return self._delta
+
+    def get_max_latency(self) -> int:
+        """The Max Latency cap in frames the last pairing used (0 = no limit)."""
+        return self._max_latency
+
+    def set_data(
+        self,
+        orig: np.ndarray,
+        disp: np.ndarray,
+        in_point: int,
+        *,
+        delta: float | None = None,
+        max_latency: int | str | None = None,
+    ) -> float:
+        """Load brightness arrays and run the pipeline once. Returns the
+        auto-computed delta (`auto_delta(orig, disp)`), whether or not it was
+        the one used.
+
+        `delta`: the Min DeltaBrightness to detect with; None uses the auto
+        value, unrounded.
+
+        `max_latency`: the pairing cap in frames (0 = no limit); None keeps the
+        cap already set; AUTO_MAX_LATENCY derives it from the original signal's
+        period, measured on the anchors this same pass detects at `delta`
+        (after manual deletions), before pairing.
+
+        Both are parameters so that an analysis is a single pass with its final
+        settings. Detecting first at one delta and again at another would put a
+        transient set of anchors between the user's manual edits and the anchors
+        they belong to. `get_delta()` and `get_max_latency()` report the values
+        that were used."""
         self._in_point  = in_point
         self._n         = len(orig)
         self._orig_data = orig
@@ -374,7 +425,14 @@ class BrightnessGraphWidget(pg.PlotWidget):
 
         ymin = min(orig_min, disp_min)
         ymax = max(orig_max, disp_max)
-        self._delta = max(5.0, 0.1 * (ymax - ymin))
+        auto_delta = self.auto_delta(orig, disp)
+        self._delta = auto_delta if delta is None else max(1.0, delta)
+        if isinstance(max_latency, str):
+            if max_latency != AUTO_MAX_LATENCY:
+                raise ValueError(f"unknown max_latency mode: {max_latency!r}")
+            self._max_latency_auto_pending = True
+        elif max_latency is not None:
+            self._max_latency = max(0, max_latency)
         self._ydata_min = ymin
         self._ydata_max = ymax
         self.setYRange(ymin, ymax, padding=0.1)
@@ -393,7 +451,7 @@ class BrightnessGraphWidget(pg.PlotWidget):
 
         self._redetect()
         self.domain_changed.emit(self._range_lo, self._range_hi)
-        return self._delta
+        return auto_delta
 
     def set_delta(self, delta: float) -> None:
         self._delta = max(1.0, delta)
@@ -474,7 +532,10 @@ class BrightnessGraphWidget(pg.PlotWidget):
         # not to one extraction pass, so re-analyzing the same footage keeps the
         # user's review. MainWindow replaces it when a different file is opened.
         self._frame_to_markers = {}
+        # Also drops rebind's "previous pass": anchors from this data must not
+        # be matched against whatever is loaded next.
         self._detected_anchors = {}
+        self._max_latency_auto_pending = False
         for sc in (self._sc_rise_orig, self._sc_fall_orig,
                    self._sc_rise_disp, self._sc_fall_disp,
                    self._sc_mid_rise_orig, self._sc_mid_fall_orig,
@@ -983,6 +1044,9 @@ class BrightnessGraphWidget(pg.PlotWidget):
             [self._in_point + i for i in find_rising(self._disp_data,  self._delta)], sp)
         fall_disp = apply_min_spacing(
             [self._in_point + i for i in find_falling(self._disp_data, self._delta)], sp)
+        # The previous pass's anchors, before its deletions: what rebind uses to
+        # tell an anchor that moved from a different transition nearby.
+        prev = self._detected_anchors
         self._detected_anchors = {
             ("original", "rising"): set(rise_orig),
             ("original", "falling"): set(fall_orig),
@@ -996,8 +1060,16 @@ class BrightnessGraphWidget(pg.PlotWidget):
         # each transition's search window at the midpoints to its neighbouring
         # anchors, so a noise blip deleted any later than this would still be
         # truncating the window of the real transition beside it.
-        edits = rebind(self._manual_edits, rise_orig, fall_orig, "original")
-        edits = rebind(edits, rise_disp, fall_disp, "display")
+        edits = rebind(
+            self._manual_edits, rise_orig, fall_orig, "original",
+            prev_rise_anchors=prev.get(("original", "rising")),
+            prev_fall_anchors=prev.get(("original", "falling")),
+        )
+        edits = rebind(
+            edits, rise_disp, fall_disp, "display",
+            prev_rise_anchors=prev.get(("display", "rising")),
+            prev_fall_anchors=prev.get(("display", "falling")),
+        )
         if edits != self._manual_edits:
             self._manual_edits = edits
             # Before pairs_updated, so MainWindow's handlers never see a list
@@ -1008,6 +1080,12 @@ class BrightnessGraphWidget(pg.PlotWidget):
             edits, rise_orig, fall_orig, "original")
         self._rise_disp_frames, self._fall_disp_frames = delete_anchors(
             edits, rise_disp, fall_disp, "display")
+
+        if self._max_latency_auto_pending:
+            # Needs this pass's original anchors and must precede pairing.
+            self._max_latency_auto_pending = False
+            self._max_latency = default_max_latency_frames(
+                self.get_orig_period_frames("both"))
 
         # Characterize each located transition. Both polarities go in together:
         # each transition's search window is bounded by its neighbours of

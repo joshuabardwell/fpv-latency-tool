@@ -68,7 +68,12 @@ importable without a GUI. `ui/` depends on `core/`, never the other way around.
    frames extracted so far are delivered and the status line says so.
 4. **Detection** — `BrightnessGraphWidget.set_data` stores the arrays and runs
    `core.detection`: `np.diff` against a delta threshold, consecutive
-   over-threshold frames collapsed to the steepest step. Detection re-runs live
+   over-threshold frames collapsed to the steepest step. An analysis is one
+   pass: MainWindow settles Min ΔBrightness and Max Latency (CLI one-shot, then
+   user-set, then auto) and passes both to `set_data`, which emits
+   `pairs_updated` once. An auto Max Latency is requested with
+   `AUTO_MAX_LATENCY` and derived inside that pass, from the original anchors
+   detected at the final delta and before pairing. Detection re-runs live
    when the user changes Min ΔBrightness, Min Spacing, or Max Latency.
    `core.manual` then re-binds the user's edits onto the fresh anchors and
    removes the transitions they deleted, before characterization; their moved
@@ -514,12 +519,34 @@ until the false read is gone.
 Exclusions are positions in a list and have no identity across a redetect. Manual
 edits cannot work that way — a review pass is too much work to lose to a slider
 nudge — so `rebind` re-resolves each edit onto the current anchors before
-anything reads it, taking the nearest same-ROI same-polarity anchor within
-`REBIND_WINDOW_FRAMES`, one-to-one, nearest first with ties broken to the lower
-frame (so the result never depends on the order the user made the edits in). The
-edit's recorded `anchor_frame` is rewritten to whatever it bound to, so a series
-of small parameter changes *tracks* the transition instead of drifting out of the
-window.
+anything reads it. The edit's recorded `anchor_frame` is rewritten to whatever it
+bound to, so a series of small parameter changes *tracks* the transition instead
+of drifting out of the window.
+
+The match is by **continuity with the previous detection pass**, not by
+proximity alone. `rebind` receives the anchors the previous pass detected for the
+same ROI and polarity (the graph's `_detected_anchors`, taken before deletions so
+a deleted transition still counts as detected). The claimants for the new anchors
+are every previously detected anchor, edited or not, plus every edit whose
+`anchor_frame` was not among them (a dormant edit). Claimants take anchors
+one-to-one, nearest first, within `REBIND_WINDOW_FRAMES`. At equal distance a
+previously detected anchor outranks a dormant edit, then the lower anchor frame
+wins, then the lower claimant frame, so the result never depends on the order the
+user made the edits in. An edit on a previously detected anchor moves to whatever
+that anchor claimed; a dormant edit moves to what it claimed itself.
+
+Proximity alone was not enough. With a false read deleted at frame 103 and the
+real transition at 100, any pass that stopped detecting 103 left the edit as the
+only claimant for 100, three frames away and inside the window. The edit moved to
+100 and stayed there, so the real transition was deleted and the false read came
+back. Under continuity 100 is claimed by its own predecessor at distance 0 and
+the edit stays dormant at 103 until 103 is detected again.
+
+The previous-pass anchors are emptied by `clear_data`, which `open_file` calls
+before it loads the next clip's edits, so nothing carries from one clip to
+another. On the first pass after that there are no predecessors, every edit is a
+dormant claimant, and the match is by proximity. Re-running Analyze on the same
+clip does not clear them.
 
 Anchors do not move at all when Edge Sensitivity or Max Latency change — neither
 reaches `core/detection.py` — and move a frame or two under Min ΔBrightness or
@@ -649,7 +676,7 @@ A settings file is a convenience, and no convenience gets to stop a measurement
 tool from opening footage.
 
 A restored `min_delta` or `max_latency` sets the existing *user-set* flags, or
-the auto-computation at the end of extraction would overwrite the saved value.
+the auto-computation when extraction finishes would replace the saved value.
 
 The per-pair Exclude checkboxes are deliberately **not** persisted. They have no
 stable identity (see above), and giving them one is a separate redesign rather
