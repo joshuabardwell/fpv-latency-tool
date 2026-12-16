@@ -6,6 +6,8 @@ QThread.finished cleanup slot to clear MainWindow._extractor.
 """
 
 import argparse
+import json
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,7 +21,8 @@ from core.edges import (TransitionEdge, W_AMBIGUOUS_EDGE, W_LOW_SNR,
 from core.latency import LatencyPair
 from core.manual import ManualEdit
 from core.roi import ROI
-from core.session import load_session, sidecar_path_for
+from core.session import (SIDECAR_VERSION, backup_path_for, belongs_to,
+                          load_session, sidecar_path_for)
 from tests.conftest import SYNTH_LATENCY, SYNTH_W, SYNTH_H
 from ui.main_window import (COL_DISP_FIRST, COL_ORIG_FIRST, SUMMARY_METRICS,
                             WARNING_TEXT, MainWindow, _existing_file)
@@ -263,6 +266,10 @@ class TestMaxLatencyDefault:
         assert loaded.max_latency_spin.value() == 4
 
     def test_fresh_file_load_clears_user_set_flag(self, loaded, qtbot, synth_video):
+        # Without the settings file: reopening the same clip now saves the
+        # pending change first and restores it pinned, which is a different
+        # rule from the one under test here.
+        loaded.set_sidecar_enabled(False)
         analyze(loaded, qtbot)
         loaded.max_latency_spin.setValue(4)
         assert loaded._max_latency_user_set is True
@@ -1327,10 +1334,12 @@ def cli_args(**overrides):
 def _no_stale_sidecar(synth_video):
     """synth_video is session-scoped, so a sidecar written beside it would be
     restored into every later test that opens the clip."""
-    path = sidecar_path_for(synth_video)
-    path.unlink(missing_ok=True)
+    paths = (sidecar_path_for(synth_video), backup_path_for(synth_video))
+    for path in paths:
+        path.unlink(missing_ok=True)
     yield
-    path.unlink(missing_ok=True)
+    for path in paths:
+        path.unlink(missing_ok=True)
 
 
 def reviewed(win, qtbot):
@@ -1541,7 +1550,7 @@ class TestSidecar:
         state = load_session(loaded.reader.metadata.path)
         assert state is not None
         assert state.roi_original == (ROI_ORIG.x, ROI_ORIG.y, ROI_ORIG.width, ROI_ORIG.height)
-        assert state.min_delta == loaded.delta_spin.value()
+        assert state.min_spacing == loaded.spacing_spin.value()
 
     def test_manual_edits_are_written(self, loaded, qtbot):
         reviewed(loaded, qtbot)
@@ -1771,3 +1780,333 @@ class TestAnalysisIsOnePass:
         assert (loaded.delta_spin.value(), loaded.max_latency_spin.value()) == (6, 4)
         assert loaded._cli_args.min_delta is None
         assert loaded._cli_args.max_latency is None
+
+
+class TestOutOfRangeSettings:
+    """A value a spinbox cannot show must not be the one analysis runs at."""
+
+    def test_cli_values_past_the_spinbox_range_run_at_what_is_shown(self, loaded, qtbot):
+        """Regression: --min-delta 300 detected at 300 while the spinbox showed
+        255, and --max-latency 20000 paired at 20000 while it showed 9999; the
+        sidecar then saved the displayed values, so a reopen measured
+        differently from the session that wrote it."""
+        loaded.apply_cli_args(cli_args(min_delta=300, max_latency=20000))
+        text = loaded.status_label.text()
+        assert "--min-delta 300 is out of range and was clamped to 255" in text
+        assert "--max-latency 20000 is out of range and was clamped to 9999" in text
+
+        loaded._on_extract_finished(*_multi_pair_arrays(), 0)
+        g = loaded.brightness_graph
+        assert (g.get_delta(), g.get_max_latency()) == (255.0, 9999)
+        assert (loaded.delta_spin.value(), loaded.max_latency_spin.value()) == (255, 9999)
+
+    def test_a_raw_cli_namespace_is_clamped_at_analysis_too(self, loaded, qtbot):
+        loaded._cli_args = SimpleNamespace(min_delta=0, max_latency=-5)
+        loaded._on_extract_finished(*_multi_pair_arrays(), 0)
+        g = loaded.brightness_graph
+        assert (g.get_delta(), g.get_max_latency()) == (1.0, 0)
+        assert (loaded.delta_spin.value(), loaded.max_latency_spin.value()) == (1, 0)
+
+    @pytest.mark.parametrize("flag, value, shown, spin", [
+        ("min_delta", 300, "255", "delta_spin"),
+        ("min_delta", 0, "1", "delta_spin"),
+        ("min_spacing", 50000, "9999", "spacing_spin"),
+        ("edge_sigma", 99.0, "20.0", "edge_sigma_spin"),
+        ("max_latency", -3, "0", "max_latency_spin"),
+        ("fps", 50000.0, "20000.0", "fps_spin"),
+        ("fps", 0.0, "1.0", "fps_spin"),
+    ])
+    def test_each_clamped_flag_is_reported(self, loaded, flag, value, shown, spin):
+        loaded.apply_cli_args(cli_args(**{flag: value}))
+        name = flag.replace("_", "-")
+        assert (
+            f"--{name} {value} is out of range and was clamped to {shown}"
+            in loaded.status_label.text()
+        )
+        assert str(getattr(loaded, spin).value()) == shown
+
+    def test_a_clamped_saved_value_is_not_blamed_on_the_command_line(self, loaded):
+        loaded._apply_settings(cli_args(min_spacing=50000), source="sidecar")
+        text = loaded.status_label.text()
+        assert "the saved min-spacing 50000 is out of range and was clamped to 9999" in text
+        assert "--min-spacing" not in text
+
+    def test_in_range_values_produce_no_warning(self, loaded):
+        loaded.apply_cli_args(cli_args(
+            fps=239.76, min_delta=22, min_spacing=6, edge_sigma=2.5, max_latency=120))
+        assert "Warning" not in loaded.status_label.text()
+        assert "clamped" not in loaded.status_label.text()
+
+    def test_a_value_too_big_for_a_c_int_is_clamped_not_raised(self, loaded):
+        loaded.apply_cli_args(cli_args(min_delta=10**20, fps=float("inf")))
+        assert loaded.delta_spin.value() == 255
+        assert loaded.fps_spin.value() == 20000.0
+
+    def test_a_nan_fps_is_ignored_and_reported(self, loaded):
+        before = loaded.fps_spin.value()
+        loaded.apply_cli_args(cli_args(fps=float("nan")))
+        assert loaded.fps_spin.value() == before
+        assert "--fps nan is not a number" in loaded.status_label.text()
+
+
+def _pending(win) -> bool:
+    return win._sidecar_timer.isActive()
+
+
+class TestSidecarFlush:
+    """Saves are debounced 500 ms; the last change must not be lost when the
+    window closes or another clip is opened inside that window."""
+
+    def test_closing_writes_a_pending_save(self, loaded, qtbot, synth_video):
+        """Regression: closeEvent never flushed the debounce timer."""
+        analyze(loaded, qtbot)
+        loaded._save_sidecar()
+        loaded.spacing_spin.setValue(5)
+        assert _pending(loaded)
+        assert load_session(synth_video).min_spacing != 5
+        loaded.close()
+        assert load_session(synth_video).min_spacing == 5
+        assert not _pending(loaded)
+
+    def test_closing_with_nothing_pending_writes_nothing(self, loaded, qtbot, synth_video):
+        analyze(loaded, qtbot)
+        loaded._sidecar_timer.stop()
+        loaded.close()
+        assert not sidecar_path_for(synth_video).exists()
+
+    def test_opening_another_clip_saves_the_old_one_first(
+        self, loaded, qtbot, synth_video, tmp_path
+    ):
+        """Regression: open_file reset _analyzed_once for the new clip, so the
+        old clip's pending save was dropped when the timer fired."""
+        other = str(tmp_path / "other.mp4")
+        shutil.copyfile(synth_video, other)
+        reviewed(loaded, qtbot)
+        qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)
+        loaded.spacing_spin.setValue(2)
+        edits = list(loaded._manual_edits)
+        assert edits and _pending(loaded)
+        assert not sidecar_path_for(synth_video).exists()
+
+        loaded.open_file(other)
+
+        def check():
+            state = load_session(synth_video)
+            assert state is not None
+            assert state.min_spacing == 2
+            assert state.manual_edits == edits
+            # The old clip's state, not the cleared state of the teardown.
+            assert state.roi_original == (
+                ROI_ORIG.x, ROI_ORIG.y, ROI_ORIG.width, ROI_ORIG.height)
+            assert state.roi_display is not None
+            assert not sidecar_path_for(other).exists()
+
+        check()
+        assert not _pending(loaded)   # the teardown scheduled nothing
+        qtbot.wait(700)               # and nothing fires late either
+        check()
+
+    def test_reopening_the_same_clip_within_the_debounce_keeps_the_change(
+        self, loaded, qtbot, synth_video
+    ):
+        analyze(loaded, qtbot)
+        loaded.spacing_spin.setValue(3)
+        loaded.open_file(synth_video)
+        assert loaded.spacing_spin.value() == 3
+        assert loaded.frame_view.get_roi("original") == ROI_ORIG
+        qtbot.wait(700)
+        assert load_session(synth_video).roi_original is not None
+
+    def test_a_failed_open_leaves_the_pending_save_pending(self, loaded, qtbot, monkeypatch):
+        analyze(loaded, qtbot)
+        monkeypatch.setattr(
+            "ui.main_window.QMessageBox.warning", lambda *a, **k: None)
+        loaded.open_file("/nonexistent/nope.mp4")
+        assert _pending(loaded) and loaded._analyzed_once
+
+
+class TestAutoThresholdsStayAuto:
+    def test_auto_thresholds_are_saved_as_unset(self, loaded, qtbot, synth_video):
+        """Regression: an auto-computed Min Δ / Max Latency was saved as a
+        number, which a reopen restored as a user decision and pinned."""
+        analyze(loaded, qtbot)
+        loaded._save_sidecar()
+        state = load_session(synth_video)
+        assert state.min_delta is None and state.max_latency is None
+
+        loaded.open_file(synth_video)
+        assert loaded._delta_user_set is False
+        assert loaded._max_latency_user_set is False
+
+    def test_a_reopened_auto_session_recomputes_like_the_original(self, loaded, qtbot, synth_video):
+        analyze(loaded, qtbot)
+        loaded._save_sidecar()
+        loaded.open_file(synth_video)
+        # Different data on the second analysis: a pinned threshold would keep
+        # the first session's numbers.
+        orig, disp = _multi_pair_arrays()
+        loaded._on_extract_finished(orig * 0.5, disp * 0.5, 0)
+        g = loaded.brightness_graph
+        assert g.get_delta() == float(int(round(g.auto_delta(orig * 0.5, disp * 0.5))))
+        assert g.get_max_latency() == 6   # half the 12-frame period
+        assert loaded._delta_user_set is False
+
+    def test_user_set_thresholds_are_still_saved_and_restored_pinned(
+        self, loaded, qtbot, synth_video
+    ):
+        analyze(loaded, qtbot)
+        loaded.delta_spin.setValue(33)
+        loaded.max_latency_spin.setValue(4)
+        loaded._save_sidecar()
+        state = load_session(synth_video)
+        assert (state.min_delta, state.max_latency) == (33, 4)
+
+        loaded.open_file(synth_video)
+        assert loaded._delta_user_set and loaded._max_latency_user_set
+        analyze(loaded, qtbot)
+        assert (loaded.delta_spin.value(), loaded.max_latency_spin.value()) == (33, 4)
+
+    def test_cli_thresholds_are_saved_pinned(self, loaded, qtbot, synth_video):
+        loaded.apply_cli_args(cli_args(min_delta=41, max_latency=7))
+        analyze(loaded, qtbot)
+        loaded._save_sidecar()
+        state = load_session(synth_video)
+        assert (state.min_delta, state.max_latency) == (41, 7)
+
+    def test_a_sidecar_from_an_older_build_still_loads_pinned(self, loaded, synth_video):
+        """Older sidecars always carry numbers and no fingerprint; they keep
+        meaning what they meant."""
+        sidecar_path_for(synth_video).write_text(
+            json.dumps({"version": SIDECAR_VERSION, "min_delta": 20, "max_latency": 9}),
+            encoding="utf-8",
+        )
+        loaded.open_file(synth_video)
+        assert loaded._delta_user_set and loaded._max_latency_user_set
+        assert (loaded.delta_spin.value(), loaded.max_latency_spin.value()) == (20, 9)
+
+    def test_show_cli_still_prints_the_auto_values_in_effect(self, loaded, qtbot):
+        analyze(loaded, qtbot)
+        cmd = loaded._build_cli_command()
+        assert f"--min-delta {loaded.delta_spin.value()}" in cmd
+        assert f"--max-latency {loaded.max_latency_spin.value()}" in cmd
+
+
+def _rewrite_sidecar(video_path, **changes):
+    """Edit the saved JSON in place; `clip` changes merge into the fingerprint."""
+    path = sidecar_path_for(video_path)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["clip"].update(changes.pop("clip", {}))
+    raw.update(changes)
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    return path.read_text(encoding="utf-8")
+
+
+class TestSidecarBelongsToTheFootage:
+    def _saved_review(self, win, qtbot):
+        reviewed(win, qtbot)
+        qtbot.keyClick(win, Qt.Key.Key_Right, SHIFT)
+        win.spacing_spin.setValue(4)
+        # The debounce has fired: nothing is pending, so the open_file that
+        # follows has nothing to flush over the file the test is about to edit.
+        win._sidecar_timer.stop()
+        win._save_sidecar()
+        assert load_session(win.reader.metadata.path).manual_edits
+
+    def test_the_saved_fingerprint_matches_the_clip(self, loaded, qtbot, synth_video):
+        analyze(loaded, qtbot)
+        loaded._save_sidecar()
+        state = load_session(synth_video)
+        assert state.clip is not None
+        assert state.clip.size_bytes == Path(synth_video).stat().st_size
+        assert belongs_to(state, loaded._clip_fingerprint())
+
+    def test_a_sidecar_for_different_footage_is_not_restored(self, loaded, qtbot, synth_video):
+        """Regression: a different video with the same filename silently
+        inherited the old ROIs and frame-numbered manual edits."""
+        self._saved_review(loaded, qtbot)
+        foreign = _rewrite_sidecar(synth_video, clip={"size_bytes": 1}, min_spacing=77)
+
+        loaded.open_file(synth_video)
+        assert loaded._manual_edits == []
+        assert loaded.frame_view.get_roi("original") is None
+        assert loaded.frame_view.get_roi("display") is None
+        assert loaded.spacing_spin.value() != 77
+        assert loaded._delta_user_set is False
+        # Opening alone neither touches the file nor creates a backup.
+        assert sidecar_path_for(synth_video).read_text(encoding="utf-8") == foreign
+        assert not backup_path_for(synth_video).exists()
+
+        # show_frame(0) at the end of open_file overwrites the status line (a
+        # separate bug), so the message is asserted where it is produced.
+        loaded._load_sidecar()
+        text = loaded.status_label.text()
+        assert "different footage" in text and "Ignored synth.mp4.latency.json" in text
+
+    @pytest.mark.parametrize("clip", [
+        {"frame_count": 41}, {"width": 1920}, {"height": 1080}, {"size_bytes": 1},
+    ])
+    def test_each_fingerprint_value_is_checked(self, loaded, qtbot, synth_video, clip):
+        self._saved_review(loaded, qtbot)
+        _rewrite_sidecar(synth_video, clip=clip)
+        loaded.open_file(synth_video)
+        assert loaded._sidecar_is_foreign
+        assert loaded._manual_edits == []
+
+    def test_the_foreign_sidecar_is_moved_aside_before_the_first_save(
+        self, loaded, qtbot, synth_video
+    ):
+        self._saved_review(loaded, qtbot)
+        foreign = _rewrite_sidecar(synth_video, clip={"size_bytes": 1}, min_spacing=77)
+        backup_path_for(synth_video).write_text("an older backup", encoding="utf-8")
+
+        loaded.open_file(synth_video)
+        loaded.frame_view.set_roi("original", ROI_ORIG)
+        loaded.frame_view.set_roi("display", ROI_DISP)
+        analyze(loaded, qtbot)
+        loaded._save_sidecar()
+
+        assert backup_path_for(synth_video).read_text(encoding="utf-8") == foreign
+        state = load_session(synth_video)
+        assert belongs_to(state, loaded._clip_fingerprint())
+        assert state.min_spacing != 77 and state.manual_edits == []
+        assert loaded._sidecar_is_foreign is False
+
+        # Later saves belong to this footage and leave the backup alone.
+        loaded.spacing_spin.setValue(8)
+        loaded._save_sidecar()
+        assert backup_path_for(synth_video).read_text(encoding="utf-8") == foreign
+
+        loaded.open_file(synth_video)
+        assert loaded._sidecar_is_foreign is False
+        assert loaded.spacing_spin.value() == 8
+
+    def test_failing_to_move_it_aside_is_reported_and_overwrites_nothing(
+        self, loaded, qtbot, synth_video, monkeypatch
+    ):
+        self._saved_review(loaded, qtbot)
+        foreign = _rewrite_sidecar(synth_video, clip={"size_bytes": 1})
+        loaded.open_file(synth_video)
+        loaded.frame_view.set_roi("original", ROI_ORIG)
+        loaded.frame_view.set_roi("display", ROI_DISP)
+        analyze(loaded, qtbot)
+
+        def boom(*_args, **_kwargs):
+            raise OSError("read-only file system")
+
+        monkeypatch.setattr("ui.main_window.set_aside_session", boom)
+        loaded._save_sidecar()
+        assert "Could not save settings" in loaded.status_label.text()
+        assert sidecar_path_for(synth_video).read_text(encoding="utf-8") == foreign
+        assert loaded._sidecar_is_foreign is True   # the next save tries again
+
+    def test_no_sidecar_leaves_a_foreign_file_alone(self, loaded, qtbot, synth_video):
+        self._saved_review(loaded, qtbot)
+        foreign = _rewrite_sidecar(synth_video, clip={"size_bytes": 1})
+        loaded.set_sidecar_enabled(False)
+        loaded.open_file(synth_video)
+        loaded.frame_view.set_roi("original", ROI_ORIG)
+        loaded.frame_view.set_roi("display", ROI_DISP)
+        analyze(loaded, qtbot)
+        loaded._save_sidecar()
+        assert sidecar_path_for(synth_video).read_text(encoding="utf-8") == foreign
+        assert not backup_path_for(synth_video).exists()

@@ -1,11 +1,20 @@
 import json
+import math
+import random
+
+import pytest
 
 from core.manual import ManualEdit
 from core.session import (
     SIDECAR_VERSION,
+    ClipFingerprint,
     SessionState,
+    backup_path_for,
+    belongs_to,
+    clip_fingerprint,
     load_session,
     save_session,
+    set_aside_session,
     sidecar_path_for,
 )
 
@@ -139,3 +148,236 @@ def test_save_replaces_an_existing_sidecar(tmp_path):
 def test_save_returns_the_path_it_wrote(tmp_path):
     path = video(tmp_path)
     assert save_session(path, SessionState()) == sidecar_path_for(path)
+
+
+# ------------------------------------------------- reading is total (B7)
+
+GOOD_EDIT = {"roi": "display", "polarity": "rising", "anchor_frame": 100}
+
+# Raw JSON text, not json.dumps: 1e999 is how a file spells a number that
+# json.loads turns into inf, and NaN/Infinity are literals it accepts.
+MALFORMED = [
+    '"manual_edits": 5',
+    '"manual_edits": "abc"',
+    '"manual_edits": {"roi": "display"}',
+    '"manual_edits": [5, null, [], "x", 1e999]',
+    '"min_delta": 1e999',
+    '"min_delta": -1e999',
+    '"min_delta": NaN',
+    '"min_delta": [1]',
+    '"min_delta": {"a": 1}',
+    '"min_delta": 1' + "0" * 400,
+    '"max_latency": Infinity',
+    '"min_spacing": 1e999',
+    '"in_point": 1e999, "out_point": NaN',
+    '"fps": NaN',
+    '"fps": Infinity',
+    '"fps": 1e999',
+    '"fps": "fast"',
+    '"fps": 1' + "0" * 400,
+    '"edge_sigma": NaN',
+    '"edge_sigma": [3.0]',
+    '"direction": ["both"]',
+    '"direction": {"both": 1}',
+    '"direction": 7',
+    '"roi_original": [1, 2, 3, "x"]',
+    '"roi_original": [1, 2, 3, 1e999]',
+    '"roi_original": [1, 2, 3, null]',
+    '"roi_original": [1, 2, 3, [4]]',
+    '"roi_original": [1, 2, 3, 99999999999999]',
+    '"roi_display": {"x": 1}',
+    '"manual_edits": [{"roi": "display", "polarity": "rising", "anchor_frame": 1e999}]',
+    '"manual_edits": [{"roi": "display", "polarity": "rising", "anchor_frame": NaN}]',
+    '"manual_edits": [{"roi": "display", "polarity": "rising", "anchor_frame": [1]}]',
+    '"manual_edits": [{"roi": "display", "polarity": "rising", "anchor_frame": 1, '
+    '"first_frame": 1e999}]',
+    '"manual_edits": [{"roi": "display", "polarity": "rising", "anchor_frame": 1, '
+    '"full_frame": "x"}]',
+    '"manual_edits": [{"roi": ["display"], "polarity": {"a": 1}, "anchor_frame": 1}]',
+    '"clip": 5',
+    '"clip": {"frame_count": 1e999, "width": 1, "height": 1, "size_bytes": 1}',
+    '"clip": {"frame_count": "x"}',
+    '"clip": [1, 2, 3, 4]',
+]
+
+
+def _assert_clean(state):
+    """Whatever came back is safe to hand to the app: right types, finite."""
+    assert state is not None
+    for name in ("min_delta", "min_spacing", "max_latency", "in_point", "out_point"):
+        value = getattr(state, name)
+        assert value is None or (type(value) is int and abs(value) < 2**31), name
+    for name in ("fps", "edge_sigma"):
+        value = getattr(state, name)
+        assert value is None or (type(value) is float and math.isfinite(value)), name
+    for name in ("roi_original", "roi_display"):
+        value = getattr(state, name)
+        assert value is None or (
+            len(value) == 4 and all(type(v) is int and abs(v) < 2**31 for v in value)
+        ), name
+    assert state.direction in (None, "both", "rising", "falling")
+    assert isinstance(state.manual_edits, list)
+    for edit in state.manual_edits:
+        assert edit.roi in ("original", "display")
+        assert edit.polarity in ("rising", "falling")
+        assert type(edit.anchor_frame) is int
+        assert edit.first_frame is None or type(edit.first_frame) is int
+        assert edit.full_frame is None or type(edit.full_frame) is int
+    assert state.clip is None or isinstance(state.clip, ClipFingerprint)
+
+
+@pytest.mark.parametrize("fragment", MALFORMED)
+def test_a_malformed_field_never_raises_and_costs_only_itself(tmp_path, fragment):
+    """Regression: "manual_edits": 5 raised TypeError, and 1e999 (parsed as
+    inf) raised OverflowError, out of a function documented as total. The
+    fields around the bad one must still come back."""
+    path = video(tmp_path)
+    # The fragment comes last, so where it names one of the good neighbours it
+    # replaces it (json keeps the last duplicate key).
+    sidecar_path_for(path).write_text(
+        '{"version": %d, "min_spacing": 7, "roi_display": [5, 6, 7, 8], %s}'
+        % (SIDECAR_VERSION, fragment),
+        encoding="utf-8",
+    )
+    state = load_session(path)
+    _assert_clean(state)
+    if '"min_spacing"' not in fragment:
+        assert state.min_spacing == 7
+    if '"roi_display"' not in fragment:
+        assert state.roi_display == (5, 6, 7, 8)
+
+
+def test_non_finite_numbers_never_reach_the_app(tmp_path):
+    path = video(tmp_path)
+    sidecar_path_for(path).write_text(
+        '{"version": %d, "fps": NaN, "edge_sigma": Infinity, "min_delta": 1e999, '
+        '"max_latency": -Infinity, "in_point": NaN, "out_point": 1e999}' % SIDECAR_VERSION,
+        encoding="utf-8",
+    )
+    assert load_session(path) == SessionState()
+
+
+def test_a_bad_roi_costs_only_that_roi(tmp_path):
+    """Regression: one non-numeric ROI element made the whole read return
+    None, taking the other ROI and every manual edit with it."""
+    path = video(tmp_path)
+    sidecar_path_for(path).write_text(
+        json.dumps({
+            "version": SIDECAR_VERSION,
+            "roi_original": [1, 2, 3, "wide"],
+            "roi_display": [5, 6, 7, 8],
+            "manual_edits": [GOOD_EDIT],
+        }),
+        encoding="utf-8",
+    )
+    state = load_session(path)
+    assert state.roi_original is None
+    assert state.roi_display == (5, 6, 7, 8)
+    assert state.manual_edits == [ManualEdit("display", "rising", 100)]
+
+
+def test_a_bad_edit_among_good_ones_is_skipped(tmp_path):
+    path = video(tmp_path)
+    sidecar_path_for(path).write_text(
+        '{"version": %d, "manual_edits": [%s, '
+        '{"roi": "display", "polarity": "rising", "anchor_frame": 1e999}, %s]}'
+        % (SIDECAR_VERSION, json.dumps(GOOD_EDIT), json.dumps(GOOD_EDIT)),
+        encoding="utf-8",
+    )
+    assert load_session(path).manual_edits == [ManualEdit("display", "rising", 100)] * 2
+
+
+WRONG_VALUES = [
+    None, True, False, 0, -1, 3.7, -2.5, 10**30, -(10**30), float("nan"),
+    float("inf"), float("-inf"), "", "abc", "12", "nan", [], [1, 2, 3, 4],
+    [None] * 4, ["a", "b", "c", "d"], [[1], [2], [3], [4]], [float("inf")] * 4,
+    {}, {"roi": "display"}, {"frame_count": "x"}, [GOOD_EDIT, 5, "x", None, [], {}],
+    [{"roi": "display", "polarity": "rising", "anchor_frame": float("inf")}],
+    [{"roi": 1, "polarity": 2, "anchor_frame": 3}],
+    [{"roi": "display", "polarity": "rising", "anchor_frame": {}, "deleted": []}],
+]
+
+ALL_KEYS = [
+    "fps", "roi_original", "roi_display", "direction", "min_delta", "min_spacing",
+    "edge_sigma", "max_latency", "in_point", "out_point", "manual_edits", "clip",
+]
+
+
+@pytest.mark.parametrize("key", ALL_KEYS)
+def test_every_key_survives_every_wrong_type(tmp_path, key):
+    """Each key in turn gets every value in WRONG_VALUES; then all keys get a
+    seeded shuffle of them at once. json.dumps writes NaN/Infinity literals,
+    which json.loads reads back as the non-finite floats."""
+    path = video(tmp_path)
+    for value in WRONG_VALUES:
+        sidecar_path_for(path).write_text(
+            json.dumps({"version": SIDECAR_VERSION, key: value}), encoding="utf-8"
+        )
+        _assert_clean(load_session(path))
+
+    rng = random.Random(ALL_KEYS.index(key))
+    for _ in range(50):
+        payload = {"version": SIDECAR_VERSION}
+        payload.update({k: rng.choice(WRONG_VALUES) for k in ALL_KEYS})
+        sidecar_path_for(path).write_text(json.dumps(payload), encoding="utf-8")
+        _assert_clean(load_session(path))
+
+
+def test_absurdly_deep_nesting_reads_as_none(tmp_path):
+    path = video(tmp_path)
+    sidecar_path_for(path).write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
+    assert load_session(path) is None
+
+
+# ------------------------------------------- tied to the footage (A5)
+
+def test_the_fingerprint_round_trips(tmp_path):
+    path = video(tmp_path)
+    clip = clip_fingerprint(path, frame_count=1800, width=1920, height=1080)
+    assert clip == ClipFingerprint(1800, 1920, 1080, len(b"not really a video"))
+    save_session(path, SessionState(min_spacing=3, clip=clip))
+    assert load_session(path).clip == clip
+
+
+def test_a_sidecar_without_a_fingerprint_is_trusted(tmp_path):
+    """Written by a build that did not record one: restored as it always was."""
+    path = video(tmp_path)
+    sidecar_path_for(path).write_text(
+        json.dumps({"version": SIDECAR_VERSION, "min_delta": 20}), encoding="utf-8"
+    )
+    state = load_session(path)
+    assert state.clip is None
+    assert belongs_to(state, ClipFingerprint(1800, 1920, 1080, 123))
+
+
+@pytest.mark.parametrize("other", [
+    ClipFingerprint(1801, 1920, 1080, 5000),
+    ClipFingerprint(1800, 1280, 1080, 5000),
+    ClipFingerprint(1800, 1920, 720, 5000),
+    ClipFingerprint(1800, 1920, 1080, 5001),
+])
+def test_any_differing_value_means_different_footage(other):
+    saved = SessionState(clip=ClipFingerprint(1800, 1920, 1080, 5000))
+    assert belongs_to(saved, ClipFingerprint(1800, 1920, 1080, 5000))
+    assert not belongs_to(saved, other)
+
+
+def test_an_unknown_size_is_not_evidence_of_different_footage(tmp_path):
+    saved = SessionState(clip=ClipFingerprint(1800, 1920, 1080, None))
+    assert belongs_to(saved, ClipFingerprint(1800, 1920, 1080, 5000))
+    missing = clip_fingerprint(tmp_path / "gone.mp4", 1800, 1920, 1080)
+    assert missing.size_bytes is None
+
+
+def test_setting_a_sidecar_aside_keeps_it_and_replaces_an_older_backup(tmp_path):
+    path = video(tmp_path)
+    assert set_aside_session(path) is None  # nothing to move
+
+    backup_path_for(path).write_text("an older backup", encoding="utf-8")
+    save_session(path, SessionState(min_spacing=77))
+    original = sidecar_path_for(path).read_text(encoding="utf-8")
+
+    assert set_aside_session(path) == backup_path_for(path)
+    assert backup_path_for(path).name == "clip.mp4.latency.json.bak"
+    assert backup_path_for(path).read_text(encoding="utf-8") == original
+    assert not sidecar_path_for(path).exists()

@@ -68,7 +68,17 @@ from core.extractor import BrightnessExtractor
 from core.latency import default_max_latency_frames
 from core.manual import EditTarget, ManualEdit, find_edit, set_frame, upsert
 from core.roi import ROI
-from core.session import SessionState, load_session, save_session, sidecar_path_for
+from core.session import (
+    BACKUP_SUFFIX,
+    ClipFingerprint,
+    SessionState,
+    belongs_to,
+    clip_fingerprint,
+    load_session,
+    save_session,
+    set_aside_session,
+    sidecar_path_for,
+)
 from core.video_io import VideoReader
 from ui.brightness_graph import AUTO_MAX_LATENCY, BrightnessGraphWidget
 from ui.edit_panel import (
@@ -320,6 +330,10 @@ class MainWindow(QMainWindow):
         # Written only once a clip has been analyzed, so merely opening and
         # scrubbing footage never drops files beside it.
         self._analyzed_once: bool = False
+        # The sidecar found beside the open clip was written for different
+        # footage: it was not restored, and is moved to .bak before this
+        # session's first save replaces it.
+        self._sidecar_is_foreign: bool = False
         self._sidecar_timer = QTimer(self)
         self._sidecar_timer.setSingleShot(True)
         self._sidecar_timer.setInterval(500)
@@ -918,6 +932,15 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Failed to Open Video", str(e))
             return
 
+        # A change made in the last half second is still waiting on the debounce
+        # timer. Write it now, while every widget still holds the old clip's
+        # state and self.reader is still the old clip. Then close the gate:
+        # the teardown below emits the same signals a real change does
+        # (clear_data -> pairs_updated, clear_rois, timeline reset), and none
+        # of them may schedule or write a cleared state to either clip's file.
+        self._flush_sidecar()
+        self._analyzed_once = False
+
         self._playback_timer.stop()
         self._stop_extractor()
         self._clear_brightness()
@@ -963,10 +986,26 @@ class MainWindow(QMainWindow):
         self._manual_edits = []
         self.brightness_graph.set_manual_edits([])
         self._analyzed_once = False
+        self._sidecar_timer.stop()
+        self._sidecar_is_foreign = False
         if not self._sidecar_enabled or self.reader is None:
             return
         state = load_session(self.reader.metadata.path)
         if state is None:
+            return
+        if not belongs_to(state, self._clip_fingerprint()):
+            # Same filename, different footage: its ROIs and frame-numbered
+            # edits describe another recording, so none of it is applied. The
+            # file itself is left alone until this session has something to
+            # save, and is then moved aside rather than overwritten (see
+            # _save_sidecar).
+            self._sidecar_is_foreign = True
+            name = sidecar_path_for(self.reader.metadata.path).name
+            self.status_label.setText(
+                f"Ignored {name}: it belongs to different footage with this "
+                f"filename. It will be kept as {name}{BACKUP_SUFFIX} when new "
+                f"settings are saved"
+            )
             return
         self._apply_settings(state, source="sidecar")
         # A restored threshold is a decision, not a default: without these the
@@ -982,6 +1021,10 @@ class MainWindow(QMainWindow):
             + (f" ({len(self._manual_edits)} manual edits)" if self._manual_edits else "")
         )
 
+    def _clip_fingerprint(self) -> ClipFingerprint:
+        meta = self.reader.metadata
+        return clip_fingerprint(meta.path, meta.frame_count, meta.width, meta.height)
+
     def _current_session_state(self) -> SessionState:
         roi_orig = self.frame_view.get_roi("original")
         roi_disp = self.frame_view.get_roi("display")
@@ -994,13 +1037,20 @@ class MainWindow(QMainWindow):
             roi_original=as_tuple(roi_orig),
             roi_display=as_tuple(roi_disp),
             direction=self.polarity_combo.currentData(),
-            min_delta=self.delta_spin.value(),
+            # An auto-computed threshold is saved as None. A number would come
+            # back through _load_sidecar as a user decision and pin it, so the
+            # reopened clip would stop recomputing what the original session
+            # computed.
+            min_delta=self.delta_spin.value() if self._delta_user_set else None,
             min_spacing=self.spacing_spin.value(),
             edge_sigma=self.edge_sigma_spin.value(),
-            max_latency=self.max_latency_spin.value(),
+            max_latency=(
+                self.max_latency_spin.value() if self._max_latency_user_set else None
+            ),
             in_point=self.timeline.in_point,
             out_point=self.timeline.out_point,
             manual_edits=list(self._manual_edits),
+            clip=self._clip_fingerprint(),
         )
 
     def _schedule_sidecar_save(self) -> None:
@@ -1009,10 +1059,25 @@ class MainWindow(QMainWindow):
         if self._sidecar_enabled and self._analyzed_once and self.reader is not None:
             self._sidecar_timer.start()
 
+    def _flush_sidecar(self) -> None:
+        """Write a debounced save that has not fired yet, now. Called where the
+        state it would have saved is about to go away: closing the window and
+        opening another clip. Does nothing unless a save is actually pending."""
+        if self._sidecar_timer.isActive():
+            self._sidecar_timer.stop()
+            self._save_sidecar()
+
     def _save_sidecar(self) -> None:
         if not self._sidecar_enabled or not self._analyzed_once or self.reader is None:
             return
         try:
+            if self._sidecar_is_foreign:
+                # The file beside this clip was written for different footage
+                # and was not restored. Keep that review recoverable instead of
+                # overwriting it. If the move fails nothing is written, and the
+                # flag stays set so the next save tries again.
+                set_aside_session(self.reader.metadata.path)
+                self._sidecar_is_foreign = False
             path = save_session(self.reader.metadata.path, self._current_session_state())
         except OSError as e:
             # Read-only media, a full disk, a network share that went away. The
@@ -1425,8 +1490,11 @@ class MainWindow(QMainWindow):
         graph = self.brightness_graph
         if self._cli_args is not None and self._cli_args.min_delta is not None:
             # CLI value applies to the first analysis only; afterwards it is
-            # the user's spinbox that rules.
-            effective_delta = float(self._cli_args.min_delta)
+            # the user's spinbox that rules. Clamped to the spinbox's range:
+            # --min-delta 300 used to detect at 300 while the control showed
+            # (and the sidecar then saved) 255.
+            effective_delta = float(
+                self._clamp_to_spin(self.delta_spin, self._cli_args.min_delta))
             self._cli_args.min_delta = None
             self._delta_user_set = True
         elif self._delta_user_set:
@@ -1438,8 +1506,9 @@ class MainWindow(QMainWindow):
 
         if self._cli_args is not None and self._cli_args.max_latency is not None:
             # CLI value applies to the first analysis only; afterwards it is
-            # the user's spinbox that rules.
-            max_latency_arg = int(self._cli_args.max_latency)
+            # the user's spinbox that rules. Clamped like --min-delta above.
+            max_latency_arg = int(
+                self._clamp_to_spin(self.max_latency_spin, self._cli_args.max_latency))
             self._cli_args.max_latency = None
             self._max_latency_user_set = True
         elif self._max_latency_user_set:
@@ -2094,6 +2163,12 @@ class MainWindow(QMainWindow):
             self._sidecar_enabled = False
         self._apply_settings(args)
 
+    @staticmethod
+    def _clamp_to_spin(spin, value):
+        """`value` limited to the range `spin` can show. A setting the control
+        cannot display must never be the one in effect."""
+        return min(max(value, spin.minimum()), spin.maximum())
+
     def _apply_settings(self, args, source: str = "cli") -> None:
         """Apply a settings bundle — a CLI namespace or a restored
         SessionState, which carry the same field names precisely so this is the
@@ -2105,13 +2180,28 @@ class MainWindow(QMainWindow):
         def opt(name: str) -> str:
             return f"--{name}" if source == "cli" else f"the saved {name}"
 
+        warnings: list[str] = []
+
+        def set_spin(spin, value, name: str) -> None:
+            # The spinbox clamps to its own range anyway. Doing it here makes
+            # the clamp visible: the value shown is the value analysis runs
+            # at, and the user is told it is not the one they asked for.
+            if value != value:  # NaN (--fps nan): no range it could clamp into
+                warnings.append(f"{opt(name)} {value} is not a number and was ignored")
+                return
+            clamped = self._clamp_to_spin(spin, value)
+            if clamped != value:
+                warnings.append(
+                    f"{opt(name)} {value} is out of range and was clamped to {clamped}"
+                )
+            spin.setValue(clamped)
+
         if args.fps is not None and self.reader is not None:
-            self.fps_spin.setValue(args.fps)
+            set_spin(self.fps_spin, args.fps, "fps")
         if args.direction is not None:
             idx = self.polarity_combo.findData(args.direction)
             if idx >= 0:
                 self.polarity_combo.setCurrentIndex(idx)
-        warnings: list[str] = []
         oob: list[str] = []
         for name, arg in (("original", args.roi_original), ("display", args.roi_display)):
             if arg is None:
@@ -2133,13 +2223,13 @@ class MainWindow(QMainWindow):
                 f"check the ROI overlay before trusting results"
             )
         if args.min_delta is not None:
-            self.delta_spin.setValue(args.min_delta)
+            set_spin(self.delta_spin, args.min_delta, "min-delta")
         if args.min_spacing is not None:
-            self.spacing_spin.setValue(args.min_spacing)
+            set_spin(self.spacing_spin, args.min_spacing, "min-spacing")
         if args.edge_sigma is not None:
-            self.edge_sigma_spin.setValue(args.edge_sigma)
+            set_spin(self.edge_sigma_spin, args.edge_sigma, "edge-sigma")
         if args.max_latency is not None:
-            self.max_latency_spin.setValue(args.max_latency)
+            set_spin(self.max_latency_spin, args.max_latency, "max-latency")
         if args.in_point is not None:
             self.timeline.set_in_point(args.in_point)
             if self.timeline.in_point != args.in_point:
@@ -2279,6 +2369,9 @@ class MainWindow(QMainWindow):
     # ----------------------------------------------------------------- close
 
     def closeEvent(self, event) -> None:
+        # A change made in the last half second is still on the debounce timer,
+        # which will never fire once the window is gone.
+        self._flush_sidecar()
         self._playback_timer.stop()
         self._stop_extractor()
         if self.reader is not None:
