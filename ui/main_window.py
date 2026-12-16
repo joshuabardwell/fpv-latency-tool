@@ -18,7 +18,7 @@ from typing import NamedTuple
 
 import cv2
 import numpy as np
-from PyQt6.QtCore import QEvent, QObject, QSortFilterProxyModel, Qt, QTimer
+from PyQt6.QtCore import QSortFilterProxyModel, Qt, QTimer
 from PyQt6.QtGui import (
     QBrush,
     QColor,
@@ -32,7 +32,6 @@ from PyQt6.QtGui import (
     QStandardItemModel,
 )
 from PyQt6.QtWidgets import (
-    QAbstractSpinBox,
     QApplication,
     QComboBox,
     QDialog,
@@ -82,7 +81,7 @@ from core.session import (
     sidecar_path_for,
 )
 from core.video_io import VideoReader
-from ui import crash_handler
+from ui import crash_handler, focus
 from ui.brightness_graph import AUTO_MAX_LATENCY, BrightnessGraphWidget
 from ui.edit_panel import (
     SelectionInfo,
@@ -93,62 +92,6 @@ from ui.edit_panel import (
 from ui.roi_frame_view import RoiFrameView
 from ui.timeline import TimelineWidget
 from ui.zoom_bar import ZoomBarWidget
-
-
-def _release_spinbox_focus() -> None:
-    """Deselect and defocus the current focus widget (called via singleShot)."""
-    fw = QApplication.focusWidget()
-    if fw is not None:
-        if hasattr(fw, 'deselect'):
-            fw.deselect()
-        fw.clearFocus()
-
-
-class _ReleaseFocusOnCommit(QObject):
-    """Event filter installed on the FPS spinbox and its internal QLineEdit.
-
-    QAbstractSpinBox calls selectAll() on its line edit *after* processing
-    Enter, so an immediate deselect/clearFocus is overwritten.  We schedule
-    the work via singleShot(0) so it runs after the spinbox finishes its own
-    key handling.
-    """
-    def eventFilter(self, watched, event):
-        if (event.type() == QEvent.Type.KeyPress and
-                event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Escape)):
-            QTimer.singleShot(0, _release_spinbox_focus)
-        return False  # let the widget handle the key normally as well
-
-
-class _ClickAwayReleasesSpinboxFocus(QObject):
-    """App-wide filter: a mouse press anywhere outside the currently-focused
-    detection-parameter spinbox releases its focus.
-
-    Every such spinbox uses ClickFocus so its own arrow/Home/End editing
-    works while the user is actually in it, but Qt never reclaims that focus
-    on its own: the graph, timeline, video preview, results tables and
-    buttons are all NoFocus precisely so they don't steal it *back* — so
-    nothing ever un-focuses the spinbox, and it goes on eating every
-    navigation/editing key (see keyPressEvent) until the user manually Tabs
-    away or commits with Enter/Escape.
-
-    Deliberately doesn't key off the clicked widget's own focusPolicy: a
-    composite widget's internal parts (e.g. a QAbstractScrollArea's
-    viewport) can report a stronger nominal policy than the widget it
-    belongs to even though that widget's own overridden mouse handling means
-    the policy is never actually acted on -- checking it here would only
-    reproduce that inconsistency. Clearing focus unconditionally on
-    "clicked something else" is safe: if the click target *does* want focus
-    (another spinbox, a combo box), Qt assigns it right after this filter
-    returns, overriding the clear.
-    """
-    def eventFilter(self, watched, event):
-        if event.type() == QEvent.Type.MouseButtonPress:
-            focus = QApplication.focusWidget()
-            if isinstance(focus, QAbstractSpinBox):
-                target = QApplication.widgetAt(event.globalPosition().toPoint())
-                if target is None or (target is not focus and not focus.isAncestorOf(target)):
-                    focus.clearFocus()
-        return False  # let the click be handled normally as well
 
 
 # Human-readable rendering of core.edges' warning slugs: a short label for the
@@ -367,8 +310,7 @@ class MainWindow(QMainWindow):
         self._set_controls_enabled(False)
         self._update_results_table()
 
-        self._click_away_filter = _ClickAwayReleasesSpinboxFocus()
-        QApplication.instance().installEventFilter(self._click_away_filter)
+        self._focus_manager = focus.FocusManager(self)
 
     # ---------------------------------------------------------- UI setup
 
@@ -381,9 +323,7 @@ class MainWindow(QMainWindow):
         # ── File bar ──────────────────────────────────────────────────────
         file_bar = QHBoxLayout()
         self.open_button = QPushButton("Open Video...")
-        self.open_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.show_cli_btn = QPushButton("Show CLI Options")
-        self.show_cli_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.show_cli_btn.setToolTip("Show the command-line invocation for the current configuration")
         self.show_cli_btn.setEnabled(False)
         self.file_label = QLabel("No file loaded")
@@ -391,7 +331,6 @@ class MainWindow(QMainWindow):
         self.help_button = QPushButton("?")
         self.help_button.setFixedWidth(28)
         self.help_button.setToolTip("Keyboard shortcuts (F1)")
-        self.help_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         file_bar.addWidget(self.open_button)
         file_bar.addWidget(self.show_cli_btn)
         file_bar.addWidget(self.file_label, stretch=1)
@@ -409,14 +348,11 @@ class MainWindow(QMainWindow):
         self.roi_original_btn = QPushButton("Set Original ROI")
         self.roi_original_btn.setCheckable(True)
         self.roi_original_btn.setToolTip("Draw a rectangle on the original-signal screen")
-        self.roi_original_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.roi_display_btn = QPushButton("Set Display ROI")
         self.roi_display_btn.setCheckable(True)
         self.roi_display_btn.setToolTip("Draw a rectangle on the delayed-display screen")
-        self.roi_display_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.clear_rois_btn = QPushButton("Clear ROIs")
         self.clear_rois_btn.setToolTip("Remove both ROI rectangles")
-        self.clear_rois_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
         roi_btns = QHBoxLayout()
         roi_btns.addWidget(self.roi_original_btn)
@@ -442,13 +378,11 @@ class MainWindow(QMainWindow):
 
         self.analyze_btn = QPushButton("Analyze")
         self.analyze_btn.setToolTip("Extract brightness from both ROIs over the in/out range")
-        self.analyze_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.analyze_btn.setEnabled(False)
         self.polarity_combo = QComboBox()
         self.polarity_combo.addItem("Both transitions",  "both")
         self.polarity_combo.addItem("Dark → Light only", "rising")
         self.polarity_combo.addItem("Light → Dark only", "falling")
-        self.polarity_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.polarity_combo.setToolTip("Which transition direction to detect and navigate")
 
         analysis_row = QHBoxLayout()
@@ -467,14 +401,9 @@ class MainWindow(QMainWindow):
         self.fps_spin.setRange(1.0, 20000.0)
         self.fps_spin.setDecimals(3)
         self.fps_spin.setValue(30.0)
-        self.fps_spin.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-        _commit_filter = _ReleaseFocusOnCommit(self)
-        self.fps_spin.installEventFilter(_commit_filter)
-        self.fps_spin.lineEdit().installEventFilter(_commit_filter)
         self.fps_reset_btn = QPushButton("↺")
         self.fps_reset_btn.setFixedWidth(28)
         self.fps_reset_btn.setToolTip("Restore FPS to the value reported by the file")
-        self.fps_reset_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         fps_row.addWidget(self.fps_spin)
         fps_row.addWidget(self.fps_reset_btn)
         fps_row.addStretch()
@@ -491,7 +420,6 @@ class MainWindow(QMainWindow):
         self.known_period_spin.setValue(1000.0)
         self.known_period_spin.setSuffix(" ms")
         self.known_period_spin.setToolTip("The true period of the test pattern (e.g. 1000 ms for a 1 Hz flash)")
-        self.known_period_spin.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.computed_fps_label = QLabel("Computed FPS: --")
         known_period_row = QHBoxLayout()
         known_period_row.addWidget(QLabel("Known period:"))
@@ -515,7 +443,6 @@ class MainWindow(QMainWindow):
         analysis_row = QHBoxLayout(self.analysis_widget)
         analysis_row.setContentsMargins(0, 0, 0, 0)
         self.cancel_btn = QPushButton("Cancel")
-        self.cancel_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setTextVisible(True)
@@ -537,7 +464,6 @@ class MainWindow(QMainWindow):
         self.delta_spin.setRange(1, 255)
         self.delta_spin.setValue(10)
         self.delta_spin.setToolTip("Minimum per-frame brightness change to count as a transition")
-        self.delta_spin.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.delta_spin.setEnabled(False)
 
         self.spacing_label = QLabel("Min Spacing:")
@@ -546,7 +472,6 @@ class MainWindow(QMainWindow):
         self.spacing_spin.setValue(1)
         self.spacing_spin.setSuffix(" fr")
         self.spacing_spin.setToolTip("Minimum frames between two transitions of the same type on the same signal")
-        self.spacing_spin.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.spacing_spin.setEnabled(False)
 
         self.max_latency_label = QLabel("Max Latency:")
@@ -558,7 +483,6 @@ class MainWindow(QMainWindow):
         self.max_latency_spin.setToolTip(
             "Maximum frames between Original and Display transition to form a pair (0 = no limit)"
         )
-        self.max_latency_spin.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.max_latency_spin.setEnabled(False)
 
         self.edge_sigma_label = QLabel("Edge Sensitivity:")
@@ -573,14 +497,12 @@ class MainWindow(QMainWindow):
             "Higher = first-light later and fully-lit earlier (a narrower\n"
             "measured transition). Has no effect on noise-free footage."
         )
-        self.edge_sigma_spin.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.edge_sigma_spin.setEnabled(False)
 
         self.max_latency_auto_btn = QPushButton("Auto")
         self.max_latency_auto_btn.setToolTip(
             "Sets Max Latency to 1/2 the measured period of the test signal."
         )
-        self.max_latency_auto_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.max_latency_auto_btn.setEnabled(False)
 
         detection_group_layout.addWidget(self.delta_label)
@@ -630,14 +552,11 @@ class MainWindow(QMainWindow):
 
         self.prev_trans_button = QPushButton("<< Transition")
         self.prev_trans_button.setToolTip("Jump to previous transition (Up)")
-        self.prev_trans_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.prev_trans_button.setEnabled(False)
         self.prev_unmatched_button = QPushButton("<< Unmatched")
         self.prev_unmatched_button.setToolTip("Jump to previous unmatched transition")
-        self.prev_unmatched_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.prev_unmatched_button.setEnabled(False)
         self.prev_button = QPushButton("<< Frame")
-        self.prev_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         # Top to bottom: Transition (nearest the graph above), Unmatched,
         # Frame (nearest the timeline below).
         left_col = QVBoxLayout()
@@ -656,14 +575,11 @@ class MainWindow(QMainWindow):
 
         self.next_trans_button = QPushButton("Transition >>")
         self.next_trans_button.setToolTip("Jump to next transition (Down)")
-        self.next_trans_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.next_trans_button.setEnabled(False)
         self.next_unmatched_button = QPushButton("Unmatched >>")
         self.next_unmatched_button.setToolTip("Jump to next unmatched transition")
-        self.next_unmatched_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.next_unmatched_button.setEnabled(False)
         self.next_button = QPushButton("Frame >>")
-        self.next_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         right_col = QVBoxLayout()
         right_col.setContentsMargins(0, 0, 0, 0)
         right_col.addWidget(self.next_trans_button)
@@ -709,12 +625,6 @@ class MainWindow(QMainWindow):
         left_scroll = QScrollArea()
         left_scroll.setWidgetResizable(True)
         left_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        # NoFocus for the same reason every other widget in this column has it:
-        # QAbstractScrollArea handles the arrow keys itself (to scroll its
-        # viewport) and defaults to StrongFocus, so once it took click focus it
-        # swallowed every navigation key before MainWindow.keyPressEvent could
-        # see them. Wheel and scrollbar-drag scrolling do not need focus.
-        left_scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         left_scroll.setWidget(left_widget)
         splitter.addWidget(left_scroll)
 
@@ -763,13 +673,16 @@ class MainWindow(QMainWindow):
         right_layout.addWidget(self.fall_results_container, 1)
 
         self.export_csv_btn = QPushButton("Export CSV…")
-        self.export_csv_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.export_csv_btn.setEnabled(False)
         right_layout.addWidget(self.export_csv_btn)
 
         splitter.addWidget(right_widget)
         splitter.setSizes([800, 600])
         self.setCentralWidget(splitter)
+        # Buttons, the combo box, tables and the scroll area become PASSIVE and
+        # spinboxes ENTRY (see ui/focus.py); the custom widgets declared their
+        # own role when they were built.
+        focus.apply_defaults(self)
 
     def _build_results_table(self, title: str, columns: list[str]) -> ResultsPanel:
         container = QWidget()
@@ -784,7 +697,6 @@ class MainWindow(QMainWindow):
         summary_model = QStandardItemModel(len(SUMMARY_METRICS), 5)
         summary_model.setHorizontalHeaderLabels(["Metric", "Mean", "Min", "Max", "Median"])
         summary_table = QTableView()
-        summary_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         summary_table.setModel(summary_model)
         summary_table.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
         summary_table.setSelectionMode(QTableView.SelectionMode.NoSelection)
@@ -804,7 +716,6 @@ class MainWindow(QMainWindow):
         proxy = ExcludedFilterProxy(self._exclude_col)
         proxy.setSourceModel(model)
         table = QTableView()
-        table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         table.setModel(proxy)
         table.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
         table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
@@ -819,17 +730,14 @@ class MainWindow(QMainWindow):
 
         button_row = QHBoxLayout()
         clear_all_btn = QPushButton("Clear All")
-        clear_all_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         clear_all_btn.setEnabled(False)
         show_excluded_btn = QPushButton("Show Excluded")
-        show_excluded_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         show_excluded_btn.setCheckable(True)
         show_excluded_btn.setEnabled(False)
         exclude_flagged_btn = QPushButton("Exclude Flagged")
         exclude_flagged_btn.setToolTip(
             "Tick Exclude on every pair carrying a measurement-quality warning."
         )
-        exclude_flagged_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         exclude_flagged_btn.setEnabled(False)
         button_row.addWidget(clear_all_btn)
         button_row.addWidget(show_excluded_btn)
@@ -2543,7 +2451,7 @@ class MainWindow(QMainWindow):
         self._stop_extractor()
         if self.reader is not None:
             self.reader.release()
-        QApplication.instance().removeEventFilter(self._click_away_filter)
+        self._focus_manager.remove()
         event.accept()
 
 

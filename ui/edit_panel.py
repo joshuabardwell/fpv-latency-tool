@@ -29,6 +29,8 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
+from ui import focus
+
 _DIM = "#888888"
 _ACTIVE = "#00d2ff"      # matches the graph's selection ring
 _EDITED = "#ffffff"      # matches the graph's manual-marker outline
@@ -116,9 +118,7 @@ class TransitionEditPanel(QGroupBox):
         self.reset_btn.setToolTip("Restore this transition to what the algorithm measured")
         self.reset_all_btn.setToolTip("Discard every manual edit on this clip")
         for btn in self._all_buttons():
-            # Same rule as every other button here: a focused button swallows
-            # the navigation keys before MainWindow.keyPressEvent can see them.
-            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            focus.apply(btn, focus.FocusRole.PASSIVE)
             buttons.addWidget(btn)
         buttons.addStretch()
         outer.addLayout(buttons)

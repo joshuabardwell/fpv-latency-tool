@@ -26,6 +26,8 @@ from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPainterPath
 from PyQt6.QtWidgets import QWidget
 
+from ui import focus
+
 _MARGIN    = 10   # px reserved at each end so handles don't clip the edge
 _TRACK_H   = 12   # track bar height
 _HND_W     = 6    # half-width of handle bar (draw)
@@ -48,14 +50,8 @@ class TimelineWidget(QWidget):
         super().__init__(parent)
         self.setMinimumHeight(44)
         self.setMouseTracking(True)
-        # NoFocus: dragging the in/out/playhead handles only needs mouse capture,
-        # not keyboard focus. ClickFocus here let a handle-drag grab focus, and
-        # since this widget doesn't handle keys itself, the ignored keypress
-        # propagated to left_scroll (the QAbstractScrollArea ancestor), which
-        # swallows arrow keys to scroll its viewport -- same failure mode as
-        # main_window.py's left_scroll/table NoFocus fixes, just via a
-        # descendant instead of the scroll area taking focus directly.
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        # Dragging the in/out/playhead handles only needs mouse capture.
+        focus.apply(self, focus.FocusRole.PASSIVE)
 
         self._frame_count = 0
         self._current_frame = 0

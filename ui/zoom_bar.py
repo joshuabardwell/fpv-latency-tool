@@ -39,6 +39,7 @@ from PyQt6.QtWidgets import QWidget
 from PyQt6.QtGui import QColor, QPainter
 
 from core.view_range import MIN_ZOOM_FRAMES, clamp_range, pan_range
+from ui import focus
 
 _MARGIN  = 10   # px reserved at each end so handles don't clip the edge
 _TRACK_H = 10   # track bar height
@@ -60,6 +61,7 @@ class ZoomBarWidget(QWidget):
         super().__init__(parent)
         self.setFixedHeight(20)
         self.setMouseTracking(True)
+        focus.apply(self, focus.FocusRole.PASSIVE)
 
         self._lo = 0.0
         self._hi = 0.0

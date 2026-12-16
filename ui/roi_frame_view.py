@@ -12,6 +12,7 @@ from PyQt6.QtGui import QBrush, QColor, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import QLabel, QSizePolicy
 
 from core.roi import ROI
+from ui import focus
 
 _COLORS: dict[str, QColor] = {
     "original": QColor(0, 230, 0),    # bright green
@@ -34,12 +35,8 @@ class RoiFrameView(QLabel):
         sp.setHorizontalPolicy(QSizePolicy.Policy.Ignored)
         self.setSizePolicy(sp)
         self.setStyleSheet("background-color: #222; color: #888;")
-        # NoFocus: ROI drag-drawing only needs mouse capture, not keyboard
-        # focus. ClickFocus here let a click on the video grab focus, and since
-        # this widget doesn't handle keys itself, the ignored keypress
-        # propagated to left_scroll (the QAbstractScrollArea wrapping the left
-        # column), which swallows arrow keys to scroll its viewport.
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        # ROI drag-drawing only needs mouse capture.
+        focus.apply(self, focus.FocusRole.PASSIVE)
 
         self._base_pixmap: QPixmap | None = None
         self._orig_w = 1
