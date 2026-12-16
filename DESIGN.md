@@ -53,6 +53,9 @@ ui/
   brightness_graph.py     BrightnessGraphWidget: traces, detection, pair markers
   timeline.py             TimelineWidget: playhead + draggable in/out handles
   zoom_bar.py              ZoomBarWidget: graph zoom/pan bar above the timeline
+  track.py                what the timeline and the zoom bar share: track
+                          margin and geometry, colours, bracket-handle painter
+  palette.py              colours drawn by more than one ui module
   edit_panel.py           TransitionEditPanel: the selected marker's state, and
                           the mouse equivalent of every editing keystroke
   crash_handler.py        sys.excepthook: logs an uncaught exception, shows one
@@ -64,6 +67,23 @@ ui/
 
 `core/` has no Qt-widget dependencies beyond `extractor.py`'s QThread and is
 importable without a GUI. `ui/` depends on `core/`, never the other way around.
+
+`BrightnessGraphWidget` handles four series, (original | display) x (rising |
+falling). `ui/brightness_graph.py` describes them once, in three small tables:
+`_SIGNALS` (per ROI: data array, edges, marker colour), `_DIRECTIONS` (per
+polarity: pairs, excluded indices, triangle symbol, unmatched overlay) and
+`_SERIES` (the four combinations: anchors, unmatched anchors, triangle item,
+midpoint item). Each entry holds the *names* of the widget attributes, which
+remain the storage (`_rise_pairs`, `_sc_rise_orig`, `_orig_edges`, ...).
+Drawing, hit-testing, the click-to-select index, navigation and the polarity
+filter iterate the tables through `_visible_series()` (original before display,
+rising before falling within a signal) or `_visible_series_by_polarity()`
+(rising before falling, original before display within a polarity). Two orders
+exist because sites that break ties by visit order have always differed:
+`_rebuild_marker_index` uses the first, `_hit_test_any_marker` the second.
+`_redetect`'s per-ROI and pairing steps are written out by name, since
+`core.manual`, `core.edges` and `pair_transitions` each take a specific pair of
+series.
 
 ## Data flow
 
@@ -184,7 +204,8 @@ offset, divide by the scale). Drawing maps frame → scaled-pixmap in
 plotted-data domain from the last `set_data` call). `ZoomBarWidget` mirrors
 it rather than owning it: it has its own *outer* domain (the whole loaded
 video, set once via `reset(frame_count)`, matching `TimelineWidget`'s scale
-so the two widgets' pixel positions line up), plus the graph's domain drawn
+so the two widgets' pixel positions line up: both take the track's left edge
+and width from `ui/track.py`'s `track_geom`), plus the graph's domain drawn
 inside that as an analysis-boundary marker. The bar's draggable handles are
 clamped to that marker, not the outer domain — there's no plotted data
 outside it to zoom into.

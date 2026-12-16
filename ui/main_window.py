@@ -66,7 +66,7 @@ from core.session import (
     sidecar_path_for,
 )
 from core.video_io import VideoReader
-from ui import cli, crash_handler, focus
+from ui import cli, crash_handler, focus, palette
 from ui.brightness_graph import AUTO_MAX_LATENCY, BrightnessGraphWidget
 from ui.edit_controller import ManualEditController
 from ui.edit_panel import TransitionEditPanel
@@ -95,7 +95,12 @@ from ui.warning_text import WARNING_TEXT  # noqa: F401
 # from being replaced by a routine or progress message, in seconds.
 MESSAGE_HOLD_S = 6.0
 # Information and warning match the quality banner; red is for failures.
-MESSAGE_COLORS = {"info": "#9a9a9a", "warning": "#e65ae6", "error": "#ff5a5a"}
+_INFO_COLOR = "#9a9a9a"
+MESSAGE_COLORS = {
+    "info": _INFO_COLOR,
+    "warning": palette.css(palette.WARNING),
+    "error": "#ff5a5a",
+}
 
 
 class MainWindow(QMainWindow):
@@ -237,9 +242,11 @@ class MainWindow(QMainWindow):
         roi_btns.addStretch()
 
         self.brightness_original_label = QLabel("Original: --")
-        self.brightness_original_label.setStyleSheet("color: #00e600; font-weight: bold;")
+        self.brightness_original_label.setStyleSheet(
+            f"color: {palette.css(palette.ORIGINAL)}; font-weight: bold;")
         self.brightness_display_label = QLabel("Display: --")
-        self.brightness_display_label.setStyleSheet("color: #ffa000; font-weight: bold;")
+        self.brightness_display_label.setStyleSheet(
+            f"color: {palette.css(palette.DISPLAY)}; font-weight: bold;")
         roi_readout = QHBoxLayout()
         roi_readout.addWidget(self.brightness_original_label)
         roi_readout.addWidget(self.brightness_display_label)
@@ -289,7 +296,7 @@ class MainWindow(QMainWindow):
         fps_verify_inner.setContentsMargins(0, 0, 0, 0)
         fps_verify_inner.setSpacing(2)
         self.period_meas_label = QLabel("Orig period: --")
-        self.period_meas_label.setStyleSheet("color: #00e600;")
+        self.period_meas_label.setStyleSheet(f"color: {palette.css(palette.ORIGINAL)};")
         self.known_period_spin = QDoubleSpinBox()
         self.known_period_spin.setRange(10.0, 10000.0)
         self.known_period_spin.setDecimals(0)
@@ -415,7 +422,8 @@ class MainWindow(QMainWindow):
         self.quality_label = QLabel("")
         self.quality_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.quality_label.setWordWrap(True)
-        self.quality_label.setStyleSheet("color: #e65ae6; font-size: 11px;")
+        self.quality_label.setStyleSheet(
+            f"color: {MESSAGE_COLORS['warning']}; font-size: 11px;")
         self.quality_label.setVisible(False)
         layout.addWidget(self.quality_label)
 
@@ -1568,7 +1576,7 @@ class MainWindow(QMainWindow):
 
         self.quality_label.setText(" ".join(bits))
         self.quality_label.setStyleSheet(
-            "color: %s; font-size: 11px;" % ("#e65ae6" if flagged else "#9a9a9a")
+            "color: %s; font-size: 11px;" % (MESSAGE_COLORS["warning"] if flagged else MESSAGE_COLORS["info"])
         )
         self.quality_label.setVisible(True)
 

@@ -1,7 +1,7 @@
 import pytest
 
 from core.edges import TransitionEdge
-from core.export import write_pairs_csv
+from core.export import pairs_to_rows, write_pairs_csv
 from core.latency import LatencyPair
 
 # Pins the exact output format, byte for byte. This used to be captured from
@@ -96,5 +96,26 @@ class TestCsvExport:
     def test_excluded_flags_length_mismatch_raises(self, tmp_path):
         pairs = [LatencyPair(10, 13, "rising")]
         path = tmp_path / "out.csv"
-        with pytest.raises(AssertionError):
+        # A ValueError, not an assert: an assert is stripped under `python -O`,
+        # and the zip() behind it would then export misaligned Excluded flags.
+        with pytest.raises(ValueError, match="2 entries for 1 pairs"):
             write_pairs_csv(path, pairs, fps=30.0, excluded_flags=[False, True])
+
+    def test_too_few_excluded_flags_raises(self):
+        pairs = [LatencyPair(10, 13, "rising"), LatencyPair(25, 28, "falling")]
+        with pytest.raises(ValueError, match="1 entries for 2 pairs"):
+            pairs_to_rows(pairs, fps=30.0, excluded_flags=[False])
+
+    def test_length_check_is_not_an_assert(self):
+        # Compiled the way `python -O` compiles, the check must still be there.
+        import inspect
+
+        from core import export
+
+        source = inspect.getsource(export)
+        namespace: dict = {}
+        exec(compile(source, export.__file__, "exec", optimize=2), namespace)
+        with pytest.raises(ValueError):
+            namespace["pairs_to_rows"](
+                [LatencyPair(10, 13, "rising")], 30.0, excluded_flags=[False, True]
+            )

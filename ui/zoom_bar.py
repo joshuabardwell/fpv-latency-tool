@@ -39,19 +39,17 @@ from PyQt6.QtWidgets import QWidget
 from PyQt6.QtGui import QColor, QPainter
 
 from core.view_range import MIN_ZOOM_FRAMES, clamp_range, pan_range
-from ui import focus
+from ui import focus, track
 
-_MARGIN  = 10   # px reserved at each end so handles don't clip the edge
+# The track's end margin, the handle bar's width and the track/range/handle
+# colours are shared with TimelineWidget: see ui/track.py. The outer track
+# (track.COL_TRACK) means "no data"; the zoom window uses track.COL_RANGE.
 _TRACK_H = 10   # track bar height
-_HND_W   = 6    # width of handle bar (draw)
 _HND_TAB = 8    # length of the bracket's top tab
 _HND_EXT = 3    # how many px the handle sticks above/below the track
 _HIT_R   = 9    # hit-test radius around a handle
 
-_COL_TRACK    = QColor("#333333")  # outer track: no data
 _COL_ANALYSIS = QColor("#4d4d4d")  # analysis boundary marker: data exists here
-_COL_ZOOM     = QColor("#1a55cc")  # current visible zoom window
-_COL_HANDLE   = QColor("#dddddd")
 
 
 class ZoomBarWidget(QWidget):
@@ -132,9 +130,7 @@ class ZoomBarWidget(QWidget):
 
     def _track_geom(self) -> tuple[float, float, float, float]:
         """Return (track_x, track_y, track_w, track_h)."""
-        w, h = self.width(), self.height()
-        ty = (h - _TRACK_H) // 2
-        return _MARGIN, ty, max(1, w - 2 * _MARGIN), _TRACK_H
+        return track.track_geom(self.width(), self.height(), _TRACK_H)
 
     def _frame_to_x(self, frame: float) -> float:
         tx, _, tw, _ = self._track_geom()
@@ -169,7 +165,7 @@ class ZoomBarWidget(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         tx, ty, tw, th = self._track_geom()
-        p.fillRect(int(tx), int(ty), int(tw), int(th), _COL_TRACK)
+        p.fillRect(int(tx), int(ty), int(tw), int(th), track.COL_TRACK)
 
         if self._analysis_hi > self._analysis_lo:
             a0 = self._frame_to_x(self._analysis_lo)
@@ -178,7 +174,7 @@ class ZoomBarWidget(QWidget):
 
             s0 = self._frame_to_x(self._start)
             s1 = self._frame_to_x(self._end)
-            p.fillRect(int(s0), int(ty), max(1, int(s1 - s0)), int(th), _COL_ZOOM)
+            p.fillRect(int(s0), int(ty), max(1, int(s1 - s0)), int(th), track.COL_RANGE)
 
             self._draw_start_handle(p, s0, ty, th)
             self._draw_end_handle(p, s1, ty, th)
@@ -186,16 +182,12 @@ class ZoomBarWidget(QWidget):
         p.end()
 
     def _draw_start_handle(self, p: QPainter, x: float, ty: float, th: float) -> None:
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(_COL_HANDLE)
-        p.drawRect(int(x - _HND_W / 2), int(ty - _HND_EXT), _HND_W, int(th + 2 * _HND_EXT))
-        p.drawRect(int(x), int(ty - _HND_EXT), _HND_TAB, _HND_EXT)  # tab extending right → [
+        # tab extending right → [
+        track.draw_bracket_handle(p, x, ty, th, tab=_HND_TAB, ext=_HND_EXT, opens_right=True)
 
     def _draw_end_handle(self, p: QPainter, x: float, ty: float, th: float) -> None:
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(_COL_HANDLE)
-        p.drawRect(int(x - _HND_W / 2), int(ty - _HND_EXT), _HND_W, int(th + 2 * _HND_EXT))
-        p.drawRect(int(x - _HND_TAB), int(ty - _HND_EXT), _HND_TAB, _HND_EXT)  # tab extending left → ]
+        # tab extending left → ]
+        track.draw_bracket_handle(p, x, ty, th, tab=_HND_TAB, ext=_HND_EXT, opens_right=False)
 
     # ------------------------------------------------------------------ mouse
 

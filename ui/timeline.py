@@ -26,19 +26,16 @@ from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPainterPath
 from PyQt6.QtWidgets import QWidget
 
-from ui import focus
+from ui import focus, palette, track
 
-_MARGIN    = 10   # px reserved at each end so handles don't clip the edge
+# The track's end margin, the handle bar's width and the track/range/handle
+# colours are shared with ZoomBarWidget: see ui/track.py.
 _TRACK_H   = 12   # track bar height
-_HND_W     = 6    # half-width of handle bar (draw)
 _HND_TAB   = 10   # length of the bracket's top tab
 _HND_EXT   = 4    # how many px the handle sticks above/below the track
 _HIT_R     = 9    # hit-test radius around a handle or playhead
 
-_COL_TRACK    = QColor("#333333")
-_COL_RANGE    = QColor("#1a55cc")
-_COL_HANDLE   = QColor("#dddddd")
-_COL_PLAYHEAD = QColor("#ffcc00")
+_COL_PLAYHEAD = QColor(*palette.PLAYHEAD)
 
 
 class TimelineWidget(QWidget):
@@ -130,9 +127,7 @@ class TimelineWidget(QWidget):
 
     def _track_geom(self) -> tuple[int, int, int, int]:
         """Return (track_x, track_y, track_w, track_h)."""
-        w, h = self.width(), self.height()
-        ty = (h - _TRACK_H) // 2
-        return _MARGIN, ty, max(1, w - 2 * _MARGIN), _TRACK_H
+        return track.track_geom(self.width(), self.height(), _TRACK_H)
 
     def _frame_to_x(self, frame: int) -> int:
         tx, _, tw, _ = self._track_geom()
@@ -166,7 +161,7 @@ class TimelineWidget(QWidget):
         tx, ty, tw, th = self._track_geom()
 
         # Full track background
-        p.fillRect(tx, ty, tw, th, _COL_TRACK)
+        p.fillRect(tx, ty, tw, th, track.COL_TRACK)
 
         if self._frame_count > 0:
             in_x   = self._frame_to_x(self._in_point)
@@ -175,7 +170,7 @@ class TimelineWidget(QWidget):
 
             # Highlighted in-to-out region
             range_w = max(1, out_x - in_x)
-            p.fillRect(in_x, ty, range_w, th, _COL_RANGE)
+            p.fillRect(in_x, ty, range_w, th, track.COL_RANGE)
 
             self._draw_in_handle(p, in_x, ty, th)
             self._draw_out_handle(p, out_x, ty, th)
@@ -184,20 +179,12 @@ class TimelineWidget(QWidget):
         p.end()
 
     def _draw_in_handle(self, p: QPainter, x: int, ty: int, th: int) -> None:
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(_COL_HANDLE)
-        # Vertical bar
-        p.drawRect(x - _HND_W // 2, ty - _HND_EXT, _HND_W, th + 2 * _HND_EXT)
         # Top tab extending to the right  →  [
-        p.drawRect(x, ty - _HND_EXT, _HND_TAB, _HND_EXT)
+        track.draw_bracket_handle(p, x, ty, th, tab=_HND_TAB, ext=_HND_EXT, opens_right=True)
 
     def _draw_out_handle(self, p: QPainter, x: int, ty: int, th: int) -> None:
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(_COL_HANDLE)
-        # Vertical bar
-        p.drawRect(x - _HND_W // 2, ty - _HND_EXT, _HND_W, th + 2 * _HND_EXT)
         # Top tab extending to the left  →  ]
-        p.drawRect(x - _HND_TAB, ty - _HND_EXT, _HND_TAB, _HND_EXT)
+        track.draw_bracket_handle(p, x, ty, th, tab=_HND_TAB, ext=_HND_EXT, opens_right=False)
 
     def _draw_playhead(self, p: QPainter, x: int, ty: int, th: int) -> None:
         p.setPen(Qt.PenStyle.NoPen)
