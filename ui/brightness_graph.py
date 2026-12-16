@@ -41,6 +41,7 @@ from core.manual import (
     rebind,
 )
 from core.view_range import MIN_ZOOM_FRAMES, center_range, clamp_range, pan_range, zoom_range
+from ui import focus
 
 _WHEEL_ZOOM_IN  = 0.85          # per-notch scale factor when zooming in
 _WHEEL_ZOOM_OUT = 1.0 / _WHEEL_ZOOM_IN
@@ -149,12 +150,9 @@ class BrightnessGraphWidget(pg.PlotWidget):
         self.setMouseEnabled(x=False, y=False)
         self.hideButtons()
         self.setMouseTracking(True)  # hover cursor for click-drag pan, without a button held
-        # A PlotWidget is a QGraphicsView, hence a QAbstractScrollArea, which
-        # handles the arrow keys itself to scroll its viewport and defaults to
-        # StrongFocus. Every interaction here is mouse-driven (wheel zoom, drag
-        # pan, click-to-seek), so it has no use for keyboard focus — and taking
-        # it on click swallowed MainWindow's frame/transition navigation keys.
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        # Every interaction here is mouse-driven (wheel zoom, drag pan,
+        # click-to-seek).
+        focus.apply(self, focus.FocusRole.PASSIVE)
 
         pi = self.getPlotItem()
         pi.hideAxis("bottom")

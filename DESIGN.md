@@ -46,6 +46,8 @@ ui/
                           the mouse equivalent of every editing keystroke
   crash_handler.py        sys.excepthook: logs an uncaught exception, shows one
                           dialog, keeps the app running (installed by main())
+  focus.py                keyboard-focus rules: roles, per-class defaults, the
+                          audit, and FocusManager (see "Keyboard focus")
 ```
 
 `core/` has no Qt-widget dependencies beyond `extractor.py`'s QThread and is
@@ -773,6 +775,69 @@ notice) is still the message on show and the flags produce warnings too,
 `apply_cli_args` posts one message holding both sets, the command line's first,
 then the sidecar's, then the notice. Otherwise the CLI warnings are posted on
 their own.
+
+## Keyboard focus
+
+Every navigation and editing key is handled in `MainWindow.keyPressEvent`, and
+Qt only delivers a key there when no child widget holds focus, or the child
+that does ignores the key. A focused button, combo box, table, scroll area or
+graph takes the arrows, Home/End or Space for itself, so navigation stops
+working after a click. `ui/focus.py` holds the rules that prevent this and is
+the only place a focus policy is set; its module docstring has the full
+reasoning.
+
+The rules:
+
+- **PASSIVE**: never takes keyboard focus (`NoFocus` on the widget and its
+  internal parts). Buttons, the combo box, tables, the scroll area, the graph,
+  timeline, zoom bar and video preview. Mouse and wheel input do not need
+  focus.
+- **ENTRY**: a control a value is typed into; every spinbox. `ClickFocus`, so
+  it takes focus only when clicked. While focused it keeps its own editing
+  keys. `FocusManager` takes focus away on Enter/Return (after the spinbox has
+  committed the value), Escape, a mouse press anywhere outside it, the control
+  being disabled or hidden, and the main window being deactivated.
+- Nothing else in the main window may be able to take focus.
+
+How the pieces fit:
+
+- `focus.apply(widget, role)` declares a role. Custom widgets call it on
+  themselves in their constructors (`BrightnessGraphWidget`, `TimelineWidget`,
+  `ZoomBarWidget`, `RoiFrameView`, and `TransitionEditPanel` for its buttons),
+  so they are correct when used outside `MainWindow`.
+- `focus.apply_defaults(root)` runs at the end of `MainWindow._build_ui` and
+  gives every stock control without a role the default for its class: ENTRY
+  for spinboxes and line edits, PASSIVE for buttons, combo boxes, sliders and
+  anything derived from `QAbstractScrollArea`.
+- `focus.FocusManager` is one application-wide event filter owned by
+  `MainWindow` and removed in `closeEvent`. It never consumes an event and acts
+  only on ENTRY controls inside its own window.
+- `focus.audit(root)` lists every widget that breaks the rules: one that can
+  take focus without being an ENTRY control or part of one, a control with no
+  role, an ENTRY control whose policy is not `ClickFocus`.
+  `tests/test_focus.py` asserts it returns nothing for `MainWindow`.
+
+Adding a control:
+
+- A stock button, spinbox, combo box, table or scroll area created in
+  `_build_ui`: nothing to do, `apply_defaults` covers it. Do not call
+  `setFocusPolicy`.
+- A stock control created after `_build_ui` has run: call `focus.apply` on it,
+  or `focus.apply_defaults` on its parent.
+- A custom widget that handles mouse, wheel or key events: call
+  `focus.apply(self, focus.FocusRole.PASSIVE)` in its constructor. It has no
+  default, and the audit test fails until it has a role.
+- A new spinbox also goes in the `SPINBOXES` table in `tests/test_focus.py`
+  (a test fails until it does), which runs every ENTRY rule against it.
+- A multi-line text editor has no default role and none of the two fits it;
+  it needs a new role designed here first.
+
+Other windows are outside these rules: modal dialogs (`QMessageBox`, the CLI
+dialog, the crash dialog, file dialogs) and the combo box's popup keep Qt's
+normal focus behaviour, and neither `apply_defaults` nor `audit` descends into
+them. One consequence is handled explicitly: when the combo popup closes with
+nothing focused in the main window, Qt leaves `QApplication.focusWidget()`
+pointing at the hidden popup list, and the manager clears it.
 
 ## Unexpected errors
 

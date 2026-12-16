@@ -24,7 +24,7 @@ from core.manual import ManualEdit
 from core.roi import ROI
 from core.session import (SIDECAR_VERSION, backup_path_for, belongs_to,
                           load_session, sidecar_path_for)
-from tests.conftest import SYNTH_LATENCY, SYNTH_W, SYNTH_H
+from tests.conftest import SYNTH_LATENCY, SYNTH_ORIG_RISE, SYNTH_W, SYNTH_H
 from ui import crash_handler
 from ui.main_window import (COL_DISP_FIRST, COL_ORIG_FIRST, MESSAGE_COLORS,
                             MESSAGE_HOLD_S, SUMMARY_METRICS, WARNING_TEXT,
@@ -515,7 +515,7 @@ class TestKeyboardNavigation:
 
     @pytest.mark.parametrize("spin_attr", [
         "fps_spin", "delta_spin", "spacing_spin", "max_latency_spin",
-        "known_period_spin",
+        "edge_sigma_spin", "known_period_spin",
     ])
     @pytest.mark.parametrize("target_attr", ["brightness_graph", "timeline", "frame_view"])
     def test_click_away_releases_focus_from_every_spinbox(
@@ -550,6 +550,46 @@ class TestKeyboardNavigation:
         focused = loaded.focusWidget() or loaded
         qtbot.keyClick(focused, Qt.Key.Key_Right)
         assert loaded.timeline.current_frame == before + 1
+
+    @pytest.mark.parametrize("spin_attr,typed", [
+        ("delta_spin", "30"), ("spacing_spin", "2"), ("max_latency_spin", "5"),
+        ("edge_sigma_spin", "2"), ("known_period_spin", "500"),
+    ])
+    def test_enter_in_a_spinbox_hands_the_keyboard_back(
+        self, loaded, qtbot, spin_attr, typed,
+    ):
+        """Regression: only the FPS spinbox released focus on Enter. In the
+        others focus stayed after the value was committed, so Up/Down went on
+        changing that value (re-running detection each time) instead of
+        walking transitions, until the user clicked somewhere else. The full
+        set of focus rules is covered in test_focus.py."""
+        analyze(loaded, qtbot)
+        spin = getattr(loaded, spin_attr)
+        spin.setFocus()
+        spin.selectAll()
+        qtbot.keyClicks(spin, typed)
+        qtbot.keyClick(spin, Qt.Key.Key_Return)
+        qtbot.waitUntil(lambda: not spin.hasFocus(), timeout=1000)
+        assert spin.value() == float(typed)
+
+        loaded.show_frame(0)
+        qtbot.keyClick(loaded.focusWidget() or loaded, Qt.Key.Key_Down)
+        assert loaded.timeline.current_frame == SYNTH_ORIG_RISE
+        assert spin.value() == float(typed)
+
+    def test_hidden_spinbox_does_not_keep_the_keyboard(self, loaded, qtbot):
+        """Regression: clearing the ROIs while Known period was focused hid
+        the FPS verification row with focus still in it. Qt only moves focus
+        off a hidden widget to the next Tab stop, and there is none, so the
+        invisible spinbox went on taking the navigation keys."""
+        analyze(loaded, qtbot)
+        loaded.known_period_spin.setFocus()
+        assert loaded.known_period_spin.hasFocus()
+        loaded.clear_rois_btn.click()
+        assert not loaded.known_period_spin.isVisible()
+        assert loaded.focusWidget() is None
+        qtbot.keyClick(loaded.focusWidget() or loaded, Qt.Key.Key_Right)
+        assert loaded.timeline.current_frame == 1
 
     def test_in_out_marking(self, loaded, qtbot):
         loaded.show_frame(15)
