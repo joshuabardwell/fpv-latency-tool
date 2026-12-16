@@ -1,29 +1,42 @@
 """
 BrightnessGraphWidget — pyqtgraph plot showing mean-brightness traces for the
 Original (green) and Display (amber) ROIs, with derivative-based transition
-detection, transition pairing, and a yellow playhead.
+detection, edge measurement, transition pairing, the user's manual edits, and a
+yellow playhead (a triangle with a short stalk, anchored to the bottom of the
+plot).
 
 Transition detection:
   - Per-frame brightness *change* (np.diff) is compared against a delta threshold.
   - Consecutive frames that all exceed the threshold are collapsed into one event
-    at the frame of steepest change.
-  - Delta is auto-computed on set_data() (10% of combined brightness range, min 5)
-    unless set_data() is given one, and can be changed later via set_delta().
+    at the frame of steepest change: the transition's anchor.
+  - set_data() detects with the delta it is given, or with auto_delta() (10% of
+    the combined brightness range, min 5) when it is given none, and returns
+    the auto value either way. set_delta() changes it later.
+  - Each anchor is then measured (core.edges) for its first-light and fully-lit
+    frames, and manual edits (core.manual) are applied on top of that.
 
 Pairing:
   - Each Original transition is paired with the nearest following Display transition
-    of the same polarity (greedy, one-to-one).
-  - Paired markers keep their original color (green / amber).
+    of the same polarity (greedy, one-to-one), keyed on anchors.
+  - Paired markers keep their signal's marker color (dark green / dark amber).
   - Unmatched markers are overlaid in red.
-  - Connector lines link paired orig→disp markers at the top of the plot area.
+  - Connector lines link paired orig→disp anchors along the top of the plot area.
 
-Transition markers:
+Transition markers, drawn at first-light and at fully-lit (not at the anchor):
   ▲ triangle-up   = dark → light (rising)
   ▼ triangle-down = light → dark (falling)
+  ● small gray dot = the midpoint of the two, where the average is measured
+  × gray cross     = a transition the user has deleted
+  Outlines: magenta = failed a quality check, white = placed by hand.
+
+The graph handles four series, (original | display) x (rising | falling). They
+are described once, in the "series" section below, and everything that has to
+visit them goes through that description.
 """
 
 import math
-from dataclasses import replace
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pyqtgraph as pg
@@ -41,7 +54,7 @@ from core.manual import (
     rebind,
 )
 from core.view_range import MIN_ZOOM_FRAMES, center_range, clamp_range, pan_range, zoom_range
-from ui import focus
+from ui import focus, palette
 
 _WHEEL_ZOOM_IN  = 0.85          # per-notch scale factor when zooming in
 _WHEEL_ZOOM_OUT = 1.0 / _WHEEL_ZOOM_IN
@@ -49,9 +62,9 @@ _HOVER_HIT_R_PX = 10            # hover hit-test radius around a matched marker
 _CLICK_DRAG_THRESHOLD_PX = 4    # net displacement since press below which a
                                  # release counts as a click, not a drag
 
-_GREEN     = (0, 230, 0)
-_AMBER     = (255, 160, 0)
-_YELLOW    = (255, 204, 0)
+_GREEN     = palette.ORIGINAL
+_AMBER     = palette.DISPLAY
+_YELLOW    = palette.PLAYHEAD
 _RED       = (220, 50, 50)
 _HIGHLIGHT = (255, 255, 255)
 
@@ -68,7 +81,7 @@ _MUTED_MARKER = (110, 110, 110)
 # (green/amber signal, red unmatched, gray excluded) and an outline composes
 # with all of them instead of competing. Magenta because it is the one hue not
 # already carrying a meaning here — red would read as "unmatched".
-_WARN_OUTLINE = (230, 90, 230)
+_WARN_OUTLINE = palette.WARNING
 
 # Midpoint dot: the (first + full) / 2 position the average latency is measured
 # at. Dimmer and smaller than the two real markers on purpose — it is a derived
@@ -81,7 +94,7 @@ _MID_MARKER_SIZE = 5
 # warning outline above it composes with any fill, and it wins over the warning
 # outline when a marker would carry both: a hand-placed edge has already had the
 # question the warning was asking answered by a person looking at the footage.
-_MANUAL_OUTLINE = (255, 255, 255)
+_MANUAL_OUTLINE = palette.MANUAL
 
 # A transition the user has deleted. Still drawn — a deletion the user cannot
 # see is one they cannot check or undo — but as an inert cross rather than a
@@ -91,7 +104,7 @@ _DELETED_MARKER = (120, 120, 120)
 # The selection ring. Cyan is the one hue not already carrying a meaning here:
 # white is the matched-pair highlight, magenta the quality warning, red
 # unmatched, gray excluded/deleted.
-_SELECT_RING = (0, 210, 255)
+_SELECT_RING = palette.SELECTION
 
 _PLAYHEAD_SYMBOL_SIZE    = 16  # ScatterPlotItem `size=` -- must be >= 2x the
                                # farthest path point from the anchor (7px here)
@@ -126,6 +139,155 @@ def _make_playhead_symbol() -> QPainterPath:
 _PLAYHEAD_SYMBOL = _make_playhead_symbol()
 
 
+# ------------------------------------------------------------------ series
+#
+# The graph handles four series: (original | display) x (rising | falling).
+# Each is described once here; the widget's methods iterate these tables
+# instead of naming the four by hand.
+#
+# The descriptions hold attribute NAMES and read them off the widget on demand.
+# The widget's attributes stay the storage (the tests read `_rise_pairs`,
+# `_sc_rise_orig`, `_orig_edges` and the rest directly), so a description is
+# never a second copy that could go stale.
+#
+# The values of these constants are the strings used in the sidecar file, the
+# CLI and core/: they name those strings, they do not replace them.
+
+_ORIGINAL, _DISPLAY = "original", "display"
+_RISING, _FALLING, _BOTH = "rising", "falling", "both"
+
+
+@dataclass(frozen=True)
+class _Signal:
+    """One ROI's brightness trace."""
+
+    roi: str                        # _ORIGINAL | _DISPLAY
+    marker: tuple[int, int, int]    # fill of this signal's transition triangles
+    data_attr: str                  # np.ndarray | None: the brightness samples
+    edges_attr: str                 # dict[anchor, TransitionEdge], overrides applied
+    auto_edges_attr: str            # the same edges as measured, before overrides
+    quality_attr: str               # SignalQuality of the whole trace
+
+    def data(self, graph) -> np.ndarray | None:
+        return getattr(graph, self.data_attr)
+
+    def edges(self, graph) -> dict[int, TransitionEdge]:
+        return getattr(graph, self.edges_attr)
+
+    def auto_edges(self, graph) -> dict[int, TransitionEdge]:
+        return getattr(graph, self.auto_edges_attr)
+
+
+@dataclass(frozen=True)
+class _Direction:
+    """One polarity: what both signals' transitions of that polarity share."""
+
+    polarity: str                   # _RISING | _FALLING
+    symbol: str                     # pyqtgraph triangle symbol: "t1" is ▲, "t" is ▼
+    pairs_attr: str                 # list[LatencyPair]
+    excluded_idx_attr: str          # set[int]: excluded positions in the pairs list
+    unmatched_item_attr: str        # ScatterPlotItem: the red unmatched overlay
+
+    def pairs(self, graph) -> list[LatencyPair]:
+        return getattr(graph, self.pairs_attr)
+
+    def excluded_idx(self, graph) -> set[int]:
+        return getattr(graph, self.excluded_idx_attr)
+
+    def unmatched_item(self, graph) -> pg.ScatterPlotItem:
+        return getattr(graph, self.unmatched_item_attr)
+
+
+@dataclass(frozen=True)
+class _Series:
+    """One signal's transitions of one polarity."""
+
+    signal: _Signal
+    direction: _Direction
+    anchors_attr: str               # list[int]: anchor frames, deletions removed
+    unmatched_attr: str             # list[int]: the anchors pairing left unmatched
+    triangles_attr: str             # ScatterPlotItem: first-light/fully-lit markers
+    midpoints_attr: str             # ScatterPlotItem: the midpoint dots
+
+    @property
+    def roi(self) -> str:
+        return self.signal.roi
+
+    @property
+    def polarity(self) -> str:
+        return self.direction.polarity
+
+    @property
+    def key(self) -> tuple[str, str]:
+        """(roi, polarity): the key of _detected_anchors, and the first two
+        fields of a transition's identity in core.manual."""
+        return self.signal.roi, self.direction.polarity
+
+    @property
+    def brush(self) -> tuple[int, int, int]:
+        return self.signal.marker
+
+    def data(self, graph) -> np.ndarray | None:
+        return self.signal.data(graph)
+
+    def edges(self, graph) -> dict[int, TransitionEdge]:
+        return self.signal.edges(graph)
+
+    def anchors(self, graph) -> list[int]:
+        return getattr(graph, self.anchors_attr)
+
+    def unmatched(self, graph) -> list[int]:
+        return getattr(graph, self.unmatched_attr)
+
+    def triangles(self, graph) -> pg.ScatterPlotItem:
+        return getattr(graph, self.triangles_attr)
+
+    def midpoints(self, graph) -> pg.ScatterPlotItem:
+        return getattr(graph, self.midpoints_attr)
+
+
+_ORIG_SIGNAL = _Signal(
+    _ORIGINAL, _GREEN_MARKER, "_orig_data", "_orig_edges", "_orig_auto_edges", "_orig_quality")
+_DISP_SIGNAL = _Signal(
+    _DISPLAY, _AMBER_MARKER, "_disp_data", "_disp_edges", "_disp_auto_edges", "_disp_quality")
+_SIGNALS = (_ORIG_SIGNAL, _DISP_SIGNAL)
+
+_RISE = _Direction(_RISING, "t1", "_rise_pairs", "_rise_excluded_idx", "_sc_unmatched_rise")
+_FALL = _Direction(_FALLING, "t", "_fall_pairs", "_fall_excluded_idx", "_sc_unmatched_fall")
+_DIRECTIONS = (_RISE, _FALL)
+
+# Canonical order: original before display, and rising before falling within a
+# signal. This is the order the scatter items are added to the plot (so the
+# order they paint in), the order markers are redrawn, and the click tie-break
+# of _rebuild_marker_index.
+_SERIES = (
+    _Series(_ORIG_SIGNAL, _RISE,
+            "_rise_orig_frames", "_rise_orig_unmatched", "_sc_rise_orig", "_sc_mid_rise_orig"),
+    _Series(_ORIG_SIGNAL, _FALL,
+            "_fall_orig_frames", "_fall_orig_unmatched", "_sc_fall_orig", "_sc_mid_fall_orig"),
+    _Series(_DISP_SIGNAL, _RISE,
+            "_rise_disp_frames", "_rise_disp_unmatched", "_sc_rise_disp", "_sc_mid_rise_disp"),
+    _Series(_DISP_SIGNAL, _FALL,
+            "_fall_disp_frames", "_fall_disp_unmatched", "_sc_fall_disp", "_sc_mid_fall_disp"),
+)
+
+# The same four, polarity first: rising original, rising display, falling
+# original, falling display. Two sites have always visited the series in this
+# order and one of them (_hit_test_any_marker) breaks ties by it, so it is kept
+# as its own order instead of being folded into the canonical one.
+_SERIES_BY_POLARITY = tuple(s for d in _DIRECTIONS for s in _SERIES if s.direction is d)
+
+
+def _signal_for(roi: str) -> _Signal:
+    return _ORIG_SIGNAL if roi == _ORIGINAL else _DISP_SIGNAL
+
+
+def _series_for(roi: str, polarity: str) -> _Series:
+    signal = _signal_for(roi)
+    direction = _RISE if polarity == _RISING else _FALL
+    return next(s for s in _SERIES if s.signal is signal and s.direction is direction)
+
+
 # ------------------------------------------------------------------ widget
 
 class BrightnessGraphWidget(pg.PlotWidget):
@@ -137,9 +299,10 @@ class BrightnessGraphWidget(pg.PlotWidget):
     frame_clicked = pyqtSignal(int)                     # a click (not a drag) seeked here
     selection_changed = pyqtSignal(object)              # EditTarget | None -- the marker being edited
     # Emitted when a redetect re-resolved the user's edits onto moved anchors
-    # (core.manual.rebind). MainWindow owns the list and must only STORE what
-    # arrives here — calling set_manual_edits back would re-enter _redetect,
-    # the same non-reentrancy rule that governs set_excluded_pairs.
+    # (core.manual.rebind). ManualEditController (ui/edit_controller.py) owns
+    # the list and must only STORE what arrives here — calling set_manual_edits
+    # back would re-enter _redetect, the same non-reentrancy rule that governs
+    # set_excluded_pairs.
     manual_edits_rebound = pyqtSignal(object)           # list[ManualEdit]
 
     def __init__(self, parent=None):
@@ -169,31 +332,33 @@ class BrightnessGraphWidget(pg.PlotWidget):
         self._line_orig.setZValue(1)
         self._line_disp.setZValue(1)
 
-        # Transition scatter items: rising ▲ and falling ▼, per signal
-        self._sc_rise_orig = pg.ScatterPlotItem(pen=None, brush=pg.mkBrush(_GREEN_MARKER), size=9, symbol="t1")
-        self._sc_fall_orig = pg.ScatterPlotItem(pen=None, brush=pg.mkBrush(_GREEN_MARKER), size=9, symbol="t")
-        self._sc_rise_disp = pg.ScatterPlotItem(pen=None, brush=pg.mkBrush(_AMBER_MARKER), size=9, symbol="t1")
-        self._sc_fall_disp = pg.ScatterPlotItem(pen=None, brush=pg.mkBrush(_AMBER_MARKER), size=9, symbol="t")
-        for sc in (self._sc_rise_orig, self._sc_fall_orig, self._sc_rise_disp, self._sc_fall_disp):
+        # Transition scatter items, one per series: rising ▲ and falling ▼ in
+        # the signal's marker color. They become self._sc_rise_orig,
+        # _sc_fall_orig, _sc_rise_disp and _sc_fall_disp (the names are in
+        # _SERIES), added to the plot in that order.
+        for s in _SERIES:
+            sc = pg.ScatterPlotItem(
+                pen=None, brush=pg.mkBrush(s.brush), size=9, symbol=s.direction.symbol)
+            setattr(self, s.triangles_attr, sc)
             self.addItem(sc)
 
         # Midpoint dots, one per transition, at the derived (first+full)/2
         # position. Separate items from the triangles above because their x is
         # a half-frame that no brightness sample exists at, so their y has to be
-        # interpolated rather than looked up.
-        self._sc_mid_rise_orig = pg.ScatterPlotItem(pen=None, brush=pg.mkBrush(_MID_MARKER), size=_MID_MARKER_SIZE, symbol="o")
-        self._sc_mid_fall_orig = pg.ScatterPlotItem(pen=None, brush=pg.mkBrush(_MID_MARKER), size=_MID_MARKER_SIZE, symbol="o")
-        self._sc_mid_rise_disp = pg.ScatterPlotItem(pen=None, brush=pg.mkBrush(_MID_MARKER), size=_MID_MARKER_SIZE, symbol="o")
-        self._sc_mid_fall_disp = pg.ScatterPlotItem(pen=None, brush=pg.mkBrush(_MID_MARKER), size=_MID_MARKER_SIZE, symbol="o")
-        for sc in (self._sc_mid_rise_orig, self._sc_mid_fall_orig,
-                   self._sc_mid_rise_disp, self._sc_mid_fall_disp):
+        # interpolated rather than looked up. self._sc_mid_rise_orig and so on.
+        for s in _SERIES:
+            sc = pg.ScatterPlotItem(
+                pen=None, brush=pg.mkBrush(_MID_MARKER), size=_MID_MARKER_SIZE, symbol="o")
+            setattr(self, s.midpoints_attr, sc)
             self.addItem(sc)
 
-        # Unmatched transition markers (overlaid in red)
-        self._sc_unmatched_rise = pg.ScatterPlotItem(pen=None, brush=pg.mkBrush(_RED), size=10, symbol="t1")
-        self._sc_unmatched_fall = pg.ScatterPlotItem(pen=None, brush=pg.mkBrush(_RED), size=10, symbol="t")
-        self.addItem(self._sc_unmatched_rise)
-        self.addItem(self._sc_unmatched_fall)
+        # Unmatched transition markers (overlaid in red), one item per
+        # polarity: self._sc_unmatched_rise, self._sc_unmatched_fall.
+        for d in _DIRECTIONS:
+            sc = pg.ScatterPlotItem(
+                pen=None, brush=pg.mkBrush(_RED), size=10, symbol=d.symbol)
+            setattr(self, d.unmatched_item_attr, sc)
+            self.addItem(sc)
 
         # Transitions the user has deleted. One item for both polarities and
         # both signals: a deleted transition has no polarity-dependent meaning
@@ -258,8 +423,6 @@ class BrightnessGraphWidget(pg.PlotWidget):
         # Data state
         self._in_point  = 0
         self._n         = 0
-        self._orig_data: np.ndarray | None = None
-        self._disp_data: np.ndarray | None = None
         self._delta: float = 10.0
         self._min_spacing: int = 1
         self._max_latency: int = 0  # 0 = no limit
@@ -278,39 +441,39 @@ class BrightnessGraphWidget(pg.PlotWidget):
         self._pan_drag_start_screen_x = 0.0
         self._pan_drag_start_range = (0.0, 0.0)
 
-        # Cached per-polarity transition frame lists. These hold ANCHOR frames
-        # (steepest step) — what pairing, min-spacing and the period heuristic
-        # key on. The frames drawn and navigated to come from the edges below.
-        self._rise_orig_frames: list[int] = []
-        self._fall_orig_frames: list[int] = []
-        self._rise_disp_frames: list[int] = []
-        self._fall_disp_frames: list[int] = []
-
-        # Characterized extents, keyed by ABSOLUTE anchor frame (core.edges
+        # Everything the series tables name is created by this one call (and
+        # emptied by it again in clear_data):
+        #
+        # Per signal (_SIGNALS): _orig_data / _disp_data, the brightness
+        # arrays, None until set_data. _orig_edges / _disp_edges, the
+        # characterized extents keyed by ABSOLUTE anchor frame (core.edges
         # works in array-local indices; _characterize translates on the way out
         # so the rest of this widget only ever sees absolute video frames).
-        self._orig_edges: dict[int, TransitionEdge] = {}
-        self._disp_edges: dict[int, TransitionEdge] = {}
-        # The same edges as measured, BEFORE any manual override was applied.
-        # Kept so the edit panel can show what the algorithm said beside what
-        # the user chose, which is what makes Reset a meaningful offer.
-        self._orig_auto_edges: dict[int, TransitionEdge] = {}
-        self._disp_auto_edges: dict[int, TransitionEdge] = {}
-        self._orig_quality = SignalQuality(0.0, 0.0, 0.0, False, False)
-        self._disp_quality = SignalQuality(0.0, 0.0, 0.0, False, False)
+        # _orig_auto_edges / _disp_auto_edges, the same edges as measured,
+        # BEFORE any manual override was applied: kept so the edit panel can
+        # show what the algorithm said beside what the user chose, which is
+        # what makes Reset a meaningful offer. _orig_quality / _disp_quality.
+        #
+        # Per series (_SERIES): _rise_orig_frames, _fall_orig_frames,
+        # _rise_disp_frames, _fall_disp_frames. These hold ANCHOR frames
+        # (steepest step) — what pairing, min-spacing and the period heuristic
+        # key on. The frames drawn and navigated to come from the edges above.
+        # And _rise_orig_unmatched and so on: the anchors pairing left over.
+        #
+        # Per polarity (_DIRECTIONS): _rise_pairs / _fall_pairs, and
+        # _rise_excluded_idx / _fall_excluded_idx, the manually-excluded pair
+        # indices into those lists. The exclusion sets belong to the two
+        # ResultsPanels (ui/results_panel.py); MainWindow pushes a copy here
+        # through set_excluded_pairs. They are a pure rendering hint. Every
+        # redetect redraws without them, and MainWindow pushes them again from
+        # its pairs_updated handler.
+        self._reset_series_state()
+
         # Which marker frames belong to the original signal, so a frame looked
         # up in _frame_to_pair knows which brightness array to read its y from.
         self._orig_marker_frames: set[int] = set()
 
-        # Pairing state
-        self._rise_pairs: list[LatencyPair] = []
-        self._fall_pairs: list[LatencyPair] = []
-        self._rise_orig_unmatched: list[int] = []
-        self._fall_orig_unmatched: list[int] = []
-        self._rise_disp_unmatched: list[int] = []
-        self._fall_disp_unmatched: list[int] = []
-
-        self._polarity = "both"
+        self._polarity = _BOTH
         self._transition_frames: list[int] = []
         self._unmatched_frames: list[int] = []
 
@@ -333,16 +496,11 @@ class BrightnessGraphWidget(pg.PlotWidget):
         # deliberately ignores hover, unlike _resolve_highlight_pair().
         self._last_playhead_pair: LatencyPair | None = None
 
-        # Manually-excluded pair indices (into _rise_pairs/_fall_pairs), set by
-        # MainWindow via set_excluded_pairs — pure rendering hint, cleared
-        # implicitly on every redetect since the pairs lists are rebuilt.
-        self._rise_excluded_idx: set[int] = set()
-        self._fall_excluded_idx: set[int] = set()
-
-        # Manual editing (core.manual). MainWindow owns the authoritative list
-        # — it is what gets written to the sidecar — and pushes it here with
-        # set_manual_edits; this copy is what _redetect reads, and _redetect is
-        # also what re-resolves it onto moved anchors.
+        # Manual editing (core.manual). ManualEditController
+        # (ui/edit_controller.py) owns the authoritative list — it is what gets
+        # written to the sidecar — and pushes it here with set_manual_edits;
+        # this copy is what _redetect reads, and _redetect is also what
+        # re-resolves it onto moved anchors.
         self._manual_edits: list[ManualEdit] = []
         self._selection: EditTarget | None = None
         # Every marker frame -> the transition ends drawn there, in a stable
@@ -510,40 +668,30 @@ class BrightnessGraphWidget(pg.PlotWidget):
             self.visible_range_changed.emit(start, end)
 
     def clear_data(self) -> None:
-        self._orig_data = self._disp_data = None
         self._transition_frames = []
         self._unmatched_frames = []
-        # Fresh list per attribute — chained `a = b = []` would alias them.
-        self._rise_orig_frames, self._fall_orig_frames = [], []
-        self._rise_disp_frames, self._fall_disp_frames = [], []
-        self._rise_pairs, self._fall_pairs = [], []
-        self._rise_orig_unmatched, self._fall_orig_unmatched = [], []
-        self._rise_disp_unmatched, self._fall_disp_unmatched = [], []
+        # Data arrays, anchors, edges, quality, pairs, unmatched lists and
+        # excluded indices of every series.
+        self._reset_series_state()
         for item in (self._line_orig, self._line_disp):
             item.setData(x=[], y=[])
-        self._orig_edges, self._disp_edges = {}, {}
-        self._orig_auto_edges, self._disp_auto_edges = {}, {}
-        self._orig_quality = SignalQuality(0.0, 0.0, 0.0, False, False)
-        self._disp_quality = SignalQuality(0.0, 0.0, 0.0, False, False)
         self._orig_marker_frames = set()
         # The edit list itself deliberately survives: it belongs to the clip,
         # not to one extraction pass, so re-analyzing the same footage keeps the
-        # user's review. MainWindow replaces it when a different file is opened.
+        # user's review. MainWindow has ManualEditController load a new list
+        # when a different file is opened.
         self._frame_to_markers = {}
         # Also drops rebind's "previous pass": anchors from this data must not
         # be matched against whatever is loaded next.
         self._detected_anchors = {}
         self._max_latency_auto_pending = False
-        for sc in (self._sc_rise_orig, self._sc_fall_orig,
-                   self._sc_rise_disp, self._sc_fall_disp,
-                   self._sc_mid_rise_orig, self._sc_mid_fall_orig,
-                   self._sc_mid_rise_disp, self._sc_mid_fall_disp,
-                   self._sc_unmatched_rise, self._sc_unmatched_fall,
+        for sc in (*(s.triangles(self) for s in _SERIES),
+                   *(s.midpoints(self) for s in _SERIES),
+                   *(d.unmatched_item(self) for d in _DIRECTIONS),
                    self._sc_deleted, self._sc_selection):
             sc.setData(x=[], y=[])
         self._pair_connectors.setData(x=[], y=[])
         self._connector_excluded.setData(x=[], y=[])
-        self._rise_excluded_idx, self._fall_excluded_idx = set(), set()
         self._playhead_stalk.setVisible(False)
         self._playhead_marker.setVisible(False)
         self.setYRange(0, 255, padding=0.04)
@@ -566,54 +714,51 @@ class BrightnessGraphWidget(pg.PlotWidget):
         self.domain_changed.emit(0.0, -1.0)
         self.pairs_updated.emit()
 
+    # _transition_frames and _unmatched_frames are ascending (_apply_polarity
+    # builds each with sorted() over a set), which is what lets the four
+    # navigation methods bisect instead of scanning.
+
+    @staticmethod
+    def _first_after(frames: list[int], frame: int) -> int | None:
+        """The first entry of ascending `frames` that is > frame."""
+        i = bisect_right(frames, frame)
+        return frames[i] if i < len(frames) else None
+
+    @staticmethod
+    def _last_before(frames: list[int], frame: int) -> int | None:
+        """The last entry of ascending `frames` that is < frame."""
+        i = bisect_left(frames, frame)
+        return frames[i - 1] if i > 0 else None
+
     def next_transition(self, after_frame: int) -> int | None:
-        for f in self._transition_frames:
-            if f > after_frame:
-                return f
-        return None
+        return self._first_after(self._transition_frames, after_frame)
 
     def prev_transition(self, before_frame: int) -> int | None:
-        result = None
-        for f in self._transition_frames:
-            if f < before_frame:
-                result = f
-        return result
+        return self._last_before(self._transition_frames, before_frame)
 
     def next_unmatched(self, after_frame: int) -> int | None:
-        for f in self._unmatched_frames:
-            if f > after_frame:
-                return f
-        return None
+        return self._first_after(self._unmatched_frames, after_frame)
 
     def prev_unmatched(self, before_frame: int) -> int | None:
-        result = None
-        for f in self._unmatched_frames:
-            if f < before_frame:
-                result = f
-        return result
+        return self._last_before(self._unmatched_frames, before_frame)
 
     def get_pairs(self) -> list[LatencyPair]:
-        show_r = self._polarity in ("both", "rising")
-        show_f = self._polarity in ("both", "falling")
-        result: list[LatencyPair] = []
-        if show_r:
-            result.extend(self._rise_pairs)
-        if show_f:
-            result.extend(self._fall_pairs)
-        return sorted(result, key=lambda p: p.orig_frame)
+        # A stable sort over rising-then-falling: a rising and a falling pair
+        # with the same orig_frame keep that order.
+        return sorted(self._active_pairs(), key=lambda p: p.orig_frame)
 
     def get_pairs_for(self, polarity: str, *, active: str | None = None) -> list[LatencyPair]:
         """Returns this polarity's pairs ('rising' or 'falling'), or [] if
         `active` (defaults to the live polarity filter) hides that polarity."""
         gate = self._polarity if active is None else active
-        if gate not in ("both", polarity):
+        if gate not in (_BOTH, polarity):
             return []
-        return self._rise_pairs if polarity == "rising" else self._fall_pairs
+        return self._rise_pairs if polarity == _RISING else self._fall_pairs
 
     def get_orig_period_frames(self, polarity: str) -> float | None:
         """Average frame-spacing between consecutive same-polarity original transitions.
         Uses rising if polarity is 'both' or 'rising', falling otherwise."""
-        if polarity == "falling":
+        if polarity == _FALLING:
             frames = self._fall_orig_frames
         else:
             frames = self._rise_orig_frames if self._rise_orig_frames else self._fall_orig_frames
@@ -624,23 +769,64 @@ class BrightnessGraphWidget(pg.PlotWidget):
 
     def get_unmatched_counts(self) -> tuple[int, int]:
         """Returns (unmatched_orig, unmatched_disp) for the active polarity."""
-        show_r = self._polarity in ("both", "rising")
-        show_f = self._polarity in ("both", "falling")
         uo = ud = 0
-        if show_r:
-            uo += len(self._rise_orig_unmatched)
-            ud += len(self._rise_disp_unmatched)
-        if show_f:
-            uo += len(self._fall_orig_unmatched)
-            ud += len(self._fall_disp_unmatched)
+        for s in self._visible_series():
+            if s.signal is _ORIG_SIGNAL:
+                uo += len(s.unmatched(self))
+            else:
+                ud += len(s.unmatched(self))
         return uo, ud
+
+    # ----------------------------------------------------------------- series
+
+    def _reset_series_state(self) -> None:
+        """Create, or empty, every container the series tables name. A fresh
+        object per attribute: nothing here may be shared between two of them."""
+        for signal in _SIGNALS:
+            setattr(self, signal.data_attr, None)
+            setattr(self, signal.edges_attr, {})
+            setattr(self, signal.auto_edges_attr, {})
+            setattr(self, signal.quality_attr, SignalQuality(0.0, 0.0, 0.0, False, False))
+        for s in _SERIES:
+            setattr(self, s.anchors_attr, [])
+            setattr(self, s.unmatched_attr, [])
+        for d in _DIRECTIONS:
+            setattr(self, d.pairs_attr, [])
+            setattr(self, d.excluded_idx_attr, set())
+
+    def _shows(self, polarity: str) -> bool:
+        """Whether the Direction filter leaves this polarity on the graph."""
+        return self._polarity in (_BOTH, polarity)
+
+    def _visible_directions(self) -> list[_Direction]:
+        """The polarities being shown: rising before falling."""
+        return [d for d in _DIRECTIONS if self._shows(d.polarity)]
+
+    def _visible_series(self) -> list[_Series]:
+        """The series being shown, in canonical order (see _SERIES)."""
+        return [s for s in _SERIES if self._shows(s.polarity)]
+
+    def _visible_series_by_polarity(self) -> list[_Series]:
+        """The series being shown, rising before falling and original before
+        display within a polarity (see _SERIES_BY_POLARITY)."""
+        return [s for s in _SERIES_BY_POLARITY if self._shows(s.polarity)]
+
+    def _active_pairs(self) -> list[LatencyPair]:
+        """The pairs of the visible polarities, all rising ones before all
+        falling ones. Positions in this list are what _update_connectors'
+        excluded indices refer to."""
+        pairs: list[LatencyPair] = []
+        for d in self._visible_directions():
+            pairs.extend(d.pairs(self))
+        return pairs
 
     # ------------------------------------------------------- manual editing
 
     def set_manual_edits(self, edits: list[ManualEdit]) -> None:
-        """Adopt MainWindow's edit list and re-run the pipeline against it.
+        """Adopt ManualEditController's edit list and re-run the pipeline
+        against it.
 
-        MainWindow owns the list (it is what the sidecar stores); this is a
+        The controller owns the list (it is what the sidecar stores); this is a
         copy. A redetect follows because deletions change which transitions
         pair, and overrides change what every metric reads."""
         self._manual_edits = list(edits)
@@ -695,13 +881,13 @@ class BrightnessGraphWidget(pg.PlotWidget):
         return True
 
     def _edges_for(self, roi: str) -> dict[int, TransitionEdge]:
-        return self._orig_edges if roi == "original" else self._disp_edges
+        return _signal_for(roi).edges(self)
 
     def _auto_edges_for(self, roi: str) -> dict[int, TransitionEdge]:
-        return self._orig_auto_edges if roi == "original" else self._disp_auto_edges
+        return _signal_for(roi).auto_edges(self)
 
     def _data_for(self, roi: str) -> np.ndarray | None:
-        return self._orig_data if roi == "original" else self._disp_data
+        return _signal_for(roi).data(self)
 
     def edge_for(self, target: EditTarget) -> TransitionEdge | None:
         """The transition's measured extent as currently reported — overrides
@@ -739,9 +925,7 @@ class BrightnessGraphWidget(pg.PlotWidget):
         return edge.first_frame if target.which == "first" else edge.full_frame
 
     def _anchors_for(self, roi: str, polarity: str) -> list[int]:
-        if roi == "original":
-            return self._rise_orig_frames if polarity == "rising" else self._fall_orig_frames
-        return self._rise_disp_frames if polarity == "rising" else self._fall_disp_frames
+        return _series_for(roi, polarity).anchors(self)
 
     def _marker_y(self, target: EditTarget) -> float | None:
         frame = self.marker_frame(target)
@@ -770,21 +954,18 @@ class BrightnessGraphWidget(pg.PlotWidget):
     def _ordered_transitions(self) -> list[tuple[str, str, int]]:
         """Every selectable, non-deleted transition in the visible polarities,
         in the order the playhead meets them."""
-        show_r = self._polarity in ("both", "rising")
-        show_f = self._polarity in ("both", "falling")
         out: list[tuple[int, tuple[str, str, int]]] = []
-        groups = []
-        if show_r:
-            groups += [("original", "rising", self._rise_orig_frames, self._orig_edges),
-                       ("display", "rising", self._rise_disp_frames, self._disp_edges)]
-        if show_f:
-            groups += [("original", "falling", self._fall_orig_frames, self._orig_edges),
-                       ("display", "falling", self._fall_disp_frames, self._disp_edges)]
-        for roi, polarity, anchors, edges in groups:
-            for anchor in anchors:
+        # Visited polarity-first, as this method always has. The sort below
+        # decides the result: by frame, then by the transition tuple, which
+        # puts "display" before "original" and "falling" before "rising" at
+        # the same first-light frame. That differs from the click tie-break in
+        # _rebuild_marker_index (original first, rising first).
+        for s in self._visible_series_by_polarity():
+            edges = s.edges(self)
+            for anchor in s.anchors(self):
                 edge = edges.get(anchor)
                 frame = anchor if edge is None else edge.first_frame
-                out.append((frame, (roi, polarity, anchor)))
+                out.append((frame, (s.roi, s.polarity, anchor)))
         out.sort()
         return [t for _, t in out]
 
@@ -977,19 +1158,20 @@ class BrightnessGraphWidget(pg.PlotWidget):
         derived from it: deriving one from the other would change existing
         ring-highlight hover behavior in the case where the nearest marker
         overall is unmatched but a matched one is still within radius."""
-        show_r = self._polarity in ("both", "rising")
-        show_f = self._polarity in ("both", "falling")
         # Edge frames, not anchors: the anchor is no longer drawn, and snapping
         # to an invisible marker would be baffling. The midpoint dots are
         # deliberately excluded — seeking to a half-frame that no sample exists
         # at would be a lie.
-        candidates: list[tuple[int, np.ndarray]] = []
-        if show_r:
-            candidates += [(f, self._orig_data) for f in self._edge_frames(self._rise_orig_frames, self._orig_edges)]
-            candidates += [(f, self._disp_data) for f in self._edge_frames(self._rise_disp_frames, self._disp_edges)]
-        if show_f:
-            candidates += [(f, self._orig_data) for f in self._edge_frames(self._fall_orig_frames, self._orig_edges)]
-            candidates += [(f, self._disp_data) for f in self._edge_frames(self._fall_disp_frames, self._disp_edges)]
+        #
+        # Polarity-first order, unlike most sites: of two markers at exactly
+        # the same pixel distance the earlier candidate wins (the comparison
+        # below is strict), so rising beats falling, then original beats
+        # display, then the lower frame.
+        candidates: list[tuple[int, np.ndarray]] = [
+            (f, s.data(self))
+            for s in self._visible_series_by_polarity()
+            for f in self._edge_frames(s.anchors(self), s.edges(self))
+        ]
         # Last, so a live marker at the same distance keeps winning the tie.
         candidates += [(frame, data) for _, frame, data in self._visible_deleted()]
         best_frame, best_dist = None, _HOVER_HIT_R_PX
@@ -1044,24 +1226,26 @@ class BrightnessGraphWidget(pg.PlotWidget):
     # --------------------------------------------------------------- internals
 
     def _redetect(self) -> None:
-        sp = self._min_spacing
-        rise_orig = apply_min_spacing(
-            [self._in_point + i for i in find_rising(self._orig_data,  self._delta)], sp)
-        fall_orig = apply_min_spacing(
-            [self._in_point + i for i in find_falling(self._orig_data, self._delta)], sp)
-        rise_disp = apply_min_spacing(
-            [self._in_point + i for i in find_rising(self._disp_data,  self._delta)], sp)
-        fall_disp = apply_min_spacing(
-            [self._in_point + i for i in find_falling(self._disp_data, self._delta)], sp)
+        # This pass's anchors for each series, keyed (roi, polarity), before
+        # deletions.
+        detected: dict[tuple[str, str], list[int]] = {}
+        for s in _SERIES:
+            find = find_rising if s.polarity == _RISING else find_falling
+            detected[s.key] = apply_min_spacing(
+                [self._in_point + i for i in find(s.data(self), self._delta)],
+                self._min_spacing)
         # The previous pass's anchors, before its deletions: what rebind uses to
         # tell an anchor that moved from a different transition nearby.
         prev = self._detected_anchors
-        self._detected_anchors = {
-            ("original", "rising"): set(rise_orig),
-            ("original", "falling"): set(fall_orig),
-            ("display", "rising"): set(rise_disp),
-            ("display", "falling"): set(fall_disp),
-        }
+        self._detected_anchors = {key: set(anchors) for key, anchors in detected.items()}
+
+        # From here to pairing the steps are written out per signal, and
+        # pairing per polarity, instead of being driven from the series tables.
+        # core.manual and core.edges take one signal's rising and falling lists
+        # together, and pairing is original against display by definition, so
+        # each line already names exactly the series it needs.
+        rise_orig, fall_orig = detected[_ORIGINAL, _RISING], detected[_ORIGINAL, _FALLING]
+        rise_disp, fall_disp = detected[_DISPLAY, _RISING], detected[_DISPLAY, _FALLING]
 
         # Re-resolve the user's edits onto this pass's anchors before anything
         # keys on them, then drop the transitions they deleted. Deletion has to
@@ -1081,8 +1265,9 @@ class BrightnessGraphWidget(pg.PlotWidget):
         )
         if edits != self._manual_edits:
             self._manual_edits = edits
-            # Before pairs_updated, so MainWindow's handlers never see a list
-            # that disagrees with the pairs they are about to read.
+            # Before pairs_updated, so that signal's handlers in MainWindow,
+            # which read ManualEditController's list, never see one that
+            # disagrees with the pairs they are about to read.
             self.manual_edits_rebound.emit(list(edits))
 
         self._rise_orig_frames, self._fall_orig_frames = delete_anchors(
@@ -1220,15 +1405,11 @@ class BrightnessGraphWidget(pg.PlotWidget):
         The range check matters because the draw frame can be a pinned
         first_frame from before the in/out range was changed, which has no
         brightness sample to sit on."""
-        show_r = self._polarity in ("both", "rising")
-        show_f = self._polarity in ("both", "falling")
         out: list[tuple[EditTarget, int, np.ndarray]] = []
         for target, frame in self._deleted_targets():
-            if target.polarity == "rising" and not show_r:
+            if not self._shows(target.polarity):
                 continue
-            if target.polarity == "falling" and not show_f:
-                continue
-            data = self._orig_data if target.roi == "original" else self._disp_data
+            data = self._data_for(target.roi)
             if data is None or not (0 <= frame - self._in_point < len(data)):
                 continue
             out.append((target, frame, data))
@@ -1285,79 +1466,46 @@ class BrightnessGraphWidget(pg.PlotWidget):
         flash can put a rising transition's fully-lit frame on the very frame
         the following falling transition first departs from, and excluding one
         pair must not mute the other's marker."""
-        for anchors, edges, data, tri, mid, brush, excluded in (
-            (self._rise_orig_frames, self._orig_edges, self._orig_data,
-             self._sc_rise_orig, self._sc_mid_rise_orig, _GREEN_MARKER, rise_excluded),
-            (self._fall_orig_frames, self._orig_edges, self._orig_data,
-             self._sc_fall_orig, self._sc_mid_fall_orig, _GREEN_MARKER, fall_excluded),
-            (self._rise_disp_frames, self._disp_edges, self._disp_data,
-             self._sc_rise_disp, self._sc_mid_rise_disp, _AMBER_MARKER, rise_excluded),
-            (self._fall_disp_frames, self._disp_edges, self._disp_data,
-             self._sc_fall_disp, self._sc_mid_fall_disp, _AMBER_MARKER, fall_excluded),
-        ):
+        excluded = {_RISING: rise_excluded, _FALLING: fall_excluded}
+        for s in _SERIES:
+            anchors, edges, data = s.anchors(self), s.edges(self), s.data(self)
             self._populate(
-                self._edge_frames(anchors, edges), data, tri, brush,
-                excluded, self._flagged_frames(anchors, edges),
+                self._edge_frames(anchors, edges), data, s.triangles(self), s.brush,
+                excluded[s.polarity], self._flagged_frames(anchors, edges),
                 self._manual_frames(anchors, edges),
             )
-            self._populate_mid(anchors, edges, data, mid)
+            self._populate_mid(anchors, edges, data, s.midpoints(self))
         self._populate_deleted()
 
     def _apply_polarity(self) -> None:
-        show_r = self._polarity in ("both", "rising")
-        show_f = self._polarity in ("both", "falling")
-        self._sc_rise_orig.setVisible(show_r)
-        self._sc_rise_disp.setVisible(show_r)
-        self._sc_fall_orig.setVisible(show_f)
-        self._sc_fall_disp.setVisible(show_f)
-        self._sc_mid_rise_orig.setVisible(show_r)
-        self._sc_mid_rise_disp.setVisible(show_r)
-        self._sc_mid_fall_orig.setVisible(show_f)
-        self._sc_mid_fall_disp.setVisible(show_f)
-        self._sc_unmatched_rise.setVisible(show_r)
-        self._sc_unmatched_fall.setVisible(show_f)
+        for s in _SERIES:
+            shown = self._shows(s.polarity)
+            s.triangles(self).setVisible(shown)
+            s.midpoints(self).setVisible(shown)
+        for d in _DIRECTIONS:
+            d.unmatched_item(self).setVisible(self._shows(d.polarity))
         # One item carries the × of both polarities, so it is filtered by
         # redrawing rather than by visibility. Without this a Direction change
         # left the × of a now-hidden polarity on screen until the next redetect.
         self._populate_deleted()
 
         # Navigation lands on first-light: one stop per transition, not three.
-        frames: set[int] = set()
-        if show_r:
-            frames.update(self._first_frames(self._rise_orig_frames, self._orig_edges))
-            frames.update(self._first_frames(self._rise_disp_frames, self._disp_edges))
-        if show_f:
-            frames.update(self._first_frames(self._fall_orig_frames, self._orig_edges))
-            frames.update(self._first_frames(self._fall_disp_frames, self._disp_edges))
-        self._transition_frames = sorted(frames)
+        # Both lists are sets first, so the order the series are visited in
+        # does not matter here.
+        visible = self._visible_series()
+        self._transition_frames = sorted({
+            f for s in visible for f in self._first_frames(s.anchors(self), s.edges(self))
+        })
+        self._unmatched_frames = sorted({
+            f for s in visible for f in self._first_frames(s.unmatched(self), s.edges(self))
+        })
 
-        unmatched: set[int] = set()
-        if show_r:
-            unmatched.update(self._first_frames(self._rise_orig_unmatched, self._orig_edges))
-            unmatched.update(self._first_frames(self._rise_disp_unmatched, self._disp_edges))
-        if show_f:
-            unmatched.update(self._first_frames(self._fall_orig_unmatched, self._orig_edges))
-            unmatched.update(self._first_frames(self._fall_disp_unmatched, self._disp_edges))
-        self._unmatched_frames = sorted(unmatched)
+        # Both polarities' overlays are refilled whatever the filter says; the
+        # hidden one is simply not visible.
+        for d in _DIRECTIONS:
+            self._populate_unmatched(d)
 
-        # Unmatched markers overlay the same edge frames the normal markers use,
-        # so the red sits exactly on top of a triangle instead of beside it.
-        self._populate_unmatched(
-            self._edge_frames(self._rise_orig_unmatched, self._orig_edges), self._orig_data,
-            self._edge_frames(self._rise_disp_unmatched, self._disp_edges), self._disp_data,
-            self._sc_unmatched_rise,
-        )
-        self._populate_unmatched(
-            self._edge_frames(self._fall_orig_unmatched, self._orig_edges), self._orig_data,
-            self._edge_frames(self._fall_disp_unmatched, self._disp_edges), self._disp_data,
-            self._sc_unmatched_fall,
-        )
-
-        active_pairs: list[LatencyPair] = []
-        if show_r:
-            active_pairs.extend(self._rise_pairs)
-        if show_f:
-            active_pairs.extend(self._fall_pairs)
+        active_pairs = self._active_pairs()
         self._update_connectors(active_pairs)
 
         # Every marker frame of a matched pair maps back to it — four of them
@@ -1385,26 +1533,16 @@ class BrightnessGraphWidget(pg.PlotWidget):
         same frame: original before display, rising before falling, first-light
         before fully-lit. It has to be deterministic rather than merely
         sensible — clicking the same pixel twice must select the same thing."""
-        show_r = self._polarity in ("both", "rising")
-        show_f = self._polarity in ("both", "falling")
         index: dict[int, list[EditTarget]] = {}
 
         def add(frame: int, target: EditTarget) -> None:
             index.setdefault(frame, []).append(target)
 
-        groups = []
-        if show_r:
-            groups.append(("original", "rising", self._rise_orig_frames, self._orig_edges))
-            groups.append(("display", "rising", self._rise_disp_frames, self._disp_edges))
-        if show_f:
-            groups.append(("original", "falling", self._fall_orig_frames, self._orig_edges))
-            groups.append(("display", "falling", self._fall_disp_frames, self._disp_edges))
-        # Sorted so "original before display" holds regardless of the append
-        # order above, and rising before falling within a signal.
-        for roi, polarity, anchors, edges in sorted(
-            groups, key=lambda g: (g[0] != "original", g[1] != "rising")
-        ):
-            for anchor in anchors:
+        # Canonical series order: original before display, and rising before
+        # falling within a signal.
+        for s in self._visible_series():
+            roi, polarity, edges = s.roi, s.polarity, s.edges(self)
+            for anchor in s.anchors(self):
                 edge = edges.get(anchor)
                 if edge is None:
                     # Not characterizable, but still a real transition the user
@@ -1476,29 +1614,24 @@ class BrightnessGraphWidget(pg.PlotWidget):
         # excluded and flagged styling.
         item.setData(x=frame_list, y=y, **kwargs)
 
-    def _populate_unmatched(
-        self,
-        orig_frames: list[int],
-        orig_data: np.ndarray | None,
-        disp_frames: list[int],
-        disp_data: np.ndarray | None,
-        item: pg.ScatterPlotItem,
-    ) -> None:
-        if orig_data is None or disp_data is None:
-            item.setData(x=[], y=[])
-            return
+    def _populate_unmatched(self, direction: _Direction) -> None:
+        """Fill one polarity's red overlay with that polarity's unmatched
+        markers from every signal: the original's points first, then the
+        display's.
+
+        Unmatched markers overlay the same edge frames the normal markers use,
+        so the red sits exactly on top of a triangle instead of beside it."""
+        item = direction.unmatched_item(self)
+        series = [s for s in _SERIES if s.direction is direction]
         xs: list[float] = []
         ys: list[float] = []
-        for f in orig_frames:
-            xs.append(float(f))
-            ys.append(float(orig_data[f - self._in_point]))
-        for f in disp_frames:
-            xs.append(float(f))
-            ys.append(float(disp_data[f - self._in_point]))
-        if xs:
-            item.setData(x=xs, y=ys)
-        else:
-            item.setData(x=[], y=[])
+        if all(s.data(self) is not None for s in series):
+            for s in series:
+                data = s.data(self)
+                for f in self._edge_frames(s.unmatched(self), s.edges(self)):
+                    xs.append(float(f))
+                    ys.append(float(data[f - self._in_point]))
+        item.setData(x=xs, y=ys)
 
     def _update_connectors(
         self, pairs: list[LatencyPair], excluded_idx: frozenset[int] = frozenset()
@@ -1518,10 +1651,14 @@ class BrightnessGraphWidget(pg.PlotWidget):
         self._connector_excluded.setData(x=exc_xs, y=exc_ys)
 
     def set_excluded_pairs(self, rise_excluded_idx: set[int], fall_excluded_idx: set[int]) -> None:
-        """Pure rendering hint from MainWindow: mute markers/connectors for
-        manually-excluded pairs. Must NOT emit pairs_updated — MainWindow
-        clears its exclude sets in response to that signal, so re-emitting
-        here would immediately wipe the sets this call is applying."""
+        """Pure rendering hint: mute markers/connectors for manually-excluded
+        pairs. The sets belong to the two ResultsPanels; MainWindow passes
+        them on (_push_exclusions_to_graph), sometimes from inside a panel's
+        itemChanged handler.
+
+        Must NOT emit pairs_updated. MainWindow's handler for that signal
+        rebuilds both results tables, which that itemChanged handler must
+        never cause, and then calls this method again."""
         self._rise_excluded_idx = set(rise_excluded_idx)
         self._fall_excluded_idx = set(fall_excluded_idx)
 
@@ -1540,16 +1677,12 @@ class BrightnessGraphWidget(pg.PlotWidget):
             excluded_frames(self._fall_excluded_idx, self._fall_pairs),
         )
 
-        show_r = self._polarity in ("both", "rising")
-        show_f = self._polarity in ("both", "falling")
+        # The same list _active_pairs builds, with each polarity's excluded
+        # indices shifted to where its pairs start in it.
         active_pairs: list[LatencyPair] = []
         active_excluded: set[int] = set()
-        if show_r:
-            base = len(active_pairs)
-            active_pairs.extend(self._rise_pairs)
-            active_excluded |= {base + i for i in self._rise_excluded_idx if i < len(self._rise_pairs)}
-        if show_f:
-            base = len(active_pairs)
-            active_pairs.extend(self._fall_pairs)
-            active_excluded |= {base + i for i in self._fall_excluded_idx if i < len(self._fall_pairs)}
+        for d in self._visible_directions():
+            base, pairs = len(active_pairs), d.pairs(self)
+            active_pairs.extend(pairs)
+            active_excluded |= {base + i for i in d.excluded_idx(self) if i < len(pairs)}
         self._update_connectors(active_pairs, active_excluded)

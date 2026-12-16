@@ -12,11 +12,11 @@ from PyQt6.QtGui import QBrush, QColor, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import QLabel, QSizePolicy
 
 from core.roi import ROI
-from ui import focus
+from ui import focus, palette
 
 _COLORS: dict[str, QColor] = {
-    "original": QColor(0, 230, 0),    # bright green
-    "display":  QColor(255, 160, 0),  # amber
+    "original": QColor(*palette.ORIGINAL),  # bright green
+    "display":  QColor(*palette.DISPLAY),   # amber
 }
 
 

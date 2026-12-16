@@ -29,11 +29,11 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
-from ui import focus
+from ui import focus, palette
 
 _DIM = "#888888"
-_ACTIVE = "#00d2ff"      # matches the graph's selection ring
-_EDITED = "#ffffff"      # matches the graph's manual-marker outline
+_ACTIVE = palette.css(palette.SELECTION)   # the graph's selection ring
+_EDITED = palette.css(palette.MANUAL)      # the graph's manual-marker outline
 
 
 @dataclass(frozen=True)

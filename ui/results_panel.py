@@ -42,6 +42,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from ui import palette
 from ui.warning_text import warning_tooltip
 
 # Two-line headers: the frame columns report first-pixel, not the internal
@@ -120,7 +121,7 @@ def populate_results_model(
             # Explain what was seen, not which check fired — "unsteady-level"
             # names the code, not the problem.
             warn_item.setToolTip(warning_tooltip(warnings))
-            warn_item.setForeground(QBrush(QColor(230, 90, 230)))
+            warn_item.setForeground(QBrush(QColor(*palette.WARNING)))
 
         manual_ends = p.manual_ends()
         manual_item = QStandardItem("✎" if manual_ends else "")
@@ -131,7 +132,7 @@ def populate_results_model(
                 + " and ".join(manual_ends)
                 + ". Reset it from the Transition Editing panel."
             )
-            manual_item.setForeground(QBrush(QColor(255, 255, 255)))
+            manual_item.setForeground(QBrush(QColor(*palette.MANUAL)))
 
         model.appendRow([
             exclude_item,

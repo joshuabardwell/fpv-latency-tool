@@ -98,9 +98,12 @@ class BrightnessExtractor(QThread):
                         )
                     return
 
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                orig[i] = float(np.mean(gray[ro.y : ro.y + ro.height, ro.x : ro.x + ro.width]))
-                disp[i] = float(np.mean(gray[rd.y : rd.y + rd.height, rd.x : rd.x + rd.width]))
+                # The same implementation the live read-out uses. Cropping
+                # before the grayscale conversion gives bit-identical values to
+                # converting the whole frame first (pinned by tests/test_roi.py,
+                # TestMeanBrightnessMatchesWholeFrameConversion).
+                orig[i] = ro.mean_brightness(frame)
+                disp[i] = rd.mean_brightness(frame)
 
                 if (i + 1) % 30 == 0 or i == count - 1:
                     self.progress.emit(i + 1, count)

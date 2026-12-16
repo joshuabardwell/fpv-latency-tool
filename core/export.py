@@ -29,7 +29,12 @@ CSV_COLUMNS = [
 def pairs_to_rows(
     pairs: list[LatencyPair], fps: float, excluded_flags: list[bool] | None = None
 ) -> list[dict]:
-    assert excluded_flags is None or len(excluded_flags) == len(pairs)
+    if excluded_flags is not None and len(excluded_flags) != len(pairs):
+        # A real exception, not an assert: asserts are stripped under -O, and
+        # zip() below would then silently drop rows' flags or pairs' rows.
+        raise ValueError(
+            f"excluded_flags has {len(excluded_flags)} entries for {len(pairs)} pairs"
+        )
     rows = [
         {
             "#": i,
