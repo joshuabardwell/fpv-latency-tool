@@ -144,6 +144,9 @@ class MainWindow(QMainWindow):
         # the next Analyze, so it doesn't shift out from under a loaded result
         # set just because the user is browsing the Direction pulldown.
         self._results_polarity: str | None = None
+        # Set by an Analyze click, moved into _results_polarity when that
+        # run's results arrive.
+        self._pending_results_polarity: str | None = None
 
         # Signature of the pair list the panels' exclusion sets were built
         # against: (orig_frame, disp_frame) per pair, per direction. Exclusions
@@ -673,8 +676,8 @@ class MainWindow(QMainWindow):
         self._playback_timer.stop()
         self._stop_extractor()
         self._clear_brightness()
-        self._delta_override.user_set = False
-        self._max_latency_override.user_set = False
+        self._delta_override.reset()
+        self._max_latency_override.reset()
         if self.reader is not None:
             self.reader.release()
         self.reader = new_reader
@@ -1211,12 +1214,11 @@ class MainWindow(QMainWindow):
         if roi_orig is None or roi_disp is None:
             return
 
-        self._results_polarity = self.polarity_combo.currentData()
-        # Clicking Analyze is an explicit "start this measurement over", so it
-        # drops the exclusions unconditionally — even if the run happens to
-        # produce byte-identical pairs, which the signature comparison in
-        # _on_pairs_rebuilt would otherwise treat as nothing having changed.
-        self._pair_signature = None
+        # The Direction in effect at the click is what the results will be
+        # gated by, but it is only pinned when they arrive
+        # (_on_extract_finished). Until then the tables still show the previous
+        # run and must keep being read under the previous run's polarity.
+        self._pending_results_polarity = self.polarity_combo.currentData()
 
         # A replaced-but-still-running worker would be garbage collected
         # while its thread is alive (hard crash) — make sure it is done.
@@ -1288,6 +1290,14 @@ class MainWindow(QMainWindow):
         self._brightness_original = orig
         self._brightness_display = disp
         self._extraction_in_point = first_frame
+        if self._pending_results_polarity is not None:
+            self._results_polarity = self._pending_results_polarity
+            self._pending_results_polarity = None
+            # Analyze is an explicit "start this measurement over", so its
+            # results drop the exclusions unconditionally, even if the run
+            # produces byte-identical pairs, which the signature comparison in
+            # _on_pairs_rebuilt would otherwise treat as nothing having changed.
+            self._pair_signature = None
         # Both parameters are settled before the graph sees the data, so the
         # pipeline runs once with its final settings. Detecting at the auto
         # delta first and the user's delta second would rebind manual edits
@@ -1768,13 +1778,13 @@ class MainWindow(QMainWindow):
         # A user-chosen threshold survives re-analysis; only an untouched
         # spinbox gets the auto-computed value (programmatic updates go
         # through blockSignals and don't land here).
-        self._delta_override.user_set = True
+        self._delta_override.user_edited()
         self.brightness_graph.set_delta(float(value))
 
     def _on_max_latency_spin_changed(self, value: int) -> None:
         # Same pattern as _on_delta_spin_changed: a user-chosen cap survives
         # re-analysis; only an untouched spinbox gets the auto-computed value.
-        self._max_latency_override.user_set = True
+        self._max_latency_override.user_edited()
         self.brightness_graph.set_max_latency(value)
 
     def _on_max_latency_auto_clicked(self) -> None:
@@ -1783,7 +1793,7 @@ class MainWindow(QMainWindow):
         # Always mark as a deliberate override, even if the computed value
         # happens to match what's already shown (setValue alone wouldn't
         # emit valueChanged, and user_set must still flip).
-        self._max_latency_override.user_set = True
+        self._max_latency_override.user_edited()
         self._max_latency_override.show(value)
         self.brightness_graph.set_max_latency(value)
 
@@ -1809,6 +1819,7 @@ class MainWindow(QMainWindow):
         self.pairs_label.setText("")
         self.fps_verify_widget.hide()
         self._results_polarity = None
+        self._pending_results_polarity = None
         self._update_results_table()
         self.export_csv_btn.setEnabled(False)
 

@@ -1417,3 +1417,40 @@ class TestManualEditingSelection:
         g.clear_data()
         assert g.selection() is None
         assert list(g._sc_selection.data["x"]) == []
+
+
+class TestCoincidentMarkerOrder:
+    """Markers that land on the same frame, or at the same pixel distance from
+    the cursor, used to be ordered three different ways."""
+
+    @staticmethod
+    def _coincident(qtbot):
+        # Display identical to original: every transition of one signal shares
+        # its frame with the same transition of the other. Starts bright, so
+        # the earliest transition is a falling one.
+        block = [220.0] * 6
+        orig = np.array((block + [20.0] * 6) * 3 + block)
+        g = make_graph(qtbot)
+        g.set_data(orig, orig.copy(), in_point=0)
+        return g
+
+    def test_up_down_walks_coincident_transitions_in_click_order(self, qtbot):
+        g = self._coincident(qtbot)
+        ordered = g._ordered_transitions()
+        assert len(ordered) == 12
+        by_click = [
+            t.transition
+            for frame in sorted(g._frame_to_markers)
+            for t in g._frame_to_markers[frame] if t.which == "first"
+        ]
+        assert ordered == by_click
+        assert [roi for roi, _, _ in ordered[:2]] == ["original", "display"]
+
+    def test_equally_distant_markers_resolve_to_the_lower_frame(self, qtbot, monkeypatch):
+        g = self._coincident(qtbot)
+        # Every marker reports the same widget position, so all are tied.
+        monkeypatch.setattr(g, "mapFromScene", lambda _pt: QPointF(5.0, 0.0))
+        first_falling = min(f for (_, pol, f) in g._ordered_transitions() if pol == "falling")
+        first_rising = min(f for (_, pol, f) in g._ordered_transitions() if pol == "rising")
+        assert first_falling < first_rising
+        assert g._hit_test_any_marker(QPointF(5.0, 0.0)) == first_falling

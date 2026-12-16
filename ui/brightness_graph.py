@@ -272,9 +272,9 @@ _SERIES = (
 )
 
 # The same four, polarity first: rising original, rising display, falling
-# original, falling display. Two sites have always visited the series in this
-# order and one of them (_hit_test_any_marker) breaks ties by it, so it is kept
-# as its own order instead of being folded into the canonical one.
+# original, falling display. Two sites visit the series in this order; neither
+# result depends on it (_ordered_transitions sorts by the canonical order and
+# _hit_test_any_marker breaks ties by frame).
 _SERIES_BY_POLARITY = tuple(s for d in _DIRECTIONS for s in _SERIES if s.direction is d)
 
 
@@ -954,20 +954,21 @@ class BrightnessGraphWidget(pg.PlotWidget):
     def _ordered_transitions(self) -> list[tuple[str, str, int]]:
         """Every selectable, non-deleted transition in the visible polarities,
         in the order the playhead meets them."""
-        out: list[tuple[int, tuple[str, str, int]]] = []
-        # Visited polarity-first, as this method always has. The sort below
-        # decides the result: by frame, then by the transition tuple, which
-        # puts "display" before "original" and "falling" before "rising" at
-        # the same first-light frame. That differs from the click tie-break in
-        # _rebuild_marker_index (original first, rising first).
-        for s in self._visible_series_by_polarity():
+        out: list[tuple[int, int, int, tuple[str, str, int]]] = []
+        # Sorted by frame, then by canonical series order (original before
+        # display, rising before falling), so transitions sharing a first-light
+        # frame are walked in the order a click on that frame offers them
+        # (_rebuild_marker_index).
+        for rank, s in enumerate(_SERIES):
+            if not self._shows(s.polarity):
+                continue
             edges = s.edges(self)
             for anchor in s.anchors(self):
                 edge = edges.get(anchor)
                 frame = anchor if edge is None else edge.first_frame
-                out.append((frame, (s.roi, s.polarity, anchor)))
+                out.append((frame, rank, anchor, (s.roi, s.polarity, anchor)))
         out.sort()
-        return [t for _, t in out]
+        return [t for *_, t in out]
 
     def _update_selection_marker(self) -> None:
         """Draw the selection ring, and drop a selection whose transition a
@@ -1163,10 +1164,9 @@ class BrightnessGraphWidget(pg.PlotWidget):
         # deliberately excluded — seeking to a half-frame that no sample exists
         # at would be a lie.
         #
-        # Polarity-first order, unlike most sites: of two markers at exactly
-        # the same pixel distance the earlier candidate wins (the comparison
-        # below is strict), so rising beats falling, then original beats
-        # display, then the lower frame.
+        # Of two markers at exactly the same pixel distance the lower frame
+        # wins, whichever series each belongs to. Only the frame is returned,
+        # so nothing else needs ordering.
         candidates: list[tuple[int, np.ndarray]] = [
             (f, s.data(self))
             for s in self._visible_series_by_polarity()
@@ -1179,7 +1179,8 @@ class BrightnessGraphWidget(pg.PlotWidget):
             y = float(data[frame - self._in_point])
             widget_pt = self.mapFromScene(self._vb.mapViewToScene(QPointF(frame, y)))
             dist = abs(widget_pt.x() - pos.x())
-            if dist < best_dist:
+            if dist < best_dist or (
+                    dist == best_dist and best_frame is not None and frame < best_frame):
                 best_frame, best_dist = frame, dist
         return best_frame
 
