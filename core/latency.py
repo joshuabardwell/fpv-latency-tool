@@ -120,7 +120,7 @@ class LatencyPair:
         """Which ends were placed by hand, for the results-table tooltip."""
         return tuple(
             name
-            for name, edge in (("source", self.orig_edge), ("display", self.disp_edge))
+            for name, edge in (("original", self.orig_edge), ("display", self.disp_edge))
             if edge is not None and edge.manual
         )
 

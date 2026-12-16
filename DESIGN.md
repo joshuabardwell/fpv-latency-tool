@@ -104,6 +104,10 @@ importable without a GUI. `ui/` depends on `core/`, never the other way around.
    (first use of a proxy model in this codebase) so the "Show Excluded"
    filter doesn't require rebuilding the underlying `QStandardItemModel` —
    avoids reentering the model's own `itemChanged` signal from its handler.
+   When a direction's exclude set becomes empty by any route, its Show
+   Excluded filter turns off (`_sync_exclude_controls`, which every route
+   ends in): the button is disabled with nothing excluded, so a filter left
+   on would show an empty table the user could not get out of.
    The playhead landing on a matched frame also tints that pair's row (not
    the Exclude column, to avoid the same reentrance) and scrolls it into
    view, via a second, playhead-only signal (`playhead_pair_changed`) kept
@@ -643,7 +647,14 @@ keys *move* it.
 A deleted transition stays drawn (a dim grey ×) and stays selectable. A deletion
 the user cannot see is one they cannot check, and one they cannot select is one
 they cannot undo. It is excluded from pairing, from Up/Down navigation and from
-the unmatched list.
+the unmatched list. Because Up/Down skip it, a click is the only way back to it
+once the selection has moved on, so the × is a hover and click-snap target like
+a live marker (`_hit_test_any_marker`); the matched-pair ring hit-test ignores
+it. Drawing, hit-testing and the click-to-select index all read
+`_visible_deleted()`, which leaves out a × in a hidden polarity and one whose
+draw frame (a `first_frame` pinned before the in/out range changed) is outside
+the analysed range. `_apply_polarity` redraws it too, so the × follows a
+Direction change at once instead of waiting for the next redetect.
 
 ## The settings sidecar
 

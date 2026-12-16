@@ -814,10 +814,17 @@ class BrightnessGraphWidget(pg.PlotWidget):
         deliberate: setMouseEnabled(x=False, y=False) already suppresses the
         ViewBox's own wheel-zoom, but this replaces it outright rather than
         layering on top of it."""
+        dy = event.angleDelta().y()
+        if dy == 0:
+            # A horizontal wheel or a sideways trackpad scroll: there is no
+            # zoom direction in it, and treating it as zoom-out made the graph
+            # jump on an incidental sideways swipe.
+            event.ignore()
+            return
         if self._range_hi <= self._range_lo:
             return
         anchor = self._scene_x_to_data(event.position())
-        factor = _WHEEL_ZOOM_IN if event.angleDelta().y() > 0 else _WHEEL_ZOOM_OUT
+        factor = _WHEEL_ZOOM_IN if dy > 0 else _WHEEL_ZOOM_OUT
         self._apply_zoom(factor, anchor)
         event.accept()
 
@@ -966,7 +973,9 @@ class BrightnessGraphWidget(pg.PlotWidget):
     def _hit_test_any_marker(self, pos) -> int | None:
         """Like _hover_hit_test (also X-only, same reasoning), but considers
         every visible transition marker (matched AND unmatched), not just
-        matched pairs. Kept independent of _hover_hit_test rather than
+        matched pairs, and the × of every visible deleted transition: a click
+        is the only way to select a deleted one again once the selection has
+        moved on, since Up/Down skip it. Kept independent of _hover_hit_test rather than
         derived from it: deriving one from the other would change existing
         ring-highlight hover behavior in the case where the nearest marker
         overall is unmatched but a matched one is still within radius."""
@@ -983,6 +992,8 @@ class BrightnessGraphWidget(pg.PlotWidget):
         if show_f:
             candidates += [(f, self._orig_data) for f in self._edge_frames(self._fall_orig_frames, self._orig_edges)]
             candidates += [(f, self._disp_data) for f in self._edge_frames(self._fall_disp_frames, self._disp_edges)]
+        # Last, so a live marker at the same distance keeps winning the tie.
+        candidates += [(frame, data) for _, frame, data in self._visible_deleted()]
         best_frame, best_dist = None, _HOVER_HIT_R_PX
         for frame, data in candidates:
             y = float(data[frame - self._in_point])
@@ -1201,11 +1212,19 @@ class BrightnessGraphWidget(pg.PlotWidget):
             ))
         return out
 
-    def _populate_deleted(self) -> None:
+    def _visible_deleted(self) -> list[tuple[EditTarget, int, np.ndarray]]:
+        """(target, draw frame, that signal's brightness array) for every
+        deleted transition whose × is on the graph: in a visible polarity and
+        at a frame inside the analysed range. Drawing, hit-testing and the
+        click-to-select index all read this one list, so a × is selectable
+        exactly when it is drawn.
+
+        The range check matters because the draw frame can be a pinned
+        first_frame from before the in/out range was changed, which has no
+        brightness sample to sit on."""
         show_r = self._polarity in ("both", "rising")
         show_f = self._polarity in ("both", "falling")
-        xs: list[float] = []
-        ys: list[float] = []
+        out: list[tuple[EditTarget, int, np.ndarray]] = []
         for target, frame in self._deleted_targets():
             if target.polarity == "rising" and not show_r:
                 continue
@@ -1214,6 +1233,13 @@ class BrightnessGraphWidget(pg.PlotWidget):
             data = self._orig_data if target.roi == "original" else self._disp_data
             if data is None or not (0 <= frame - self._in_point < len(data)):
                 continue
+            out.append((target, frame, data))
+        return out
+
+    def _populate_deleted(self) -> None:
+        xs: list[float] = []
+        ys: list[float] = []
+        for _, frame, data in self._visible_deleted():
             xs.append(float(frame))
             ys.append(float(data[frame - self._in_point]))
         self._sc_deleted.setData(x=xs, y=ys)
@@ -1292,6 +1318,10 @@ class BrightnessGraphWidget(pg.PlotWidget):
         self._sc_mid_fall_disp.setVisible(show_f)
         self._sc_unmatched_rise.setVisible(show_r)
         self._sc_unmatched_fall.setVisible(show_f)
+        # One item carries the × of both polarities, so it is filtered by
+        # redrawing rather than by visibility. Without this a Direction change
+        # left the × of a now-hidden polarity on screen until the next redetect.
+        self._populate_deleted()
 
         # Navigation lands on first-light: one stop per transition, not three.
         frames: set[int] = set()
@@ -1387,11 +1417,7 @@ class BrightnessGraphWidget(pg.PlotWidget):
                 if edge.full_frame != edge.first_frame:
                     add(edge.full_frame, EditTarget(roi, polarity, anchor, "full"))
 
-        for target, frame in self._deleted_targets():
-            if target.polarity == "rising" and not show_r:
-                continue
-            if target.polarity == "falling" and not show_f:
-                continue
+        for target, frame, _ in self._visible_deleted():
             add(frame, target)
 
         self._frame_to_markers = index

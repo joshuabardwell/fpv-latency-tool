@@ -61,7 +61,7 @@ class SelectionInfo:
 
 
 def roi_label(roi: str) -> str:
-    return "Source" if roi == "original" else "Display"
+    return "Original" if roi == "original" else "Display"
 
 
 def polarity_label(polarity: str) -> str:

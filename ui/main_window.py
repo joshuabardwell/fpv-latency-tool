@@ -1952,6 +1952,17 @@ class MainWindow(QMainWindow):
             clear_btn, show_btn = self.fall_clear_excluded_btn, self.fall_show_excluded_btn
             flagged_btn, pairs = self.fall_exclude_flagged_btn, fall_pairs
         has_excluded = bool(excluded)
+        if show_only and not has_excluded:
+            # The last exclusion in this direction is gone, by whichever route.
+            # Left on, the filter would show an empty table behind a disabled
+            # button, with no way back to the full list.
+            show_only = False
+            if direction == "rising":
+                self._rise_show_excluded_only = False
+                self._rise_results_proxy.set_show_only(False)
+            else:
+                self._fall_show_excluded_only = False
+                self._fall_results_proxy.set_show_only(False)
         clear_btn.setEnabled(has_excluded)
         show_btn.setEnabled(has_excluded)
         show_btn.blockSignals(True)

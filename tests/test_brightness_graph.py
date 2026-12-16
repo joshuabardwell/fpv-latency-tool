@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
-from PyQt6.QtGui import QMouseEvent
+from PyQt6.QtGui import QMouseEvent, QWheelEvent
 from pyqtgraph.graphicsItems.ScatterPlotItem import Symbols
 
 from core.manual import EditTarget, ManualEdit
@@ -451,6 +451,38 @@ class TestBrightnessGraphWheelZoom:
         g = make_graph(qtbot)
         g._apply_zoom(0.5, anchor=0)  # must not raise despite no domain
         assert (g._visible_start, g._visible_end) == (0.0, 0.0)
+
+    @staticmethod
+    def _wheel(g, dx, dy):
+        pos = QPointF(g.width() / 2, g.height() / 2)
+        return QWheelEvent(
+            pos, QPointF(g.mapToGlobal(pos.toPoint())), QPoint(0, 0), QPoint(dx, dy),
+            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase, False,
+        )
+
+    def test_vertical_wheel_zooms_in_and_out(self, qtbot):
+        g = load_graph(qtbot, n=200, in_point=1000)
+        full = g._visible_end - g._visible_start
+        g.wheelEvent(self._wheel(g, 0, 120))
+        zoomed = g._visible_end - g._visible_start
+        assert zoomed < full
+        g.wheelEvent(self._wheel(g, 0, -120))
+        assert g._visible_end - g._visible_start > zoomed
+
+    def test_sideways_wheel_does_not_zoom(self, qtbot):
+        """Regression: a wheel event with no vertical delta (horizontal wheel,
+        sideways trackpad scroll) fell into the zoom-out branch."""
+        g = load_graph(qtbot, n=200, in_point=1000)
+        g._apply_zoom(0.5, anchor=1100)
+        before = (g._visible_start, g._visible_end)
+        seen = []
+        g.visible_range_changed.connect(lambda s, e: seen.append((s, e)))
+        event = self._wheel(g, 120, 0)
+        g.wheelEvent(event)
+        assert (g._visible_start, g._visible_end) == before
+        assert seen == []
+        assert not event.isAccepted()
 
 
 class TestBrightnessGraphClickDragPan:
@@ -1306,6 +1338,73 @@ class TestManualEditingSelection:
         g.set_manual_edits([ManualEdit("display", "rising", 9, deleted=True)])
         assert g.select_frame(9)
         assert g.is_deleted(g.selection())
+
+    def test_clicking_a_deleted_cross_selects_it(self, qtbot):
+        """Regression: the hover/click hit-test only knew the markers left
+        after deletions, so a click on the × counted as bare graph and cleared
+        the selection. Up/Down skip a deleted transition, so the click is the
+        only way back to it."""
+        g = load_graph_with_ramps(qtbot)
+        deleted = EditTarget("display", "rising", 9, "first")
+        g.set_manual_edits([ManualEdit("display", "rising", 9, deleted=True)])
+        g.select_frame(5)  # the selection has moved on to another transition
+        pos = _marker_widget_pos(g, 9, "disp")
+        seeks = []
+        g.frame_clicked.connect(seeks.append)
+
+        _move(g, pos)
+        assert g._hover_any_marker_frame == 9
+        assert g._hover_line.isVisible() and g._hover_line.value() == 9
+        assert g.cursor().shape() == Qt.CursorShape.PointingHandCursor
+
+        _press(g, pos)
+        _release(g, pos)
+        assert g.selection() == deleted
+        assert g.is_deleted(g.selection())
+        assert seeks == [9]
+
+    def test_a_deleted_cross_in_a_hidden_polarity_is_not_a_click_target(self, qtbot):
+        g = load_graph_with_ramps(qtbot)
+        g.set_manual_edits([ManualEdit("display", "rising", 9, deleted=True)])
+        g.set_polarity("falling")
+        pos = _marker_widget_pos(g, 9, "disp")
+        assert g._hit_test_any_marker(pos) is None
+        _move(g, pos)
+        _press(g, pos)
+        _release(g, pos)
+        assert g.selection() is None
+
+    def test_a_direction_change_hides_and_restores_a_deleted_cross(self, qtbot):
+        """Regression: the × was only redrawn by a redetect, so switching
+        Direction left the × of a now-hidden polarity on screen."""
+        g = load_graph_with_ramps(qtbot)
+        g.set_manual_edits([ManualEdit("display", "rising", 9, deleted=True)])
+        assert list(g._sc_deleted.data["x"]) == [9.0]
+        g.set_polarity("falling")
+        assert list(g._sc_deleted.data["x"]) == []
+        g.set_polarity("rising")
+        assert list(g._sc_deleted.data["x"]) == [9.0]
+        g.set_polarity("both")
+        assert list(g._sc_deleted.data["x"]) == [9.0]
+
+    def test_a_deleted_cross_outside_the_analysed_range_is_inert(self, qtbot):
+        """A deleted edit can carry a first_frame pinned before the in/out
+        range changed. It has no sample to be drawn on, so it must not be
+        indexed for selection or hit-tested either."""
+        g = load_graph_with_ramps(qtbot)
+        g.set_manual_edits([
+            ManualEdit("display", "rising", 9, first_frame=500, deleted=True)
+        ])
+        assert list(g._sc_deleted.data["x"]) == []
+        assert 500 not in g._frame_to_markers
+        assert not g.select_frame(500)
+        for frame in (0, 9, 29):
+            pos = _marker_widget_pos(g, frame, "disp")
+            assert g._hit_test_any_marker(pos) != 500
+            _move(g, pos)
+            _press(g, pos)
+            _release(g, pos)
+        assert g.marker_frame(EditTarget("display", "rising", 9, "first")) == 500
 
     def test_transition_position_counts_the_navigation_stops(self, qtbot):
         g = load_graph_with_ramps(qtbot)

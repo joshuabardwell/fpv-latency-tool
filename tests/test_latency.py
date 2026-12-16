@@ -214,3 +214,16 @@ class TestPairTransitionsEdgeAttachment:
         )
         assert frames(bare) == frames(withe) == [(28, 30)]
         assert (ubo, ubd) == (uwo, uwd) == ([10], [])
+
+
+class TestManualEnds:
+    def test_the_original_end_is_named_original(self):
+        """User-visible (the results table's tooltip), so it uses the name the
+        whole UI uses for that ROI rather than "source"."""
+        from dataclasses import replace
+
+        orig = replace(edge(10, 8, 12), manual=True)
+        disp = replace(edge(22, 20, 28), manual=True)
+        assert LatencyPair(10, 22, "rising", orig, disp).manual_ends() == ("original", "display")
+        assert LatencyPair(10, 22, "rising", orig, edge(22, 20, 28)).manual_ends() == ("original",)
+        assert LatencyPair(10, 22, "rising", edge(10, 8, 12), disp).manual_ends() == ("display",)
