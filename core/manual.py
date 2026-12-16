@@ -36,6 +36,7 @@ transition behind the user's back. Deleting one removes an anchor and therefore
 does re-pair, which is the entire point of offering it.
 """
 
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 
 from core.edges import (
@@ -49,8 +50,9 @@ from core.edges import (
 # or Max Latency change (neither reaches core.detection); a Min DeltaBrightness
 # or Min Spacing change shifts them by a frame or two, since the steepest step of
 # a real transition stays where it is and only the run collapsed around it grows.
-# Wide enough to track that, narrow enough that an edit can never migrate onto a
-# genuinely different transition.
+# Wide enough to track that. The window alone does not stop an edit reaching a
+# different transition that lies within it; `rebind` does that by matching the
+# previous pass's anchors to the new ones (see its docstring).
 REBIND_WINDOW_FRAMES = 5
 
 # Warnings dropped from an edge the user has placed. Both describe how confident
@@ -127,44 +129,90 @@ def rebind(
     fall_anchors: list[int],
     roi: str,
     window: int = REBIND_WINDOW_FRAMES,
+    prev_rise_anchors: Iterable[int] | None = None,
+    prev_fall_anchors: Iterable[int] | None = None,
 ) -> list[ManualEdit]:
     """Re-resolve one ROI's edits against a fresh set of anchors.
 
-    Each edit takes the nearest same-polarity anchor within `window`, one-to-one;
-    nearest wins and ties break to the lower anchor frame, so the result does not
-    depend on the order the user happened to make the edits in. The edit's
-    recorded `anchor_frame` is updated to whatever it bound to, so a series of
-    small parameter changes tracks the transition instead of accumulating
-    distance from it until it falls out of the window.
+    `prev_*_anchors` are the anchors the PREVIOUS detection pass found for this
+    ROI, before deletions were applied. They are what lets an edit follow its
+    own transition instead of whichever anchor happens to be nearest: every
+    previously detected anchor claims a new anchor, whether or not it carries an
+    edit, and an edit goes wherever its own anchor went. Without them, an edit
+    whose transition stopped being detected would take the anchor of the
+    neighbouring transition a few frames away and stay there, so a deletion made
+    on a false read would end up deleting the real transition beside it.
 
-    An edit that finds no anchor is left **dormant, not discarded**: its
+    The claimants for the new anchors of one polarity are:
+
+    - every previously detected anchor, edited or not;
+    - every edit whose `anchor_frame` was not among them (a dormant edit: its
+      transition was not detected last pass).
+
+    Claimants take anchors one-to-one, nearest first, within `window`. At equal
+    distance a previously detected anchor outranks a dormant edit, then the
+    lower anchor frame wins, then the lower claimant frame, so the result does
+    not depend on the order the user happened to make the edits in. An anchor
+    taken by an unedited predecessor is therefore not available to a dormant
+    edit.
+
+    An edit on a previously detected anchor has its `anchor_frame` rewritten to
+    whatever that anchor claimed, so a series of small parameter changes tracks
+    the transition instead of accumulating distance from it until it falls out
+    of the window. A dormant edit is rewritten to the anchor it claimed itself.
+
+    An edit that ends up with no anchor is left **dormant, not discarded**: its
     transition is not currently being detected, but raising Min Delta and
     lowering it again must bring the user's decision back rather than silently
     losing it. Edits belonging to the other ROI pass through untouched.
+
+    With no previous anchors (the first pass after a clip is loaded) every edit
+    is a dormant claimant and the match is by proximity alone.
     """
     result = list(edits)
-    for polarity, anchors in (("rising", rise_anchors), ("falling", fall_anchors)):
+    for polarity, anchors, prev in (
+        ("rising", rise_anchors, prev_rise_anchors),
+        ("falling", fall_anchors, prev_fall_anchors),
+    ):
         indices = [
             i for i, e in enumerate(edits) if e.roi == roi and e.polarity == polarity
         ]
         if not indices:
             continue
-        # (distance, anchor, edit index) sorts into exactly the priority above.
-        candidates = sorted(
-            (abs(a - edits[i].anchor_frame), a, i)
+        prev_set = set(prev) if prev is not None else set()
+        # A claimant is (rank, frame, edit index): rank 0 for a previously
+        # detected anchor (edit index -1, the edits on it are looked up after
+        # the match), rank 1 for a dormant edit.
+        claimants = [(0, p, -1) for p in sorted(prev_set)]
+        claimants += [
+            (1, edits[i].anchor_frame, i)
             for i in indices
+            if edits[i].anchor_frame not in prev_set
+        ]
+        # (distance, rank, anchor, claimant frame, edit index) sorts into
+        # exactly the priority described above.
+        candidates = sorted(
+            (abs(a - frame), rank, a, frame, i)
+            for rank, frame, i in claimants
             for a in anchors
-            if abs(a - edits[i].anchor_frame) <= window
+            if abs(a - frame) <= window
         )
         claimed_anchors: set[int] = set()
-        claimed_edits: set[int] = set()
-        for _, anchor, i in candidates:
-            if anchor in claimed_anchors or i in claimed_edits:
+        claimed: set[tuple[int, int, int]] = set()
+        moved_prev: dict[int, int] = {}
+        for _, rank, anchor, frame, i in candidates:
+            if anchor in claimed_anchors or (rank, frame, i) in claimed:
                 continue
             claimed_anchors.add(anchor)
-            claimed_edits.add(i)
-            if anchor != edits[i].anchor_frame:
+            claimed.add((rank, frame, i))
+            if rank == 0:
+                moved_prev[frame] = anchor
+            elif anchor != frame:
                 result[i] = replace(edits[i], anchor_frame=anchor)
+        for i in indices:
+            target = moved_prev.get(edits[i].anchor_frame)
+            if target is not None and target != edits[i].anchor_frame:
+                result[i] = replace(edits[i], anchor_frame=target)
     return result
 
 

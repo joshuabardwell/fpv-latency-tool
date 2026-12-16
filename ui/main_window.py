@@ -70,7 +70,7 @@ from core.manual import EditTarget, ManualEdit, find_edit, set_frame, upsert
 from core.roi import ROI
 from core.session import SessionState, load_session, save_session, sidecar_path_for
 from core.video_io import VideoReader
-from ui.brightness_graph import BrightnessGraphWidget
+from ui.brightness_graph import AUTO_MAX_LATENCY, BrightnessGraphWidget
 from ui.edit_panel import (
     SelectionInfo,
     TransitionEditPanel,
@@ -1418,43 +1418,47 @@ class MainWindow(QMainWindow):
         self._brightness_original = orig
         self._brightness_display = disp
         self._extraction_in_point = first_frame
-        auto_delta = self.brightness_graph.set_data(orig, disp, first_frame)
+        # Both parameters are settled before the graph sees the data, so the
+        # pipeline runs once with its final settings. Detecting at the auto
+        # delta first and the user's delta second would rebind manual edits
+        # against a set of anchors the user never asked for.
+        graph = self.brightness_graph
         if self._cli_args is not None and self._cli_args.min_delta is not None:
             # CLI value applies to the first analysis only; afterwards it is
             # the user's spinbox that rules.
             effective_delta = float(self._cli_args.min_delta)
             self._cli_args.min_delta = None
             self._delta_user_set = True
-            self.brightness_graph.set_delta(effective_delta)
         elif self._delta_user_set:
             effective_delta = float(self.delta_spin.value())
-            self.brightness_graph.set_delta(effective_delta)
         else:
-            # Round the auto value and push it back so the integer shown in
-            # the spinbox is exactly the threshold in effect.
-            effective_delta = float(int(round(auto_delta)))
-            self.brightness_graph.set_delta(effective_delta)
+            # Round the auto value so the integer shown in the spinbox is
+            # exactly the threshold in effect.
+            effective_delta = float(int(round(graph.auto_delta(orig, disp))))
+
+        if self._cli_args is not None and self._cli_args.max_latency is not None:
+            # CLI value applies to the first analysis only; afterwards it is
+            # the user's spinbox that rules.
+            max_latency_arg = int(self._cli_args.max_latency)
+            self._cli_args.max_latency = None
+            self._max_latency_user_set = True
+        elif self._max_latency_user_set:
+            max_latency_arg = self.max_latency_spin.value()
+        else:
+            # Half the original period, which only exists once the anchors have
+            # been detected at effective_delta: the graph derives it mid-pass.
+            max_latency_arg = AUTO_MAX_LATENCY
+
+        graph.set_data(
+            orig, disp, first_frame, delta=effective_delta, max_latency=max_latency_arg)
+
         self.delta_spin.blockSignals(True)
         self.delta_spin.setValue(int(effective_delta))
         self.delta_spin.blockSignals(False)
         self.delta_spin.setEnabled(True)
-
-        period_fr = self.brightness_graph.get_orig_period_frames("both")
-        auto_max_latency = default_max_latency_frames(period_fr)
-        if self._cli_args is not None and self._cli_args.max_latency is not None:
-            # CLI value applies to the first analysis only; afterwards it is
-            # the user's spinbox that rules.
-            effective_max_latency = int(self._cli_args.max_latency)
-            self._cli_args.max_latency = None
-            self._max_latency_user_set = True
-        elif self._max_latency_user_set:
-            effective_max_latency = self.max_latency_spin.value()
-        else:
-            effective_max_latency = auto_max_latency
         self.max_latency_spin.blockSignals(True)
-        self.max_latency_spin.setValue(effective_max_latency)
+        self.max_latency_spin.setValue(graph.get_max_latency())
         self.max_latency_spin.blockSignals(False)
-        self.brightness_graph.set_max_latency(effective_max_latency)
 
         self.spacing_spin.setEnabled(True)
         self.edge_sigma_spin.setEnabled(True)
@@ -1466,10 +1470,9 @@ class MainWindow(QMainWindow):
         self.next_unmatched_button.setEnabled(True)
         self.analysis_widget.hide()
         self.fps_verify_widget.show()
-        # Snapshot the results panel now, at the true end of analysis — set_delta
-        # / set_max_latency above may have re-run pairing since set_data(); this
-        # is the final pairs state, gated by the polarity captured on click.
-        self._update_results_table()
+        # The results panel was already filled by set_data's single
+        # pairs_updated (_on_pairs_rebuilt), gated by the polarity captured on
+        # click; nothing since has changed the pairs.
         count = len(orig)
         if count < self._extraction_requested:
             self.status_label.setText(
