@@ -869,6 +869,34 @@ class TestExcludePairs:
         loaded._on_results_row_clicked(proxy.index(0, loaded._exclude_col))
         assert loaded.timeline.current_frame == loaded.brightness_graph._rise_pairs[2].orig_frame
 
+    @pytest.mark.parametrize("direction", ["rise", "fall"])
+    def test_unticking_the_last_exclusion_turns_show_excluded_off(self, loaded, qtbot, direction):
+        """Regression: with Show Excluded on, unticking the only excluded row
+        left an empty table behind a disabled, still-checked Show Excluded."""
+        load_multi_pairs(loaded)
+        model = getattr(loaded, f"_{direction}_results_model")
+        button = getattr(loaded, f"{direction}_show_excluded_btn")
+        proxy = getattr(loaded, f"{direction}_results_table").model()
+        model.item(0, loaded._exclude_col).setCheckState(Qt.CheckState.Checked)
+        model.item(1, loaded._exclude_col).setCheckState(Qt.CheckState.Checked)
+        qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
+        assert proxy.rowCount() == 2
+
+        # One exclusion still left: the filter stays on.
+        model.item(0, loaded._exclude_col).setCheckState(Qt.CheckState.Unchecked)
+        assert button.isChecked()
+        assert proxy.rowCount() == 1
+
+        model.item(1, loaded._exclude_col).setCheckState(Qt.CheckState.Unchecked)
+        assert not button.isChecked()
+        assert not getattr(loaded, f"_{direction}_show_excluded_only")
+        assert proxy.rowCount() == 3
+
+        # And the next exclusion starts from the full table, not a stale filter.
+        model.item(2, loaded._exclude_col).setCheckState(Qt.CheckState.Checked)
+        assert not button.isChecked()
+        assert proxy.rowCount() == 3
+
     def test_buttons_disabled_when_nothing_excluded(self, loaded):
         load_multi_pairs(loaded)
         assert not loaded.rise_clear_excluded_btn.isEnabled()
@@ -1488,6 +1516,36 @@ class TestDeleteTransition:
         assert len(loaded.brightness_graph.get_pairs()) == before
         assert loaded._manual_edits == []
 
+    def test_a_deleted_cross_can_be_clicked_and_restored(self, loaded, qtbot):
+        """Regression: once the selection had moved off a deleted transition,
+        clicking its × cleared the selection instead of selecting it, and
+        Reset All was the only undo left."""
+        from tests.test_brightness_graph import _move, _press, _release
+
+        loaded.show()
+        qtbot.waitExposed(loaded)
+        reviewed(loaded, qtbot)
+        g = loaded.brightness_graph
+        before = len(g.get_pairs())
+        deleted = g.selection()
+        qtbot.keyClick(loaded, Qt.Key.Key_Delete)
+        assert len(g.get_pairs()) == before - 1
+        qtbot.keyClick(loaded, Qt.Key.Key_Down)
+        assert g.selection() is not None and g.selection() != deleted
+
+        frame = g.marker_frame(deleted)
+        pos = g.mapFromScene(g._vb.mapViewToScene(QPointF(frame, g._marker_y(deleted))))
+        _move(g, pos)
+        _press(g, pos)
+        _release(g, pos)
+        assert g.selection() == deleted
+        assert loaded.timeline.current_frame == frame
+        assert loaded.edit_panel.delete_btn.text() == "Restore"
+
+        qtbot.keyClick(loaded, Qt.Key.Key_Delete)
+        assert len(g.get_pairs()) == before
+        assert loaded._manual_edits == []
+
     def test_a_deleted_transition_stays_selected_so_it_can_be_undone(self, loaded, qtbot):
         reviewed(loaded, qtbot)
         qtbot.keyClick(loaded, Qt.Key.Key_Delete)
@@ -1495,6 +1553,29 @@ class TestDeleteTransition:
         assert target is not None
         assert loaded.brightness_graph.is_deleted(target)
         assert loaded.edit_panel.delete_btn.text() == "Restore"
+
+
+class TestOriginalIsCalledOriginal:
+    """The ROI is "Original" on every other control (Set Original ROI, Original
+    1st Pixel, the graph legend); the edit panel and its messages said
+    "Source"."""
+
+    def test_the_panel_the_messages_and_the_tooltip_say_original(self, loaded, qtbot):
+        reviewed(loaded, qtbot)
+        assert loaded.brightness_graph.selection().roi == "original"
+        assert loaded.edit_panel.title_label.text().startswith("Original ")
+
+        qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)
+        assert loaded.message_label.text().startswith("Original ")
+        tooltip = loaded._rise_results_model.item(0, loaded._manual_col).toolTip()
+        assert tooltip.startswith("Placed by hand: original.")
+
+        qtbot.keyClick(loaded, Qt.Key.Key_Delete)
+        assert loaded.message_label.text().startswith("Deleted Original ")
+        qtbot.keyClick(loaded, Qt.Key.Key_Delete)
+        assert loaded.message_label.text().startswith("Restored Original ")
+        for text in (loaded.edit_panel.title_label.text(), loaded.message_label.text(), tooltip):
+            assert "ource" not in text
 
 
 class TestEditPanelReadout:

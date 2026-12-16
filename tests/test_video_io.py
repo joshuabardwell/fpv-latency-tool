@@ -63,3 +63,41 @@ class TestVideoReader:
             assert r.frame_to_timestamp(30) == pytest.approx(0.5)
             r.fps_effective = 0.0
             assert r.frame_to_timestamp(30) == 0.0
+
+    def test_a_failed_read_forgets_the_sequential_position(self, synth_video):
+        """Regression: after a failed read() the capture's position is unknown,
+        but _next_index kept its old value, so a retry of the frame it named
+        skipped the seek and decoded from wherever the capture had ended up."""
+
+        class FlakyCapture:
+            def __init__(self, real):
+                self.real = real
+                self.fail_next = False
+                self.seeks = []
+
+            def set(self, prop, value):
+                self.seeks.append(value)
+                return self.real.set(prop, value)
+
+            def read(self):
+                if self.fail_next:
+                    self.fail_next = False
+                    self.real.read()  # the position still moves
+                    return False, None
+                return self.real.read()
+
+            def release(self):
+                self.real.release()
+
+        with VideoReader(synth_video) as r:
+            expected = r.read_frame(6).copy()
+            cap = r._cap = FlakyCapture(r._cap)
+            r.read_frame(5)
+            assert cap.seeks == [5]
+            cap.fail_next = True
+            with pytest.raises(IOError):
+                r.read_frame(6)  # sequential: no seek, and the decode fails
+            assert r._next_index == -1
+            frame = r.read_frame(6)
+            assert cap.seeks == [5, 6]
+            assert np.array_equal(frame, expected)

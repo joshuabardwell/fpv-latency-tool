@@ -93,6 +93,9 @@ class VideoReader:
 
         ok, frame = self._cap.read()
         if not ok:
+            # Where the capture stands after a failed read is unknown, so the
+            # next call must seek instead of trusting the sequential shortcut.
+            self._next_index = -1
             raise IOError(f"Failed to decode frame {index} from {self.path}")
 
         self._next_index = index + 1  # cap auto-advances after read()
