@@ -12,6 +12,7 @@ import argparse
 import os
 import statistics
 import sys
+import time
 from dataclasses import replace
 from typing import NamedTuple
 
@@ -49,6 +50,7 @@ from PyQt6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QTableView,
@@ -80,6 +82,7 @@ from core.session import (
     sidecar_path_for,
 )
 from core.video_io import VideoReader
+from ui import crash_handler
 from ui.brightness_graph import AUTO_MAX_LATENCY, BrightnessGraphWidget
 from ui.edit_panel import (
     SelectionInfo,
@@ -208,6 +211,12 @@ COL_DISP_FIRST = "Display\n1st Pixel"
 
 # The three reported metrics, in the order they appear in the summary table.
 # Each entry is (row label, LatencyPair accessor taking fps and returning ms).
+# Message line (MainWindow._post_message). How long a warning or error is
+# protected from being replaced by an informational message, in seconds.
+MESSAGE_HOLD_S = 6.0
+# Information and warning match the quality banner; red is for failures.
+MESSAGE_COLORS = {"info": "#9a9a9a", "warning": "#e65ae6", "error": "#ff5a5a"}
+
 SUMMARY_METRICS = [
     ("First pixel", "first_delta_ms"),
     ("Average", "avg_delta_ms"),
@@ -337,6 +346,16 @@ class MainWindow(QMainWindow):
         self._sidecar_timer = QTimer(self)
         self._sidecar_timer.setSingleShot(True)
         self._sidecar_timer.setInterval(500)
+
+        # Message line state (see _post_message). The clock is an attribute so
+        # a test can move time without sleeping.
+        self._message_clock = time.monotonic
+        self._message_level: str = "info"
+        self._message_posted_at: float | None = None
+        self._message_is_progress: bool = False
+        # (warnings, notice, text as shown) of the warning the last open_file
+        # ended with, if its sidecar read produced one. See apply_cli_args.
+        self._open_warning: tuple[list[str], str, str] | None = None
 
         # Results-table row highlight tracking the playhead's matched pair
         # (see _apply_playhead_highlight). Independent of exclusion state.
@@ -663,8 +682,25 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.inout_label)
 
         # ── Frame / time status ───────────────────────────────────────────
+        # status_label is the frame/time readout and nothing else: show_frame
+        # rewrites it on every frame change, so a message put here was gone
+        # before it could be read. Everything else goes to message_label
+        # through _post_message.
+        status_row = QHBoxLayout()
+        status_row.setSpacing(16)
         self.status_label = QLabel("Frame: -- / --    Time: -- s")
-        layout.addWidget(self.status_label)
+        status_row.addWidget(self.status_label)
+        self.message_label = QLabel("")
+        # Plain text: messages carry file names and exception text.
+        self.message_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.message_label.setWordWrap(True)
+        # Ignored horizontally: the label takes whatever width the row has
+        # left and wraps inside it, so no message can widen the column.
+        self.message_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        status_row.addWidget(self.message_label, stretch=1)
+        layout.addLayout(status_row)
+        self._clear_message()
 
         # Wrapped in a scroll area so that when the column's minimum height
         # (video preview + fixed-height widgets stacked with no give)
@@ -928,7 +964,7 @@ class MainWindow(QMainWindow):
         try:
             new_reader = VideoReader(path)
         except (FileNotFoundError, IOError) as e:
-            self.status_label.setText(f"Error: {e}")
+            self._post_message(f"Error: {e}", "error")
             QMessageBox.warning(self, "Failed to Open Video", str(e))
             return
 
@@ -940,6 +976,11 @@ class MainWindow(QMainWindow):
         # of them may schedule or write a cleared state to either clip's file.
         self._flush_sidecar()
         self._analyzed_once = False
+        # Messages are about the clip they were posted for. Clearing also ends
+        # any hold, so nothing from the old clip can block this one's restore
+        # notice.
+        self._clear_message()
+        self._open_warning = None
 
         self._playback_timer.stop()
         self._stop_extractor()
@@ -968,6 +1009,64 @@ class MainWindow(QMainWindow):
         self._update_analyze_button()
         self._update_inout_label()
         self.show_frame(0)
+
+    # -------------------------------------------------------- message line
+
+    def _post_message(
+        self, text: str, level: str = "info", *,
+        routine: bool = False, progress: bool = False,
+    ) -> bool:
+        """Show `text` in the message line. Every message that is not the
+        frame/time readout goes through here. Returns whether it was shown.
+
+        A message stays until another replaces it or a file is opened.
+        Everything shows at once, whatever its level, except the two kinds
+        nobody asked for, which are dropped if any other message was posted
+        within MESSAGE_HOLD_S:
+
+        - `routine`, the debounced "Settings saved": it trails every edit by
+          half a second and would otherwise replace the notice for the edit
+          that caused it;
+        - `progress`, the analysis counter: it arrives many times a second
+          and would otherwise replace a warning before it could be read. One
+          counter update does replace the previous one.
+
+        Feedback for something the user just did (a nudge, a delete, "Select
+        a transition marker first", "Analysis complete") is never dropped,
+        even straight after a warning or an error: a key press that appears
+        to do nothing is worse than a warning replaced early.
+
+        _hide_analysis_progress removes a `progress` message when the run
+        ends without a message of its own (Cancel)."""
+        now = self._message_clock()
+        held = (
+            self._message_posted_at is not None
+            and now - self._message_posted_at < MESSAGE_HOLD_S
+        )
+        if held and (routine or (progress and not self._message_is_progress)):
+            return False
+        self._message_level = level
+        self._message_posted_at = now
+        self._message_is_progress = progress
+        self.message_label.setStyleSheet(
+            f"color: {MESSAGE_COLORS[level]}; font-size: 11px;")
+        self.message_label.setText(text)
+        return True
+
+    def _clear_message(self) -> None:
+        self._message_level = "info"
+        self._message_posted_at = None
+        self._message_is_progress = False
+        self.message_label.setStyleSheet(
+            f"color: {MESSAGE_COLORS['info']}; font-size: 11px;")
+        self.message_label.setText("")
+
+    def _hide_analysis_progress(self) -> None:
+        """Hide the progress row, and with it a progress counter still in the
+        message line: after Cancel nothing else would replace it."""
+        self.analysis_widget.hide()
+        if self._message_is_progress:
+            self._clear_message()
 
     # ------------------------------------------------------------- sidecar
 
@@ -1001,13 +1100,13 @@ class MainWindow(QMainWindow):
             # _save_sidecar).
             self._sidecar_is_foreign = True
             name = sidecar_path_for(self.reader.metadata.path).name
-            self.status_label.setText(
+            self._post_open_warning([], (
                 f"Ignored {name}: it belongs to different footage with this "
                 f"filename. It will be kept as {name}{BACKUP_SUFFIX} when new "
                 f"settings are saved"
-            )
+            ))
             return
-        self._apply_settings(state, source="sidecar")
+        warnings = self._apply_settings(state, source="sidecar")
         # A restored threshold is a decision, not a default: without these the
         # auto-compute in _on_extract_finished would overwrite it on Analyze.
         if state.min_delta is not None:
@@ -1016,10 +1115,29 @@ class MainWindow(QMainWindow):
             self._max_latency_user_set = True
         self._manual_edits = list(state.manual_edits)
         self.brightness_graph.set_manual_edits(self._manual_edits)
-        self.status_label.setText(
+        notice = (
             f"Restored settings from {sidecar_path_for(self.reader.metadata.path).name}"
             + (f" ({len(self._manual_edits)} manual edits)" if self._manual_edits else "")
         )
+        if warnings:
+            # One message carrying both, warnings first: the notice alone used
+            # to replace them, and an off-frame ROI has to be seen before the
+            # results are trusted.
+            self._post_open_warning(warnings, notice)
+        else:
+            self._post_message(notice)
+
+    def _post_open_warning(self, warnings: list[str], notice: str) -> None:
+        """The warning-level message a sidecar read ends open_file with. Kept
+        in parts as well, so apply_cli_args can add its own warnings to it
+        rather than replace it."""
+        self._post_message(self._warning_text(warnings, notice), "warning")
+        self._open_warning = (list(warnings), notice, self.message_label.text())
+
+    @staticmethod
+    def _warning_text(warnings: list[str], notice: str = "") -> str:
+        head = "Warning: " + "; ".join(warnings) if warnings else ""
+        return ". ".join(part for part in (head, notice) if part)
 
     def _clip_fingerprint(self) -> ClipFingerprint:
         meta = self.reader.metadata
@@ -1083,9 +1201,11 @@ class MainWindow(QMainWindow):
             # Read-only media, a full disk, a network share that went away. The
             # measurement is unaffected, so say so and carry on rather than
             # interrupting a review pass with a dialog.
-            self.status_label.setText(f"Could not save settings: {e}")
+            self._post_message(f"Could not save settings: {e}", "error")
             return
-        self.status_label.setText(f"Settings saved to {path.name}")
+        # Routine: it follows every change by half a second, and must not
+        # replace the notice for the change that caused it.
+        self._post_message(f"Settings saved to {path.name}", routine=True)
 
     def on_fps_override_changed(self, value: float) -> None:
         if self.reader is not None:
@@ -1106,7 +1226,7 @@ class MainWindow(QMainWindow):
         try:
             frame = self.reader.read_frame(index)
         except (IndexError, IOError) as e:
-            self.status_label.setText(f"Error reading frame {index}: {e}")
+            self._post_message(f"Error reading frame {index}: {e}", "error")
             return
 
         self._current_frame = frame
@@ -1455,13 +1575,13 @@ class MainWindow(QMainWindow):
         # Bumps the session too: a result that finished in the instant
         # before the click is already queued and must not land after it.
         self._cancel_running_extraction()
-        self.analysis_widget.hide()
+        self._hide_analysis_progress()
 
     def _on_extractor_thread_exit(self) -> None:
         if self.sender() is not self._extractor:
             return  # stale notification from an already-replaced worker
         self._extractor = None
-        self.analysis_widget.hide()
+        self._hide_analysis_progress()
         self._update_analyze_button()
 
     def _on_extract_progress(self, done: int, total: int, session: int | None = None) -> None:
@@ -1469,7 +1589,8 @@ class MainWindow(QMainWindow):
             return
         pct = round(100 * done / total) if total > 0 else 0
         self.progress_bar.setValue(pct)
-        self.status_label.setText(f"Analyzing… {done} / {total} frames ({pct}%)")
+        self._post_message(
+            f"Analyzing… {done} / {total} frames ({pct}%)", progress=True)
 
     def _on_extract_finished(
         self, orig: np.ndarray, disp: np.ndarray, first_frame: int,
@@ -1537,20 +1658,21 @@ class MainWindow(QMainWindow):
         self.next_trans_button.setEnabled(True)
         self.prev_unmatched_button.setEnabled(True)
         self.next_unmatched_button.setEnabled(True)
-        self.analysis_widget.hide()
+        self._hide_analysis_progress()
         self.fps_verify_widget.show()
         # The results panel was already filled by set_data's single
         # pairs_updated (_on_pairs_rebuilt), gated by the polarity captured on
         # click; nothing since has changed the pairs.
         count = len(orig)
         if count < self._extraction_requested:
-            self.status_label.setText(
+            self._post_message(
                 f"Analysis stopped early — file ended: {count} of "
                 f"{self._extraction_requested} frames extracted "
-                f"(frames {first_frame}–{first_frame + count - 1})"
+                f"(frames {first_frame}–{first_frame + count - 1})",
+                "warning",
             )
         else:
-            self.status_label.setText(
+            self._post_message(
                 f"Analysis complete — {count} frames extracted "
                 f"(frames {first_frame}–{first_frame + count - 1})"
             )
@@ -1580,7 +1702,7 @@ class MainWindow(QMainWindow):
         self._refresh_edit_panel()
         self._schedule_sidecar_save()
         if message:
-            self.status_label.setText(message)
+            self._post_message(message)
 
     def _on_manual_edits_rebound(self, edits) -> None:
         """A redetect re-resolved the edits onto moved anchors. STORE ONLY —
@@ -1632,7 +1754,7 @@ class MainWindow(QMainWindow):
     def _require_selection(self) -> EditTarget | None:
         target = self.brightness_graph.selection()
         if target is None:
-            self.status_label.setText(
+            self._post_message(
                 "Select a transition marker first — click one, or press ↑/↓"
             )
         return target
@@ -1650,7 +1772,7 @@ class MainWindow(QMainWindow):
         graph = self.brightness_graph
         edge = graph.edge_for(target)
         if edge is None:
-            self.status_label.setText(
+            self._post_message(
                 "That transition has no measured extent, so there is nothing to move."
             )
             return
@@ -1678,7 +1800,7 @@ class MainWindow(QMainWindow):
             if before is not None and before[1 - idx] != after[1 - idx]
             else ""
         )
-        self.status_label.setText(
+        self._post_message(
             f"{roi_label(target.roi)} {polarity_label(target.polarity)} "
             f"{name} {was} → {moved}{detail}"
         )
@@ -1689,7 +1811,7 @@ class MainWindow(QMainWindow):
             return
         frames = self.brightness_graph.resolved_frames(target)
         if frames is None:
-            self.status_label.setText(
+            self._post_message(
                 "That transition has no measured extent, so there is nothing to move."
             )
             return
@@ -2034,7 +2156,27 @@ class MainWindow(QMainWindow):
             return
         if not path.lower().endswith(".csv"):
             path += ".csv"
-        write_pairs_csv(path, pairs, fps, excluded_flags=flags)
+        name = os.path.basename(path)
+        try:
+            write_pairs_csv(path, pairs, fps, excluded_flags=flags)
+        except OSError as e:
+            # Most often the CSV from the previous export is still open in
+            # Excel, which holds it locked. Nothing about the session depends
+            # on the export, so report it and leave everything as it was.
+            reason = e.strerror or str(e)
+            hint = (
+                "\n\nIs the file open in another program? Close it there and "
+                "export again."
+                if isinstance(e, PermissionError) else ""
+            )
+            self._post_message(f"Could not export {name}: {reason}", "error")
+            QMessageBox.warning(
+                self, "Export Failed",
+                f"Could not write {name}:\n{reason}{hint}",
+            )
+            return
+        self._post_message(
+            f"Exported {len(pairs)} pair{'' if len(pairs) == 1 else 's'} to {name}")
 
     def _update_quality_label(self) -> None:
         """Report signal shape and measurement trust in two distinct registers,
@@ -2161,7 +2303,17 @@ class MainWindow(QMainWindow):
         self._cli_args = args
         if getattr(args, "no_sidecar", False):
             self._sidecar_enabled = False
-        self._apply_settings(args)
+        # main() calls this straight after open_file. If the sidecar read left
+        # a warning on the message line and the flags produce warnings too,
+        # both sets have to be readable: show them as one message, the command
+        # line's first, instead of letting the second replace the first.
+        pending = self._open_warning
+        still_shown = pending is not None and self.message_label.text() == pending[2]
+        warnings = self._apply_settings(args)
+        if warnings and still_shown:
+            self._post_message(
+                self._warning_text(warnings + pending[0], pending[1]), "warning")
+        self._open_warning = None
 
     @staticmethod
     def _clamp_to_spin(spin, value):
@@ -2169,14 +2321,17 @@ class MainWindow(QMainWindow):
         cannot display must never be the one in effect."""
         return min(max(value, spin.minimum()), spin.maximum())
 
-    def _apply_settings(self, args, source: str = "cli") -> None:
+    def _apply_settings(self, args, source: str = "cli") -> list[str]:
         """Apply a settings bundle — a CLI namespace or a restored
         SessionState, which carry the same field names precisely so this is the
         only place that knows what any of them mean. A None field means "says
         nothing about this" and leaves the control alone.
 
         `source` only names things in the warnings: a clamped value restored
-        from a settings file must not be reported as a bad command line."""
+        from a settings file must not be reported as a bad command line.
+
+        Any warnings are posted to the message line and also returned, so
+        _load_sidecar can repost them together with its restore notice."""
         def opt(name: str) -> str:
             return f"--{name}" if source == "cli" else f"the saved {name}"
 
@@ -2248,7 +2403,8 @@ class MainWindow(QMainWindow):
                     f"point and was clamped to {self.timeline.out_point}"
                 )
         if warnings:
-            self.status_label.setText("Warning: " + "; ".join(warnings))
+            self._post_message(self._warning_text(warnings), "warning")
+        return warnings
 
     def _build_cli_command(self) -> str:
         parts = ["python main.py"]
@@ -2326,8 +2482,8 @@ class MainWindow(QMainWindow):
     def _on_extract_error(self, msg: str, session: int | None = None) -> None:
         if session is not None and session != self._extraction_session:
             return  # stale error from an invalidated session
-        self.analysis_widget.hide()
-        self.status_label.setText(f"Analysis error: {msg}")
+        self._hide_analysis_progress()
+        self._post_message(f"Analysis error: {msg}", "error")
 
     def _clear_brightness(self) -> None:
         self._brightness_original = None
@@ -2364,7 +2520,7 @@ class MainWindow(QMainWindow):
             self._extractor.cancel()
             self._extractor.wait()
         self._extractor = None
-        self.analysis_widget.hide()
+        self._hide_analysis_progress()
 
     # ----------------------------------------------------------------- close
 
@@ -2416,6 +2572,10 @@ def main() -> None:
     args = parser.parse_args()
 
     app = QApplication(sys.argv)
+    # Before the window exists, so an error while building it is reported too.
+    # Here and not at import: a test importing this module must keep whatever
+    # hook it is running under.
+    crash_handler.install()
     window = MainWindow()
     window.show()
     # Before open_file, which is what reads the sidecar — apply_cli_args runs

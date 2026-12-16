@@ -8,6 +8,7 @@ QThread.finished cleanup slot to clear MainWindow._extractor.
 import argparse
 import json
 import shutil
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,8 +25,10 @@ from core.roi import ROI
 from core.session import (SIDECAR_VERSION, backup_path_for, belongs_to,
                           load_session, sidecar_path_for)
 from tests.conftest import SYNTH_LATENCY, SYNTH_W, SYNTH_H
-from ui.main_window import (COL_DISP_FIRST, COL_ORIG_FIRST, SUMMARY_METRICS,
-                            WARNING_TEXT, MainWindow, _existing_file)
+from ui import crash_handler
+from ui.main_window import (COL_DISP_FIRST, COL_ORIG_FIRST, MESSAGE_COLORS,
+                            MESSAGE_HOLD_S, SUMMARY_METRICS, WARNING_TEXT,
+                            MainWindow, _existing_file, main)
 
 ROI_ORIG = ROI(2, 2, SYNTH_W // 2 - 4, SYNTH_H - 4)
 ROI_DISP = ROI(SYNTH_W // 2 + 2, 2, SYNTH_W // 2 - 4, SYNTH_H - 4)
@@ -360,7 +363,7 @@ class TestSessionInvalidation:
         analyze(loaded, qtbot)
         frames_before = loaded.reader.frame_count
         loaded.open_file("/nonexistent/nope.mp4")
-        assert "Error" in loaded.status_label.text()
+        assert "Error" in loaded.message_label.text()
         assert loaded.reader.frame_count == frames_before
         assert loaded._rise_results_model.rowCount() == 1
         assert loaded._fall_results_model.rowCount() == 1
@@ -440,7 +443,7 @@ class TestDragDropOpen:
         frames_before = loaded.reader.frame_count
         event = self._drop_event(["/nonexistent/nope.mp4"])
         loaded.dropEvent(event)
-        assert "Error" in loaded.status_label.text()
+        assert "Error" in loaded.message_label.text()
         assert loaded.reader.frame_count == frames_before
         assert loaded._rise_results_model.rowCount() == 1
         assert loaded._fall_results_model.rowCount() == 1
@@ -466,7 +469,7 @@ class TestCliCommand:
             in_point=None, out_point=None,
         )
         loaded.apply_cli_args(args)
-        assert "Warning" in loaded.status_label.text()
+        assert "Warning" in loaded.message_label.text()
 
     def test_conflicting_in_out_points_warns(self, loaded):
         """Regression: --out-point silently clamped to in_point+1 when it
@@ -479,8 +482,8 @@ class TestCliCommand:
         )
         loaded.apply_cli_args(args)
         assert loaded.timeline.out_point == 31
-        assert "Warning" in loaded.status_label.text()
-        assert "--out-point" in loaded.status_label.text()
+        assert "Warning" in loaded.message_label.text()
+        assert "--out-point" in loaded.message_label.text()
 
     def test_cli_missing_file_rejected(self):
         """Regression: a bad CLI filename must refuse to run, not launch the
@@ -1425,7 +1428,7 @@ class TestNudging:
         assert first == full
         qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)
         assert loaded.brightness_graph.resolved_frames(target) == (first + 1, full + 1)
-        assert "pushed" in loaded.status_label.text()
+        assert "pushed" in loaded.message_label.text()
 
     def test_shift_down_and_up_switch_ends(self, loaded, qtbot):
         reviewed(loaded, qtbot)
@@ -1448,7 +1451,7 @@ class TestNudging:
         before = list(loaded.brightness_graph.get_pairs())
         qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)
         assert loaded.brightness_graph.get_pairs() == before
-        assert "Select a transition marker first" in loaded.status_label.text()
+        assert "Select a transition marker first" in loaded.message_label.text()
 
     def test_an_edited_pair_is_marked_in_the_results_table(self, loaded, qtbot):
         reviewed(loaded, qtbot)
@@ -1625,7 +1628,7 @@ class TestSidecar:
 
         monkeypatch.setattr("ui.main_window.save_session", boom)
         loaded._save_sidecar()
-        assert "Could not save settings" in loaded.status_label.text()
+        assert "Could not save settings" in loaded.message_label.text()
 
 
 class TestEditPanelEdgeCases:
@@ -1791,7 +1794,7 @@ class TestOutOfRangeSettings:
         sidecar then saved the displayed values, so a reopen measured
         differently from the session that wrote it."""
         loaded.apply_cli_args(cli_args(min_delta=300, max_latency=20000))
-        text = loaded.status_label.text()
+        text = loaded.message_label.text()
         assert "--min-delta 300 is out of range and was clamped to 255" in text
         assert "--max-latency 20000 is out of range and was clamped to 9999" in text
 
@@ -1821,21 +1824,21 @@ class TestOutOfRangeSettings:
         name = flag.replace("_", "-")
         assert (
             f"--{name} {value} is out of range and was clamped to {shown}"
-            in loaded.status_label.text()
+            in loaded.message_label.text()
         )
         assert str(getattr(loaded, spin).value()) == shown
 
     def test_a_clamped_saved_value_is_not_blamed_on_the_command_line(self, loaded):
         loaded._apply_settings(cli_args(min_spacing=50000), source="sidecar")
-        text = loaded.status_label.text()
+        text = loaded.message_label.text()
         assert "the saved min-spacing 50000 is out of range and was clamped to 9999" in text
         assert "--min-spacing" not in text
 
     def test_in_range_values_produce_no_warning(self, loaded):
         loaded.apply_cli_args(cli_args(
             fps=239.76, min_delta=22, min_spacing=6, edge_sigma=2.5, max_latency=120))
-        assert "Warning" not in loaded.status_label.text()
-        assert "clamped" not in loaded.status_label.text()
+        assert "Warning" not in loaded.message_label.text()
+        assert "clamped" not in loaded.message_label.text()
 
     def test_a_value_too_big_for_a_c_int_is_clamped_not_raised(self, loaded):
         loaded.apply_cli_args(cli_args(min_delta=10**20, fps=float("inf")))
@@ -1846,7 +1849,7 @@ class TestOutOfRangeSettings:
         before = loaded.fps_spin.value()
         loaded.apply_cli_args(cli_args(fps=float("nan")))
         assert loaded.fps_spin.value() == before
-        assert "--fps nan is not a number" in loaded.status_label.text()
+        assert "--fps nan is not a number" in loaded.message_label.text()
 
 
 def _pending(win) -> bool:
@@ -2036,10 +2039,8 @@ class TestSidecarBelongsToTheFootage:
         assert sidecar_path_for(synth_video).read_text(encoding="utf-8") == foreign
         assert not backup_path_for(synth_video).exists()
 
-        # show_frame(0) at the end of open_file overwrites the status line (a
-        # separate bug), so the message is asserted where it is produced.
-        loaded._load_sidecar()
-        text = loaded.status_label.text()
+        # Read after open_file has finished, show_frame(0) included.
+        text = loaded.message_label.text()
         assert "different footage" in text and "Ignored synth.mp4.latency.json" in text
 
     @pytest.mark.parametrize("clip", [
@@ -2095,7 +2096,7 @@ class TestSidecarBelongsToTheFootage:
 
         monkeypatch.setattr("ui.main_window.set_aside_session", boom)
         loaded._save_sidecar()
-        assert "Could not save settings" in loaded.status_label.text()
+        assert "Could not save settings" in loaded.message_label.text()
         assert sidecar_path_for(synth_video).read_text(encoding="utf-8") == foreign
         assert loaded._sidecar_is_foreign is True   # the next save tries again
 
@@ -2110,3 +2111,356 @@ class TestSidecarBelongsToTheFootage:
         loaded._save_sidecar()
         assert sidecar_path_for(synth_video).read_text(encoding="utf-8") == foreign
         assert not backup_path_for(synth_video).exists()
+
+
+class _Clock:
+    """Stands in for MainWindow._message_clock so a test can let the hold on a
+    warning run out without sleeping."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _readout_is_intact(win) -> bool:
+    return win.status_label.text().startswith("Frame: ")
+
+
+class TestMessageLine:
+    """Regression: one label carried the frame/time readout and every message,
+    so show_frame replaced each message on the next frame change and each
+    message replaced the readout."""
+
+    def _saved_review(self, win, qtbot):
+        reviewed(win, qtbot)
+        qtbot.keyClick(win, Qt.Key.Key_Right, SHIFT)
+        win._sidecar_timer.stop()
+        win._save_sidecar()
+        assert load_session(win.reader.metadata.path).manual_edits
+
+    def test_a_frame_change_leaves_the_message_and_a_message_leaves_the_readout(self, loaded):
+        loaded._post_message("something worth reading")
+        assert loaded.status_label.text().startswith("Frame: 0 / 39")
+        loaded.show_frame(5)
+        assert loaded.status_label.text().startswith("Frame: 5 / 39")
+        assert loaded.message_label.text() == "something worth reading"
+
+    def test_the_restore_notice_survives_open_file(self, loaded, qtbot, synth_video):
+        self._saved_review(loaded, qtbot)
+        loaded.open_file(synth_video)
+        text = loaded.message_label.text()
+        assert "Restored settings from synth.mp4.latency.json" in text
+        assert "1 manual edits" in text
+        assert loaded._message_level == "info"
+        assert loaded.status_label.text().startswith("Frame: 0 / 39")
+
+    def test_restore_warnings_survive_open_file_ahead_of_the_notice(
+        self, loaded, qtbot, synth_video
+    ):
+        """The off-frame ROI warning exists so the overlay is checked before
+        the results are trusted. For a restored sidecar it was replaced by the
+        restore notice, and that by the frame readout."""
+        self._saved_review(loaded, qtbot)
+        _rewrite_sidecar(
+            synth_video, roi_original=[5000, 5000, 100, 100], min_spacing=50000)
+        loaded.open_file(synth_video)
+        text = loaded.message_label.text()
+        assert "the saved roi-original extends outside the video frame" in text
+        assert "the saved min-spacing 50000 is out of range and was clamped to 9999" in text
+        assert "Restored settings from synth.mp4.latency.json" in text
+        assert text.index("extends outside") < text.index("Restored settings")
+        assert loaded._message_level == "warning"
+        assert MESSAGE_COLORS["warning"] in loaded.message_label.styleSheet()
+        assert _readout_is_intact(loaded)
+
+    def test_the_different_footage_notice_is_a_warning(self, loaded, qtbot, synth_video):
+        self._saved_review(loaded, qtbot)
+        _rewrite_sidecar(synth_video, clip={"size_bytes": 1})
+        loaded.open_file(synth_video)
+        assert "different footage" in loaded.message_label.text()
+        assert loaded._message_level == "warning"
+
+    def test_opening_a_file_clears_the_previous_clips_message(self, loaded, synth_video):
+        loaded._post_message("Analysis error: about the old clip", "error")
+        loaded.open_file(synth_video)
+        assert loaded.message_label.text() == ""
+
+    def test_the_debounced_save_does_not_replace_the_push_notice(self, loaded, qtbot):
+        """Regression: 500 ms after a nudge, "Settings saved to ..." replaced
+        the notice saying the other end had been pushed along."""
+        reviewed(loaded, qtbot)
+        qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)
+        assert "pushed" in loaded.message_label.text()
+        assert loaded._sidecar_timer.isActive()
+        qtbot.waitUntil(lambda: not loaded._sidecar_timer.isActive(), timeout=3000)
+        assert sidecar_path_for(loaded.reader.metadata.path).exists()   # it did save
+        assert "pushed" in loaded.message_label.text()
+        assert "Settings saved" not in loaded.message_label.text()
+
+    def test_the_save_confirmation_shows_when_nothing_recent_is_on_the_line(self, loaded, qtbot):
+        clock = loaded._message_clock = _Clock()
+        analyze(loaded, qtbot)
+        clock.now += MESSAGE_HOLD_S + 1
+        loaded._save_sidecar()
+        assert "Settings saved to synth.mp4.latency.json" in loaded.message_label.text()
+
+    def test_a_save_failure_shows_even_over_a_fresh_notice(self, loaded, qtbot, monkeypatch):
+        reviewed(loaded, qtbot)
+        qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)
+
+        def boom(*_args, **_kwargs):
+            raise OSError("read-only file system")
+
+        monkeypatch.setattr("ui.main_window.save_session", boom)
+        loaded._save_sidecar()
+        assert "Could not save settings" in loaded.message_label.text()
+        assert MESSAGE_COLORS["error"] in loaded.message_label.styleSheet()
+
+    @pytest.mark.parametrize("level", ["info", "warning", "error"])
+    @pytest.mark.parametrize("kind", ["routine", "progress"])
+    def test_routine_and_progress_yield_to_any_fresh_message(self, loaded, level, kind):
+        clock = loaded._message_clock = _Clock()
+        loaded._post_message("needs reading", level)
+        clock.now += MESSAGE_HOLD_S - 0.5
+        assert loaded._post_message("background news", **{kind: True}) is False
+        assert loaded.message_label.text() == "needs reading"
+        clock.now += 1.0
+        assert loaded._post_message("background news", **{kind: True}) is True
+        assert loaded.message_label.text() == "background news"
+        assert MESSAGE_COLORS["info"] in loaded.message_label.styleSheet()
+
+    @pytest.mark.parametrize("level", ["warning", "error"])
+    def test_feedback_for_a_user_action_shows_over_a_fresh_warning_or_error(self, loaded, level):
+        loaded._message_clock = _Clock()
+        loaded._post_message("needs reading", level)
+        assert loaded._post_message("you pressed a key") is True
+        assert loaded.message_label.text() == "you pressed a key"
+        assert MESSAGE_COLORS["info"] in loaded.message_label.styleSheet()
+
+    def test_a_nudge_notice_shows_straight_after_a_warning(self, loaded, qtbot):
+        reviewed(loaded, qtbot)
+        loaded._post_message("Warning: check the ROI overlay", "warning")
+        qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)
+        assert "pushed" in loaded.message_label.text()
+
+    def test_select_a_marker_first_shows_straight_after_an_error(self, loaded, qtbot):
+        analyze(loaded, qtbot)
+        loaded._post_message("Could not save settings: disk full", "error")
+        qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)
+        assert "Select a transition marker first" in loaded.message_label.text()
+
+    def test_analysis_complete_shows_straight_after_a_warning(self, loaded):
+        loaded._post_message("Warning: check the ROI overlay", "warning")
+        orig, disp = _multi_pair_arrays()
+        loaded._extraction_requested = len(orig)
+        loaded._on_extract_finished(orig, disp, 0)
+        assert "Analysis complete" in loaded.message_label.text()
+
+    def test_one_progress_update_replaces_the_previous_one(self, loaded):
+        loaded._message_clock = _Clock()
+        loaded._on_extract_progress(5, 10)
+        loaded._on_extract_progress(6, 10)
+        assert "6 / 10" in loaded.message_label.text()
+
+    def test_cli_warnings_are_merged_with_restore_warnings(self, loaded, qtbot, synth_video):
+        """main() calls apply_cli_args straight after open_file; the command
+        line's warning used to replace the restored sidecar's."""
+        self._saved_review(loaded, qtbot)
+        _rewrite_sidecar(synth_video, roi_original=[5000, 5000, 100, 100])
+        loaded.open_file(synth_video)
+        loaded.apply_cli_args(cli_args(min_spacing=50000))
+        text = loaded.message_label.text()
+        assert "--min-spacing 50000 is out of range and was clamped to 9999" in text
+        assert "the saved roi-original extends outside the video frame" in text
+        assert "Restored settings from synth.mp4.latency.json" in text
+        assert (text.index("--min-spacing") < text.index("the saved roi-original")
+                < text.index("Restored settings"))
+        assert text.count("Warning:") == 1
+        assert loaded._message_level == "warning"
+
+    def test_cli_warnings_are_merged_with_the_different_footage_notice(
+        self, loaded, qtbot, synth_video
+    ):
+        self._saved_review(loaded, qtbot)
+        _rewrite_sidecar(synth_video, clip={"size_bytes": 1})
+        loaded.open_file(synth_video)
+        loaded.apply_cli_args(cli_args(min_spacing=50000))
+        text = loaded.message_label.text()
+        assert text.index("--min-spacing 50000") < text.index("different footage")
+
+    def test_cli_args_without_warnings_leave_the_restore_warning_alone(
+        self, loaded, qtbot, synth_video
+    ):
+        self._saved_review(loaded, qtbot)
+        _rewrite_sidecar(synth_video, roi_original=[5000, 5000, 100, 100])
+        loaded.open_file(synth_video)
+        before = loaded.message_label.text()
+        loaded.apply_cli_args(cli_args(min_spacing=6))
+        assert loaded.message_label.text() == before
+
+    def test_a_later_cli_warning_is_not_merged_with_a_replaced_restore_warning(
+        self, loaded, qtbot, synth_video
+    ):
+        self._saved_review(loaded, qtbot)
+        _rewrite_sidecar(synth_video, roi_original=[5000, 5000, 100, 100])
+        loaded.open_file(synth_video)
+        loaded._post_message("something else since")
+        loaded.apply_cli_args(cli_args(min_spacing=50000))
+        text = loaded.message_label.text()
+        assert "--min-spacing 50000" in text
+        assert "Restored settings" not in text
+
+    def test_a_newer_warning_or_error_always_shows(self, loaded):
+        loaded._message_clock = _Clock()
+        loaded._post_message("first", "error")
+        assert loaded._post_message("second", "warning") is True
+        assert loaded._post_message("third", "error") is True
+        assert loaded.message_label.text() == "third"
+
+    def test_stopped_early_survives_a_frame_step_and_the_save(self, loaded, qtbot):
+        """Regression: "Analysis stopped early" was gone on the next frame
+        step, or 500 ms later when the first save reported itself."""
+        loaded._extraction_requested = 500
+        loaded._on_extract_finished(*_multi_pair_arrays(), 0)
+        assert "Analysis stopped early" in loaded.message_label.text()
+        assert loaded._message_level == "warning"
+        loaded.timeline.step(1)
+        loaded._sidecar_timer.stop()
+        loaded._save_sidecar()
+        assert "Analysis stopped early" in loaded.message_label.text()
+        assert loaded.status_label.text().startswith("Frame: 1 / 39")
+
+    def test_progress_leaves_the_readout_and_does_not_block_the_result(self, loaded):
+        loaded._on_extract_progress(5, 10)
+        assert "Analyzing" in loaded.message_label.text()
+        assert _readout_is_intact(loaded)
+        orig, disp = _multi_pair_arrays()
+        loaded._extraction_requested = len(orig)
+        loaded._on_extract_finished(orig, disp, 0)
+        assert "Analysis complete" in loaded.message_label.text()
+
+    def test_progress_does_not_block_a_stopped_early_warning(self, loaded):
+        loaded._on_extract_progress(5, 10)
+        loaded._extraction_requested = 500
+        loaded._on_extract_finished(*_multi_pair_arrays(), 0)
+        assert "Analysis stopped early" in loaded.message_label.text()
+
+    def test_cancel_removes_a_leftover_progress_counter(self, loaded):
+        loaded._on_extract_progress(5, 10)
+        loaded._on_cancel_clicked()
+        assert loaded.message_label.text() == ""
+
+    def test_cancel_leaves_a_real_message_alone(self, loaded):
+        loaded._post_message("Warning: check the ROI overlay", "warning")
+        loaded._on_extract_progress(5, 10)   # yields: the warning is fresh
+        loaded._on_cancel_clicked()
+        assert loaded.message_label.text() == "Warning: check the ROI overlay"
+
+    def test_a_long_message_cannot_widen_the_window(self, loaded):
+        column = loaded.message_label.parentWidget()
+        before = column.minimumSizeHint().width()
+        loaded._post_message(
+            "Warning: " + "an-unbreakable-file-name-" * 40 + " and many words" * 60,
+            "warning",
+        )
+        assert column.minimumSizeHint().width() == before
+        assert loaded.message_label.wordWrap()
+
+    def test_cli_warnings_go_to_the_message_line_in_the_warning_colour(self, loaded):
+        loaded.apply_cli_args(cli_args(roi_original=(5000, 5000, 100, 100)))
+        assert "--roi-original extends outside" in loaded.message_label.text()
+        assert MESSAGE_COLORS["warning"] in loaded.message_label.styleSheet()
+        loaded.show_frame(3)
+        assert "--roi-original extends outside" in loaded.message_label.text()
+
+
+class TestExportCsvFailure:
+    """Regression: write_pairs_csv ran with no error handling, so exporting
+    over a CSV still open in Excel raised PermissionError out of the slot and
+    took the app down."""
+
+    def _export(self, win, monkeypatch, tmp_path, error=None):
+        load_multi_pairs(win)
+        out_path = tmp_path / "results.csv"
+        monkeypatch.setattr(
+            "ui.main_window.QFileDialog.getSaveFileName", lambda *a, **k: (str(out_path), ""))
+        shown = []
+        monkeypatch.setattr(
+            "ui.main_window.QMessageBox.warning",
+            lambda parent, title, text, *a, **k: shown.append((title, text)))
+        if error is not None:
+            def boom(*_args, **_kwargs):
+                raise error
+            monkeypatch.setattr("ui.main_window.write_pairs_csv", boom)
+        win._on_export_csv()
+        return out_path, shown
+
+    def test_a_locked_file_is_reported_and_the_session_is_untouched(
+        self, loaded, monkeypatch, tmp_path
+    ):
+        _, shown = self._export(
+            loaded, monkeypatch, tmp_path,
+            PermissionError(13, "Permission denied", "results.csv"))
+        assert len(shown) == 1
+        title, text = shown[0]
+        assert "results.csv" in text
+        assert "Permission denied" in text
+        assert "open in another program?" in text
+        assert loaded._rise_results_model.rowCount() == 3
+        assert loaded._fall_results_model.rowCount() == 3
+        assert len(loaded.brightness_graph.get_pairs()) == 6
+        assert loaded.export_csv_btn.isEnabled()
+        assert "Could not export results.csv" in loaded.message_label.text()
+
+    def test_other_write_errors_name_the_reason_without_the_excel_hint(
+        self, loaded, monkeypatch, tmp_path
+    ):
+        _, shown = self._export(
+            loaded, monkeypatch, tmp_path, OSError(28, "No space left on device"))
+        assert len(shown) == 1
+        assert "No space left on device" in shown[0][1]
+        assert "another program" not in shown[0][1]
+
+    def test_a_successful_export_is_confirmed_in_the_message_line(
+        self, loaded, monkeypatch, tmp_path
+    ):
+        out_path, shown = self._export(loaded, monkeypatch, tmp_path)
+        assert out_path.exists()
+        assert shown == []
+        assert loaded.message_label.text() == "Exported 6 pairs to results.csv"
+
+
+class TestCrashHandlerIsInstalledByMain:
+    def test_importing_the_ui_does_not_install_it(self):
+        assert not isinstance(sys.excepthook, crash_handler.CrashHandler)
+
+    def test_main_installs_it_before_building_the_window(self, monkeypatch):
+        """Regression: with no sys.excepthook, PyQt6 aborts on an exception
+        escaping a slot, and the windowed build then vanishes silently."""
+        order = []
+
+        class FakeApp:
+            def __init__(self, argv):
+                order.append("app")
+
+            def exec(self):
+                return 0
+
+        class FakeWindow:
+            def __init__(self):
+                order.append("window")
+
+            def show(self): pass
+            def set_sidecar_enabled(self, enabled): pass
+            def apply_cli_args(self, args): pass
+
+        monkeypatch.setattr("ui.main_window.QApplication", FakeApp)
+        monkeypatch.setattr("ui.main_window.MainWindow", FakeWindow)
+        monkeypatch.setattr(
+            "ui.main_window.crash_handler.install", lambda: order.append("hook"))
+        monkeypatch.setattr(sys, "argv", ["main.py"])
+        with pytest.raises(SystemExit):
+            main()
+        assert order == ["app", "hook", "window"]
