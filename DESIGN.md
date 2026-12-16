@@ -662,21 +662,50 @@ decode pass, and kicking one off unasked would lock the UI for as long as the
 clip is, every time the file is opened.
 
 Saving is automatic and debounced, but gated on a completed analysis, so merely
-opening and scrubbing footage never drops files beside it. Writes go through a
+opening and scrubbing footage never drops files beside it. A save still waiting
+on the debounce timer is written synchronously (`_flush_sidecar`) when the
+window closes and at the top of `open_file`, before any state of the old clip is
+torn down; `open_file` then clears the analysis gate, because the teardown emits
+the same signals a real change does and must not write a cleared state to either
+clip's file. Writes go through a
 temp file and an atomic replace, since this runs on every nudge and an
 interrupted write must not leave a half-written file where a valid one was. An
 `OSError` — read-only card, full disk, vanished network share — is reported in
 the status line and otherwise ignored: the measurement is unaffected, and a
 dialog mid-review would not be.
 
-Reading is total. A missing, unreadable, truncated, malformed or
-future-versioned file yields `None` and the clip opens with normal defaults; a
-single malformed manual edit is skipped rather than costing the user their ROIs.
-A settings file is a convenience, and no convenience gets to stop a measurement
-tool from opening footage.
+Reading is total: `load_session` never raises. A missing, unreadable, truncated,
+malformed or future-versioned file yields `None` and the clip opens with normal
+defaults. Inside a readable file every field degrades on its own: a value of the
+wrong type or out of integer range reads as `None`, a malformed ROI costs only
+that ROI, a malformed manual edit is skipped, and a `manual_edits` that is not a
+list reads as no edits. NaN and infinities (JSON spells one as `1e999`) are
+rejected there and never reach the app. A settings file is a convenience, and no
+convenience gets to stop a measurement tool from opening footage.
 
-A restored `min_delta` or `max_latency` sets the existing *user-set* flags, or
-the auto-computation when extraction finishes would replace the saved value.
+`min_delta` and `max_latency` are saved only when the user (or the command line)
+chose them; an auto-computed one is saved as `null`, so a reopened session
+recomputes it exactly as the original did. A restored number sets the existing
+*user-set* flags, or the auto-computation when extraction finishes would replace
+the saved value. Sidecars from before this rule always carry numbers and keep
+loading as pinned.
+
+The sidecar records which footage it was written for: `clip` holds the frame
+count, width, height and file size in bytes — metadata the app already has plus
+one `stat`, nothing that reads the video. On open (`belongs_to`, in
+`core/session.py`): no `clip` entry means an older build wrote the file, and it
+is trusted; a matching one restores as usual; a mismatch means a different video
+has taken this filename, so **nothing** is restored — its ROIs and
+frame-numbered edits describe another recording — and the status line says the
+file was ignored. The file is left untouched until this session has something to
+save, and is then moved to `<video>.latency.json.bak` (replacing an older
+backup) rather than overwritten, so the earlier review stays recoverable. If the
+move fails, nothing is written and it is reported like any other save failure.
+
+A value outside its spinbox's range, from either the command line or a sidecar,
+is clamped to that range before use and named in the status-line warning. The
+spinbox would clamp what it shows regardless; the analysis must run at the value
+shown, because that is also the value the sidecar saves.
 
 The per-pair Exclude checkboxes are deliberately **not** persisted. They have no
 stable identity (see above), and giving them one is a separate redesign rather
