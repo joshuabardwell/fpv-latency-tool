@@ -200,11 +200,19 @@ fpv-latency-tool/
 │   └── video_io.py           # VideoReader: frame-accurate seeking, metadata
 ├── ui/
 │   ├── brightness_graph.py   # pyqtgraph brightness traces + transition markers
+│   ├── cli.py                # command-line arguments + start-up sequence
 │   ├── crash_handler.py      # logs an unexpected error, shows it, keeps running
+│   ├── edit_controller.py    # applies manual edits to the selected marker
 │   ├── edit_panel.py         # selected-marker readout + editing buttons
+│   ├── focus.py              # keyboard-focus rules for every control
+│   ├── frame_image.py        # video frame to QPixmap
 │   ├── main_window.py        # main window: controls, layout, wiring
+│   ├── overridable_setting.py # auto / user-set / CLI value of a parameter
+│   ├── results_panel.py      # one direction's summary, pair table, exclusions
 │   ├── roi_frame_view.py     # click-drag ROI overlay on the video frame
-│   └── timeline.py           # playhead + in/out handle widget
+│   ├── timeline.py           # playhead + in/out handle widget
+│   ├── warning_text.py       # wording of the measurement-quality warnings
+│   └── zoom_bar.py           # graph zoom/pan bar above the timeline
 └── tests/                    # pytest suite (runs headless, see conftest.py)
 ```
 

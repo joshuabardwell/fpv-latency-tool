@@ -3,8 +3,8 @@ TransitionEditPanel — the state of the marker currently being edited, and the
 mouse equivalent of every editing keystroke.
 
 Deliberately dumb: it renders a `SelectionInfo` and emits button clicks. It owns
-no edits, reads nothing from the graph, and makes no decisions — MainWindow
-assembles the info and applies the results, so the panel can be tested by
+no edits, reads nothing from the graph, and makes no decisions —
+ManualEditController assembles the info and applies the results, so the panel can be tested by
 handing it a value and reading the labels back.
 
 Two things it shows that nothing else can:
