@@ -200,6 +200,7 @@ fpv-latency-tool/
 │   └── video_io.py           # VideoReader: frame-accurate seeking, metadata
 ├── ui/
 │   ├── brightness_graph.py   # pyqtgraph brightness traces + transition markers
+│   ├── crash_handler.py      # logs an unexpected error, shows it, keeps running
 │   ├── edit_panel.py         # selected-marker readout + editing buttons
 │   ├── main_window.py        # main window: controls, layout, wiring
 │   ├── roi_frame_view.py     # click-drag ROI overlay on the video frame

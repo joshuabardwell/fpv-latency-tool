@@ -44,6 +44,8 @@ ui/
   zoom_bar.py              ZoomBarWidget: graph zoom/pan bar above the timeline
   edit_panel.py           TransitionEditPanel: the selected marker's state, and
                           the mouse equivalent of every editing keystroke
+  crash_handler.py        sys.excepthook: logs an uncaught exception, shows one
+                          dialog, keeps the app running (installed by main())
 ```
 
 `core/` has no Qt-widget dependencies beyond `extractor.py`'s QThread and is
@@ -65,7 +67,7 @@ importable without a GUI. `ui/` depends on `core/`, never the other way around.
    to the in point once and reads sequentially — one forward pass, no per-frame
    seeking. Output: two float32 arrays (mean gray brightness per frame per ROI).
    If the file ends before the metadata-reported frame count (common), the
-   frames extracted so far are delivered and the status line says so.
+   frames extracted so far are delivered and the message line says so.
 4. **Detection** — `BrightnessGraphWidget.set_data` stores the arrays and runs
    `core.detection`: `np.diff` against a delta threshold, consecutive
    over-threshold frames collapsed to the steepest step. An analysis is one
@@ -578,7 +580,8 @@ Instead `set_frame` pushes: raising first-light past fully-lit carries fully-lit
 along, and vice versa. On a coincident marker that moves the whole transition,
 which is what someone looking at a single triangle means by nudging it. The edit
 panel shows both frame numbers at all times so a push is never invisible, and the
-status line names it.
+message line names it (the save that follows 500 ms later does not replace the
+notice; see *The message line*).
 
 **Both ends are pinned once either is touched.** Leaving the untouched end
 tracking the algorithm would let it move on its own at the next parameter change,
@@ -671,7 +674,7 @@ clip's file. Writes go through a
 temp file and an atomic replace, since this runs on every nudge and an
 interrupted write must not leave a half-written file where a valid one was. An
 `OSError` — read-only card, full disk, vanished network share — is reported in
-the status line and otherwise ignored: the measurement is unaffected, and a
+the message line and otherwise ignored: the measurement is unaffected, and a
 dialog mid-review would not be.
 
 Reading is total: `load_session` never raises. A missing, unreadable, truncated,
@@ -696,20 +699,108 @@ one `stat`, nothing that reads the video. On open (`belongs_to`, in
 `core/session.py`): no `clip` entry means an older build wrote the file, and it
 is trusted; a matching one restores as usual; a mismatch means a different video
 has taken this filename, so **nothing** is restored — its ROIs and
-frame-numbered edits describe another recording — and the status line says the
+frame-numbered edits describe another recording — and the message line says the
 file was ignored. The file is left untouched until this session has something to
 save, and is then moved to `<video>.latency.json.bak` (replacing an older
 backup) rather than overwritten, so the earlier review stays recoverable. If the
 move fails, nothing is written and it is reported like any other save failure.
 
 A value outside its spinbox's range, from either the command line or a sidecar,
-is clamped to that range before use and named in the status-line warning. The
+is clamped to that range before use and named in the message-line warning. The
 spinbox would clamp what it shows regardless; the analysis must run at the value
 shown, because that is also the value the sidecar saves.
 
 The per-pair Exclude checkboxes are deliberately **not** persisted. They have no
 stable identity (see above), and giving them one is a separate redesign rather
 than something to bolt on here.
+
+## The message line
+
+The row under the timeline holds two labels. `status_label` is the frame/time
+readout and nothing else: `show_frame` rewrites it on every frame change.
+`message_label`, to its right, carries everything else, and every such message
+goes through `MainWindow._post_message(text, level)`. They were one label
+once, so `show_frame(0)` at the end of `open_file` erased whatever
+`_load_sidecar` had just reported, and any message hid the readout until the
+next frame change.
+
+A message stays until another replaces it or a file is opened (`open_file`
+clears the line once the new file has opened; a failed open posts its error
+over the current clip's message instead). Every message shows at once,
+whatever its level, except the two kinds nobody asked for. Those are dropped if
+any other message was posted within `MESSAGE_HOLD_S` (6 s):
+
+- `routine`, the debounced "Settings saved to …". It trails every edit by half
+  a second, so without this it replaced the notice for the edit that caused it,
+  the "pushed" notice above in particular. A save *failure* is an error and
+  always shows.
+- `progress`, the "Analyzing… n / m frames" counter. It arrives many times a
+  second and would replace a warning before it could be read. One counter
+  update does replace the previous one, and the completion, stopped-early or
+  error message that ends the run is an ordinary message, so nothing blocks it.
+  `_hide_analysis_progress` removes a counter left behind when a run ends with
+  no message of its own (Cancel).
+
+Feedback for something the user just did (a nudge or push notice, a delete,
+restore or reset, "Select a transition marker first", "Analysis complete", the
+export confirmation) is never dropped, even straight after a warning or an
+error. A key press that appears to do nothing is worse than a warning that is
+replaced early, and the user caused the replacement. A dropped routine or
+progress message is not queued for later.
+
+Levels are coloured to match the quality banner (`MESSAGE_COLORS`): grey for
+information, magenta for warnings, red for errors. The label word-wraps and has
+an Ignored horizontal size policy, so a long warning takes more lines rather
+than widening the column.
+
+`_apply_settings` returns its warnings as well as posting them. For a sidecar,
+`_load_sidecar` reposts them as one warning-level message with the restore
+notice after them, so an off-frame ROI is neither replaced by "Restored
+settings from …" nor hidden behind it. `main()` then calls `apply_cli_args`
+straight after `open_file`: if that sidecar warning (or the "different footage"
+notice) is still the message on show and the flags produce warnings too,
+`apply_cli_args` posts one message holding both sets, the command line's first,
+then the sidecar's, then the notice. Otherwise the CLI warnings are posted on
+their own.
+
+## Unexpected errors
+
+PyQt6 calls `qFatal` when a Python exception escapes a slot while
+`sys.excepthook` is the default hook, and the packaged build is windowed
+(`console=False` in `main.spec`), so an uncaught exception used to close the
+window with nothing shown or written anywhere. `main()` installs
+`ui.crash_handler.CrashHandler` as `sys.excepthook` right after creating the
+`QApplication` and before building the window. It is not installed at import,
+so the test suite keeps pytest-qt's own hook.
+
+The handler appends the traceback to `error.log` under
+`QStandardPaths.GenericDataLocation/fpv-latency-tool` (on Windows
+`%LOCALAPPDATA%\fpv-latency-tool`), shows one `QMessageBox.critical` with a
+one-line summary, the log path and the traceback under Show Details, and
+returns, which leaves the event loop running. A fixed folder name is used
+rather than `AppDataLocation` because that one is derived from the executable
+name and would differ between a source run and the packaged exe. If the folder
+cannot be created the log is skipped and the dialog says so; `sys.stderr` is
+written when it exists (it is `None` in the windowed build).
+
+Constraints it is written around:
+
+- It never raises. Everything is inside `except BaseException`, since an
+  exception from the excepthook brings back the abort.
+- One dialog at a time. The dialog runs its own event loop, so a timer that
+  raises on every tick re-enters the handler while the first dialog is open;
+  those calls show nothing, an identical traceback is counted rather than
+  logged again, and at most `MAX_LOGGED_WHILE_OPEN` different ones are logged.
+- No `QApplication`, no dialog: the log and stderr still get the traceback.
+- An exception on a worker thread (`BrightnessExtractor.run`) reaches the hook
+  on that thread, where creating a dialog is not allowed, so it is handed to the
+  GUI thread through a queued signal.
+- `KeyboardInterrupt` goes to `sys.__excepthook__`.
+
+Failures the app expects are still handled where they happen and do not reach
+this: a failed sidecar save is a message-line error, and a failed CSV export
+(typically the previous export still open in Excel) is a warning dialog naming
+the file and the reason, with the session left as it was.
 
 ## Frame-accuracy caveats
 
