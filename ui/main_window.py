@@ -1,35 +1,29 @@
 """
-Main window: wires the whole app together — video scrubbing with in/out
-points, ROI selection with live brightness readout, threaded brightness
-extraction, detection-parameter controls, results table, CSV export, and
-CLI argument handling.
+Main window: builds the layout, wires the parts together and runs the
+top-level flow — opening a clip, scrubbing with in/out points, ROI selection
+with live brightness readout, threaded brightness extraction, the detection
+parameters, the per-clip settings sidecar, the message line and CSV export.
+
+The parts with their own module: the two results panels (ui/results_panel.py),
+manual transition editing (ui/edit_controller.py), the auto / user-set /
+one-shot rule for Min ΔBrightness and Max Latency (ui/overridable_setting.py),
+and the command line (ui/cli.py; `main` below is its entry point).
 
 Keyboard shortcuts are listed in README.md and in the in-app help (F1 / ?).
 Architecture and data flow are described in DESIGN.md.
 """
 
-import argparse
 import os
-import statistics
-import sys
 import time
-from dataclasses import replace
-from typing import NamedTuple
+from types import SimpleNamespace
 
-import cv2
 import numpy as np
-from PyQt6.QtCore import QSortFilterProxyModel, Qt, QTimer
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import (
-    QBrush,
-    QColor,
     QDragEnterEvent,
     QDropEvent,
-    QImage,
     QKeySequence,
-    QPixmap,
     QShortcut,
-    QStandardItem,
-    QStandardItemModel,
 )
 from PyQt6.QtWidgets import (
     QApplication,
@@ -41,7 +35,6 @@ from PyQt6.QtWidgets import (
     QFrame,
     QGroupBox,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QMainWindow,
     QMessageBox,
@@ -52,22 +45,14 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QSplitter,
-    QTableView,
     QVBoxLayout,
     QWidget,
 )
 
-from core.edges import (
-    DEFAULT_SIGMA_K,
-    W_AMBIGUOUS_EDGE,
-    W_LOW_SNR,
-    W_SLOW_RAMP,
-    W_UNSTEADY_LEVEL,
-)
+from core.edges import DEFAULT_SIGMA_K, W_LOW_SNR
 from core.export import write_pairs_csv
 from core.extractor import BrightnessExtractor
 from core.latency import default_max_latency_frames
-from core.manual import EditTarget, ManualEdit, find_edit, set_frame, upsert
 from core.roi import ROI
 from core.session import (
     BACKUP_SUFFIX,
@@ -81,135 +66,36 @@ from core.session import (
     sidecar_path_for,
 )
 from core.video_io import VideoReader
-from ui import crash_handler, focus
+from ui import cli, crash_handler, focus
 from ui.brightness_graph import AUTO_MAX_LATENCY, BrightnessGraphWidget
-from ui.edit_panel import (
-    SelectionInfo,
-    TransitionEditPanel,
-    polarity_label,
-    roi_label,
+from ui.edit_controller import ManualEditController
+from ui.edit_panel import TransitionEditPanel
+from ui.frame_image import bgr_to_qpixmap
+from ui.overridable_setting import OverridableSetting, clamp_to_spin
+from ui.results_panel import (
+    EXCLUDE_COL,
+    MANUAL_COL,
+    ORIG_FRAME_COL,
+    WARN_COL,
+    ResultsPanel,
+    populate_results_model,
 )
 from ui.roi_frame_view import RoiFrameView
 from ui.timeline import TimelineWidget
+from ui.warning_text import warning_label
 from ui.zoom_bar import ZoomBarWidget
 
+# Not used in this module: names that lived here before they moved, which
+# tests/ still imports from ui.main_window.
+from ui.cli import _existing_file  # noqa: F401
+from ui.results_panel import COL_DISP_FIRST, COL_ORIG_FIRST, SUMMARY_METRICS  # noqa: F401
+from ui.warning_text import WARNING_TEXT  # noqa: F401
 
-# Human-readable rendering of core.edges' warning slugs: a short label for the
-# banner, and a sentence saying what was actually seen and why it matters for
-# trusting the number. The slugs themselves name the *check*, which tells a
-# reader of this code what fired but tells a user of the app nothing.
-#
-# Keyed by the imported constants so renaming a slug breaks loudly here instead
-# of silently falling back to raw text. Only the UI translates: the CSV keeps
-# the slugs, which are greppable and stable in a way a sentence is not.
-WARNING_TEXT = {
-    W_UNSTEADY_LEVEL: (
-        "Drifting levels",
-        "the brightness either side of this transition was still drifting "
-        "rather than holding steady, so the levels this measurement is "
-        "compared against are approximate. Common when the device under test "
-        "has auto-exposure.",
-    ),
-    W_LOW_SNR: (
-        "Low contrast",
-        "the brightness step is small next to the image noise, so the exact "
-        "first-lit and fully-lit frames are uncertain. Often means the ROI "
-        "holds too little of its screen.",
-    ),
-    W_AMBIGUOUS_EDGE: (
-        "Ambiguous start",
-        "brightness crossed the first-light threshold more than once, so "
-        "there is more than one candidate for the frame light first appeared. "
-        "Usually movement during the transition.",
-    ),
-    W_SLOW_RAMP: (
-        "Never settles",
-        "the brightness is still changing when the next transition arrives, "
-        "so the fully-lit frame is approximate rather than measured.",
-    ),
-}
-
-
-def _warning_label(slug: str) -> str:
-    """Short label for the banner. An unrecognised slug falls through unchanged
-    rather than being dropped — a warning the user can't parse still beats a
-    warning that silently disappears."""
-    entry = WARNING_TEXT.get(slug)
-    return entry[0] if entry else slug
-
-
-def _warning_tooltip(warnings) -> str:
-    """One line per flag: label, then what was seen and why it matters."""
-    lines = []
-    for slug in warnings:
-        entry = WARNING_TEXT.get(slug)
-        lines.append(f"{entry[0]} — {entry[1]}" if entry else slug)
-    return "\n".join(lines)
-
-
-# Two-line headers: the frame columns report first-pixel, not the internal
-# steepest-step anchor, and "Original Frame" gave no hint which.
-COL_ORIG_FIRST = "Original\n1st Pixel"
-COL_DISP_FIRST = "Display\n1st Pixel"
-
-# The three reported metrics, in the order they appear in the summary table.
-# Each entry is (row label, LatencyPair accessor taking fps and returning ms).
-# Message line (MainWindow._post_message). How long a warning or error is
-# protected from being replaced by an informational message, in seconds.
+# Message line (MainWindow._post_message). How long any message protects itself
+# from being replaced by a routine or progress message, in seconds.
 MESSAGE_HOLD_S = 6.0
 # Information and warning match the quality banner; red is for failures.
 MESSAGE_COLORS = {"info": "#9a9a9a", "warning": "#e65ae6", "error": "#ff5a5a"}
-
-SUMMARY_METRICS = [
-    ("First pixel", "first_delta_ms"),
-    ("Average", "avg_delta_ms"),
-    ("Full frame", "full_delta_ms"),
-]
-
-
-class ResultsPanel(NamedTuple):
-    container: QWidget
-    model: QStandardItemModel
-    table: QTableView
-    proxy: "ExcludedFilterProxy"
-    summary_model: QStandardItemModel
-    clear_all_btn: QPushButton
-    show_excluded_btn: QPushButton
-    exclude_flagged_btn: QPushButton
-
-
-class ExcludedFilterProxy(QSortFilterProxyModel):
-    """Filters a results table to only its checked ("Exclude") rows, when
-    Show Excluded is on. The exclude column's check state is the only
-    exclusion bookkeeping this proxy does — MainWindow owns the actual
-    exclude sets; this just decides what's visible."""
-
-    def __init__(self, exclude_col: int, parent=None):
-        super().__init__(parent)
-        self._exclude_col = exclude_col
-        self._show_only = False
-
-    def set_show_only(self, show_only: bool) -> None:
-        if show_only != self._show_only:
-            self._show_only = show_only
-            self.invalidateFilter()
-
-    def filterAcceptsRow(self, source_row, source_parent) -> bool:
-        if not self._show_only:
-            return True
-        source = self.sourceModel()
-        item = source.item(source_row, self._exclude_col)
-        return item is not None and item.checkState() == Qt.CheckState.Checked
-
-
-def bgr_to_qpixmap(frame: np.ndarray) -> QPixmap:
-    """Convert an OpenCV BGR frame to a QPixmap at full resolution."""
-    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    h, w, ch = rgb.shape
-    # QImage wraps the NumPy buffer without copying; .copy() detaches it so
-    # the pixmap never depends on the lifetime of the local array.
-    qimg = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
-    return QPixmap.fromImage(qimg)
 
 
 class MainWindow(QMainWindow):
@@ -217,6 +103,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("Glass-to-Glass Latency Tool")
         self.resize(1400, 750)
+        # The window shows itself here; ui.cli.run does not call show() again.
         self.show()
         # On multi-monitor Windows setups, showMaximized()'s automatic
         # geometry calculation can be stale/wrong even after show(), leaving
@@ -247,25 +134,13 @@ class MainWindow(QMainWindow):
         # to a session that no longer exists and must be dropped — a queued
         # cross-thread signal cannot be un-sent, only ignored.
         self._extraction_session: int = 0
-        self._delta_user_set: bool = False
-        self._max_latency_user_set: bool = False
-        self._cli_args = None
         # The polarity in effect when Analyze was last clicked — the results
         # panel (which table(s) show, and their rows) is pinned to this until
         # the next Analyze, so it doesn't shift out from under a loaded result
         # set just because the user is browsing the Direction pulldown.
         self._results_polarity: str | None = None
 
-        # Manual outlier exclusion, per direction. Indices are positions into
-        # the current rise_pairs/fall_pairs list and are only meaningful
-        # until the next redetect — _on_pairs_rebuilt clears both sets (and
-        # both show-only flags) whenever pairs_updated fires.
-        self._rise_excluded: set[int] = set()
-        self._fall_excluded: set[int] = set()
-        self._rise_show_excluded_only: bool = False
-        self._fall_show_excluded_only: bool = False
-
-        # Signature of the pair list the exclusion sets above were built
+        # Signature of the pair list the panels' exclusion sets were built
         # against: (orig_frame, disp_frame) per pair, per direction. Exclusions
         # are positional, so they are cleared when — and only when — this
         # actually changes. A nudge cannot change it (pairing keys on anchors,
@@ -273,11 +148,6 @@ class MainWindow(QMainWindow):
         # the Exclude ticks it has already made.
         self._pair_signature: tuple | None = None
 
-        # Manual transition edits (core.manual). MainWindow owns the
-        # authoritative list — it is what the sidecar persists — and pushes it
-        # to the graph, which re-resolves it onto moved anchors and hands the
-        # updated list back via manual_edits_rebound.
-        self._manual_edits: list[ManualEdit] = []
         self._sidecar_enabled: bool = True
         # Written only once a clip has been analyzed, so merely opening and
         # scrubbing footage never drops files beside it.
@@ -300,12 +170,18 @@ class MainWindow(QMainWindow):
         # ended with, if its sidecar read produced one. See apply_cli_args.
         self._open_warning: tuple[list[str], str, str] | None = None
 
-        # Results-table row highlight tracking the playhead's matched pair
-        # (see _apply_playhead_highlight). Independent of exclusion state.
+        # The matched pair under the playhead, whose results-table row is
+        # tinted (see _apply_playhead_highlight). Independent of exclusion state.
         self._current_playhead_pair = None
-        self._highlighted_row: tuple[QStandardItemModel, int] | None = None
 
         self._build_ui()
+        # Min ΔBrightness and Max Latency each have an automatic value, a
+        # user-set value and a one-shot command-line value.
+        self._delta_override = OverridableSetting(self.delta_spin)
+        self._max_latency_override = OverridableSetting(self.max_latency_spin)
+        # Owns the manual edits (core.manual), which the sidecar persists.
+        self._edits = ManualEditController(
+            self.brightness_graph, self.edit_panel, parent=self)
         self._wire_events()
         self._set_controls_enabled(False)
         self._update_results_table()
@@ -633,44 +509,16 @@ class MainWindow(QMainWindow):
         right_layout = QVBoxLayout(right_widget)
         right_layout.setContentsMargins(4, 4, 4, 4)
 
-        # Latency-in-frames is gone from the table: with three metrics it would
-        # triple the width for a number nobody reads once ms is present, and the
-        # average is a half-frame value that reads badly as an integer. All
-        # three still go to the CSV in frames.
-        # ✎ sits beside ⚠ rather than replacing it: they answer different
-        # questions ("did a person place this" vs "does the signal look
-        # trustworthy") and a pair can carry both.
-        result_columns = [
-            "Exclude", "⚠", "✎", COL_ORIG_FIRST, COL_DISP_FIRST,
-            "First (ms)", "Avg (ms)", "Full (ms)",
-        ]
-        self._exclude_col = result_columns.index("Exclude")
-        self._warn_col = result_columns.index("⚠")
-        self._manual_col = result_columns.index("✎")
-        self._orig_frame_col = result_columns.index(COL_ORIG_FIRST)
+        # One panel per direction. Each reads its pairs through the pinned
+        # polarity, so it shows what the last Analyze produced.
+        self.rise_panel = ResultsPanel(
+            "Dark To Light Transitions", lambda: self._panel_pairs("rising"))
+        self.fall_panel = ResultsPanel(
+            "Light To Dark Transitions", lambda: self._panel_pairs("falling"))
+        self._panels = {"rising": self.rise_panel, "falling": self.fall_panel}
 
-        rise_panel = self._build_results_table("Dark To Light Transitions", result_columns)
-        self.rise_results_container = rise_panel.container
-        self._rise_results_model = rise_panel.model
-        self.rise_results_table = rise_panel.table
-        self._rise_results_proxy = rise_panel.proxy
-        self._rise_summary_model = rise_panel.summary_model
-        self.rise_clear_excluded_btn = rise_panel.clear_all_btn
-        self.rise_show_excluded_btn = rise_panel.show_excluded_btn
-        self.rise_exclude_flagged_btn = rise_panel.exclude_flagged_btn
-
-        fall_panel = self._build_results_table("Light To Dark Transitions", result_columns)
-        self.fall_results_container = fall_panel.container
-        self._fall_results_model = fall_panel.model
-        self.fall_results_table = fall_panel.table
-        self._fall_results_proxy = fall_panel.proxy
-        self._fall_summary_model = fall_panel.summary_model
-        self.fall_clear_excluded_btn = fall_panel.clear_all_btn
-        self.fall_show_excluded_btn = fall_panel.show_excluded_btn
-        self.fall_exclude_flagged_btn = fall_panel.exclude_flagged_btn
-
-        right_layout.addWidget(self.rise_results_container, 1)
-        right_layout.addWidget(self.fall_results_container, 1)
+        right_layout.addWidget(self.rise_panel, 1)
+        right_layout.addWidget(self.fall_panel, 1)
 
         self.export_csv_btn = QPushButton("Export CSV…")
         self.export_csv_btn.setEnabled(False)
@@ -683,70 +531,6 @@ class MainWindow(QMainWindow):
         # spinboxes ENTRY (see ui/focus.py); the custom widgets declared their
         # own role when they were built.
         focus.apply_defaults(self)
-
-    def _build_results_table(self, title: str, columns: list[str]) -> ResultsPanel:
-        container = QWidget()
-        container_layout = QVBoxLayout(container)
-        container_layout.setContentsMargins(0, 0, 0, 0)
-
-        title_label = QLabel(title)
-        title_label.setStyleSheet("font-weight: bold; color: #cccccc;")
-        container_layout.addWidget(title_label)
-
-        # One row per metric now, not one row total.
-        summary_model = QStandardItemModel(len(SUMMARY_METRICS), 5)
-        summary_model.setHorizontalHeaderLabels(["Metric", "Mean", "Min", "Max", "Median"])
-        summary_table = QTableView()
-        summary_table.setModel(summary_model)
-        summary_table.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
-        summary_table.setSelectionMode(QTableView.SelectionMode.NoSelection)
-        summary_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        summary_table.verticalHeader().setVisible(False)
-        summary_table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        summary_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        summary_table.setFixedHeight(
-            summary_table.horizontalHeader().height()
-            + sum(summary_table.rowHeight(r) for r in range(len(SUMMARY_METRICS)))
-            + 2 * summary_table.frameWidth() + 2
-        )
-        container_layout.addWidget(summary_table)
-
-        model = QStandardItemModel(0, len(columns))
-        model.setHorizontalHeaderLabels(columns)
-        proxy = ExcludedFilterProxy(self._exclude_col)
-        proxy.setSourceModel(model)
-        table = QTableView()
-        table.setModel(proxy)
-        table.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
-        table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
-        table.setSelectionMode(QTableView.SelectionMode.SingleSelection)
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        # Off, or Qt bolds whichever header holds the current item — making a
-        # populated panel's headers bold and an empty panel's plain, which
-        # reads as a deliberate distinction and isn't one.
-        table.horizontalHeader().setHighlightSections(False)
-        table.verticalHeader().setVisible(False)
-        container_layout.addWidget(table)
-
-        button_row = QHBoxLayout()
-        clear_all_btn = QPushButton("Clear All")
-        clear_all_btn.setEnabled(False)
-        show_excluded_btn = QPushButton("Show Excluded")
-        show_excluded_btn.setCheckable(True)
-        show_excluded_btn.setEnabled(False)
-        exclude_flagged_btn = QPushButton("Exclude Flagged")
-        exclude_flagged_btn.setToolTip(
-            "Tick Exclude on every pair carrying a measurement-quality warning."
-        )
-        exclude_flagged_btn.setEnabled(False)
-        button_row.addWidget(clear_all_btn)
-        button_row.addWidget(show_excluded_btn)
-        button_row.addWidget(exclude_flagged_btn)
-        button_row.addStretch(1)
-        container_layout.addLayout(button_row)
-
-        return ResultsPanel(container, model, table, proxy, summary_model,
-                            clear_all_btn, show_excluded_btn, exclude_flagged_btn)
 
     def _wire_events(self) -> None:
         self.open_button.clicked.connect(self.on_open_file)
@@ -792,8 +576,7 @@ class MainWindow(QMainWindow):
         self.polarity_combo.currentIndexChanged.connect(self._on_polarity_changed)
         self.delta_spin.valueChanged.connect(self._on_delta_spin_changed)
         self.spacing_spin.valueChanged.connect(lambda v: self.brightness_graph.set_min_spacing(v))
-        # No auto-computed default, so this needs none of the one-shot CLI
-        # override dance that Min Delta and Max Latency require.
+        # No auto-computed default, so this needs no OverridableSetting.
         self.edge_sigma_spin.valueChanged.connect(lambda v: self.brightness_graph.set_sigma_k(v))
         self.max_latency_spin.valueChanged.connect(self._on_max_latency_spin_changed)
         self.max_latency_auto_btn.clicked.connect(self._on_max_latency_auto_clicked)
@@ -802,15 +585,14 @@ class MainWindow(QMainWindow):
         self.brightness_graph.pairs_updated.connect(self._update_fps_verify_row)
         self.brightness_graph.pairs_updated.connect(self._on_pairs_rebuilt)
         self.brightness_graph.playhead_pair_changed.connect(self._on_playhead_pair_changed)
-        self.brightness_graph.selection_changed.connect(self._on_selection_changed)
-        # Store-only, deliberately: see _on_manual_edits_rebound.
-        self.brightness_graph.manual_edits_rebound.connect(self._on_manual_edits_rebound)
 
-        self.edit_panel.nudge_requested.connect(self._nudge_selected)
+        # Manual editing. The controller wired itself to the graph's selection
+        # and to the panel buttons that need nothing from this window.
         self.edit_panel.set_to_playhead_requested.connect(self._set_selected_to_playhead)
-        self.edit_panel.delete_toggled.connect(self._delete_selected)
-        self.edit_panel.reset_requested.connect(self._reset_selected)
         self.edit_panel.reset_all_requested.connect(self._on_reset_all_clicked)
+        self._edits.edits_changed.connect(self._schedule_sidecar_save)
+        self._edits.message.connect(self._post_message)
+        self._edits.frame_requested.connect(self.show_frame)
 
         # Sidecar persistence. The detection spinboxes need no entry here: they
         # all drive a redetect, and _on_pairs_rebuilt schedules a save at the
@@ -824,20 +606,10 @@ class MainWindow(QMainWindow):
         self.known_period_spin.valueChanged.connect(self._update_fps_verify_row)
         self.show_cli_btn.clicked.connect(self._on_show_cli)
         self.export_csv_btn.clicked.connect(self._on_export_csv)
-        self.rise_results_table.clicked.connect(self._on_results_row_clicked)
-        self.fall_results_table.clicked.connect(self._on_results_row_clicked)
-        self._rise_results_model.itemChanged.connect(
-            lambda item: self._on_exclude_toggled("rising", item))
-        self._fall_results_model.itemChanged.connect(
-            lambda item: self._on_exclude_toggled("falling", item))
-        self.rise_clear_excluded_btn.clicked.connect(lambda: self._on_clear_excluded("rising"))
-        self.fall_clear_excluded_btn.clicked.connect(lambda: self._on_clear_excluded("falling"))
-        self.rise_exclude_flagged_btn.clicked.connect(lambda: self._on_exclude_flagged("rising"))
-        self.fall_exclude_flagged_btn.clicked.connect(lambda: self._on_exclude_flagged("falling"))
-        self.rise_show_excluded_btn.toggled.connect(
-            lambda checked: self._on_toggle_show_excluded("rising", checked))
-        self.fall_show_excluded_btn.toggled.connect(
-            lambda checked: self._on_toggle_show_excluded("falling", checked))
+        for panel in self._panels.values():
+            panel.exclusion_changed.connect(self._push_exclusions_to_graph)
+            panel.refresh_requested.connect(self._update_results_table)
+            panel.row_clicked.connect(self._goto_results_frame)
         self.frame_view.roi_changed.connect(self._on_roi_changed)
 
     def _set_controls_enabled(self, enabled: bool) -> None:
@@ -893,8 +665,8 @@ class MainWindow(QMainWindow):
         self._playback_timer.stop()
         self._stop_extractor()
         self._clear_brightness()
-        self._delta_user_set = False
-        self._max_latency_user_set = False
+        self._delta_override.user_set = False
+        self._max_latency_override.user_set = False
         if self.reader is not None:
             self.reader.release()
         self.reader = new_reader
@@ -990,8 +762,7 @@ class MainWindow(QMainWindow):
         pass, and kicking one off unasked would lock the UI for as long as the
         clip is long every time the file is opened; the ROIs and every
         parameter come back, and Analyze is one click away."""
-        self._manual_edits = []
-        self.brightness_graph.set_manual_edits([])
+        self._edits.load([])
         self._analyzed_once = False
         self._sidecar_timer.stop()
         self._sidecar_is_foreign = False
@@ -1018,14 +789,14 @@ class MainWindow(QMainWindow):
         # A restored threshold is a decision, not a default: without these the
         # auto-compute in _on_extract_finished would overwrite it on Analyze.
         if state.min_delta is not None:
-            self._delta_user_set = True
+            self._delta_override.user_set = True
         if state.max_latency is not None:
-            self._max_latency_user_set = True
-        self._manual_edits = list(state.manual_edits)
-        self.brightness_graph.set_manual_edits(self._manual_edits)
+            self._max_latency_override.user_set = True
+        self._edits.load(state.manual_edits)
+        edit_count = len(self._edits.edits)
         notice = (
             f"Restored settings from {sidecar_path_for(self.reader.metadata.path).name}"
-            + (f" ({len(self._manual_edits)} manual edits)" if self._manual_edits else "")
+            + (f" ({edit_count} manual edits)" if edit_count else "")
         )
         if warnings:
             # One message carrying both, warnings first: the notice alone used
@@ -1067,15 +838,13 @@ class MainWindow(QMainWindow):
             # back through _load_sidecar as a user decision and pin it, so the
             # reopened clip would stop recomputing what the original session
             # computed.
-            min_delta=self.delta_spin.value() if self._delta_user_set else None,
+            min_delta=self._delta_override.saved_value(),
             min_spacing=self.spacing_spin.value(),
             edge_sigma=self.edge_sigma_spin.value(),
-            max_latency=(
-                self.max_latency_spin.value() if self._max_latency_user_set else None
-            ),
+            max_latency=self._max_latency_override.saved_value(),
             in_point=self.timeline.in_point,
             out_point=self.timeline.out_point,
-            manual_edits=list(self._manual_edits),
+            manual_edits=list(self._edits.edits),
             clip=self._clip_fingerprint(),
         )
 
@@ -1244,10 +1013,10 @@ class MainWindow(QMainWindow):
         mods = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
         if mods == Qt.KeyboardModifier.ShiftModifier:
             shift_handler = {
-                Qt.Key.Key_Left:  lambda: self._nudge_selected(-1),
-                Qt.Key.Key_Right: lambda: self._nudge_selected(1),
-                Qt.Key.Key_Up:    lambda: self._select_end("first"),
-                Qt.Key.Key_Down:  lambda: self._select_end("full"),
+                Qt.Key.Key_Left:  lambda: self._edits.nudge_selected(-1),
+                Qt.Key.Key_Right: lambda: self._edits.nudge_selected(1),
+                Qt.Key.Key_Up:    lambda: self._edits.select_end("first"),
+                Qt.Key.Key_Down:  lambda: self._edits.select_end("full"),
             }.get(event.key())
             if shift_handler is not None:
                 shift_handler()
@@ -1268,7 +1037,7 @@ class MainWindow(QMainWindow):
             Qt.Key.Key_Escape:   self._on_escape,
             # M for "mark", matching I and O marking the in and out points.
             Qt.Key.Key_M:        self._set_selected_to_playhead,
-            Qt.Key.Key_Delete:   self._delete_selected,
+            Qt.Key.Key_Delete:   self._edits.delete_selected,
         }
         handler = handlers.get(event.key())
         plain = not mods
@@ -1362,7 +1131,6 @@ class MainWindow(QMainWindow):
             self._update_analyze_button()
 
     def _show_help(self) -> None:
-        from PyQt6.QtWidgets import QMessageBox
         QMessageBox.information(
             self,
             "Keyboard Shortcuts",
@@ -1517,46 +1285,20 @@ class MainWindow(QMainWindow):
         # delta first and the user's delta second would rebind manual edits
         # against a set of anchors the user never asked for.
         graph = self.brightness_graph
-        if self._cli_args is not None and self._cli_args.min_delta is not None:
-            # CLI value applies to the first analysis only; afterwards it is
-            # the user's spinbox that rules. Clamped to the spinbox's range:
-            # --min-delta 300 used to detect at 300 while the control showed
-            # (and the sidecar then saved) 255.
-            effective_delta = float(
-                self._clamp_to_spin(self.delta_spin, self._cli_args.min_delta))
-            self._cli_args.min_delta = None
-            self._delta_user_set = True
-        elif self._delta_user_set:
-            effective_delta = float(self.delta_spin.value())
-        else:
-            # Round the auto value so the integer shown in the spinbox is
-            # exactly the threshold in effect.
-            effective_delta = float(int(round(graph.auto_delta(orig, disp))))
-
-        if self._cli_args is not None and self._cli_args.max_latency is not None:
-            # CLI value applies to the first analysis only; afterwards it is
-            # the user's spinbox that rules. Clamped like --min-delta above.
-            max_latency_arg = int(
-                self._clamp_to_spin(self.max_latency_spin, self._cli_args.max_latency))
-            self._cli_args.max_latency = None
-            self._max_latency_user_set = True
-        elif self._max_latency_user_set:
-            max_latency_arg = self.max_latency_spin.value()
-        else:
-            # Half the original period, which only exists once the anchors have
-            # been detected at effective_delta: the graph derives it mid-pass.
-            max_latency_arg = AUTO_MAX_LATENCY
+        # Round the auto value so the integer shown in the spinbox is exactly
+        # the threshold in effect.
+        effective_delta = float(self._delta_override.resolve(
+            lambda: int(round(graph.auto_delta(orig, disp)))))
+        # Auto is half the original period, which only exists once the anchors
+        # have been detected at effective_delta: the graph derives it mid-pass.
+        max_latency_arg = self._max_latency_override.resolve(lambda: AUTO_MAX_LATENCY)
 
         graph.set_data(
             orig, disp, first_frame, delta=effective_delta, max_latency=max_latency_arg)
 
-        self.delta_spin.blockSignals(True)
-        self.delta_spin.setValue(int(effective_delta))
-        self.delta_spin.blockSignals(False)
+        self._delta_override.show(int(effective_delta))
         self.delta_spin.setEnabled(True)
-        self.max_latency_spin.blockSignals(True)
-        self.max_latency_spin.setValue(graph.get_max_latency())
-        self.max_latency_spin.blockSignals(False)
+        self._max_latency_override.show(graph.get_max_latency())
 
         self.spacing_spin.setEnabled(True)
         self.edge_sigma_spin.setEnabled(True)
@@ -1590,10 +1332,8 @@ class MainWindow(QMainWindow):
         self._analyzed_once = True
         self._schedule_sidecar_save()
 
-    def _on_results_row_clicked(self, index) -> None:
-        value = index.sibling(index.row(), self._orig_frame_col).data()
-        if value is not None and self.reader is not None:
-            frame = int(value)
+    def _goto_results_frame(self, frame: int) -> None:
+        if self.reader is not None:
             self.show_frame(frame)
             # The table is a way into the review, not just a readout: clicking
             # a row arrives with that transition selected and ready to nudge.
@@ -1601,201 +1341,22 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------- manual transition editing
 
-    def _set_manual_edits(self, edits: list[ManualEdit], message: str | None = None) -> None:
-        """The one place the edit list is replaced. Pushing to the graph re-runs
-        the pipeline, which emits pairs_updated and refreshes everything
-        downstream of it."""
-        self._manual_edits = list(edits)
-        self.brightness_graph.set_manual_edits(self._manual_edits)
-        self._refresh_edit_panel()
-        self._schedule_sidecar_save()
-        if message:
-            self._post_message(message)
-
-    def _on_manual_edits_rebound(self, edits) -> None:
-        """A redetect re-resolved the edits onto moved anchors. STORE ONLY —
-        pushing them back would re-enter the redetect that produced them."""
-        self._manual_edits = list(edits)
-
-    def _on_selection_changed(self, _target) -> None:
-        self._refresh_edit_panel()
-
-    def _refresh_edit_panel(self) -> None:
-        if hasattr(self, "edit_panel"):
-            self.edit_panel.show_selection(self._selection_info(), len(self._manual_edits))
-
-    def _selection_info(self) -> SelectionInfo | None:
-        graph = self.brightness_graph
-        target = graph.selection()
-        if target is None:
-            return None
-        deleted = graph.is_deleted(target)
-        edit = find_edit(
-            self._manual_edits, target.roi, target.polarity, target.anchor_frame
-        )
-        frames = graph.resolved_frames(target)
-        if frames is None:
-            # No edge: either the transition was deleted (its anchor is dropped
-            # before characterization runs) or it could not be characterized at
-            # all. Either way the marker is drawn at the anchor, and the panel
-            # has to agree with the ring rather than go blank.
-            first = target.anchor_frame if edit is None or edit.first_frame is None else edit.first_frame
-            full = first if edit is None or edit.full_frame is None else edit.full_frame
-            frames = (first, full)
-        auto_first, auto_full = graph.auto_frames(target) or (None, None)
-        position, total = graph.transition_position(target)
-        return SelectionInfo(
-            roi=target.roi,
-            polarity=target.polarity,
-            which=target.which,
-            first_frame=frames[0],
-            full_frame=frames[1],
-            auto_first=auto_first,
-            auto_full=auto_full,
-            deleted=deleted,
-            has_edit=edit is not None,
-            position=position,
-            total=total,
-            edit_count=len(self._manual_edits),
-        )
-
-    def _require_selection(self) -> EditTarget | None:
-        target = self.brightness_graph.selection()
-        if target is None:
-            self._post_message(
-                "Select a transition marker first — click one, or press ↑/↓"
-            )
-        return target
-
-    def _edit_for(self, target: EditTarget) -> ManualEdit:
-        """This transition's edit, or a fresh empty one to build on."""
-        return find_edit(
-            self._manual_edits, target.roi, target.polarity, target.anchor_frame
-        ) or ManualEdit(target.roi, target.polarity, target.anchor_frame)
-
-    def _place_selected(self, value: int) -> None:
-        target = self._require_selection()
-        if target is None:
-            return
-        graph = self.brightness_graph
-        edge = graph.edge_for(target)
-        if edge is None:
-            self._post_message(
-                "That transition has no measured extent, so there is nothing to move."
-            )
-            return
-        lo, hi = graph.analysis_bounds()
-        before = graph.resolved_frames(target)
-        self._set_manual_edits(
-            upsert(self._manual_edits, set_frame(self._edit_for(target), edge, target.which, value, lo, hi))
-        )
-        after = graph.resolved_frames(target)
-        if after is None:
-            return
-        moved = after[0] if target.which == "first" else after[1]
-        # The playhead follows the marker: the whole point of the loop is to
-        # look at the frame you just decided on.
-        self.show_frame(moved)
-        idx = 0 if target.which == "first" else 1
-        name = "first-light" if idx == 0 else "fully-lit"
-        other = "fully-lit" if idx == 0 else "first-light"
-        was = before[idx] if before is not None else moved
-        # Say so when the push carried the other end along, or it would move
-        # invisibly — the two can share a frame, where the graph draws only one
-        # marker (see core.manual.set_frame).
-        detail = (
-            f" (pushed {other} to {after[1 - idx]})"
-            if before is not None and before[1 - idx] != after[1 - idx]
-            else ""
-        )
-        self._post_message(
-            f"{roi_label(target.roi)} {polarity_label(target.polarity)} "
-            f"{name} {was} → {moved}{detail}"
-        )
-
-    def _nudge_selected(self, delta: int) -> None:
-        target = self._require_selection()
-        if target is None:
-            return
-        frames = self.brightness_graph.resolved_frames(target)
-        if frames is None:
-            self._post_message(
-                "That transition has no measured extent, so there is nothing to move."
-            )
-            return
-        current = frames[0] if target.which == "first" else frames[1]
-        self._place_selected(current + delta)
-
     def _set_selected_to_playhead(self) -> None:
-        self._place_selected(self.timeline.current_frame)
-
-    def _select_end(self, which: str) -> None:
-        """Shift+↑/↓: first-light is the earlier end, fully-lit the later one,
-        so up/down map to them directly rather than toggling — pressing the same
-        key twice must not walk back to where it started."""
-        target = self._require_selection()
-        if target is None:
-            return
-        if target.which != which:
-            self.brightness_graph.set_selection(replace(target, which=which))
-        selected = self.brightness_graph.selection()
-        if selected is None:
-            return  # the transition went away under us; nothing to look at
-        frame = self.brightness_graph.marker_frame(selected)
-        if frame is not None:
-            self.show_frame(frame)
-
-    def _delete_selected(self) -> None:
-        target = self._require_selection()
-        if target is None:
-            return
-        edit = self._edit_for(target)
-        restoring = edit.deleted
-        label = f"{roi_label(target.roi)} {polarity_label(target.polarity)} transition"
-        self._set_manual_edits(
-            upsert(self._manual_edits, replace(edit, deleted=not restoring)),
-            f"Restored {label}" if restoring
-            else f"Deleted {label} — it no longer takes part in pairing",
-        )
-
-    def _reset_selected(self) -> None:
-        target = self._require_selection()
-        if target is None:
-            return
-        remaining = [
-            e for e in self._manual_edits
-            if (e.roi, e.polarity, e.anchor_frame) != target.transition
-        ]
-        if len(remaining) == len(self._manual_edits):
-            return
-        self._set_manual_edits(remaining, "Restored the measured transition")
-        selected = self.brightness_graph.selection()
-        if selected is None:
-            return
-        frame = self.brightness_graph.marker_frame(selected)
-        if frame is not None:
-            self.show_frame(frame)
+        self._edits.place_selected(self.timeline.current_frame)
 
     def _on_reset_all_clicked(self) -> None:
-        if not self._manual_edits:
+        count = len(self._edits.edits)
+        if not count:
             return
         answer = QMessageBox.question(
             self, "Discard manual edits",
-            f"Discard all {len(self._manual_edits)} manual edits on this clip?\n"
+            f"Discard all {count} manual edits on this clip?\n"
             "Every transition goes back to what the algorithm measured.",
             QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
         )
         if answer == QMessageBox.StandardButton.Discard:
-            self._reset_all_edits()
-
-    def _reset_all_edits(self) -> None:
-        count = len(self._manual_edits)
-        if not count:
-            return
-        self._set_manual_edits(
-            [], f"Discarded {count} manual edit" + ("" if count == 1 else "s")
-        )
+            self._edits.reset_all()
 
     def _on_escape(self) -> None:
         """Cancel wins while an extraction is running; otherwise Escape means
@@ -1816,6 +1377,11 @@ class MainWindow(QMainWindow):
         rise_pairs = self.brightness_graph.get_pairs_for("rising", active=mode) if mode else []
         fall_pairs = self.brightness_graph.get_pairs_for("falling", active=mode) if mode else []
         return rise_pairs, fall_pairs, fps
+
+    def _panel_pairs(self, direction: str) -> tuple[list, float]:
+        """(pairs, fps) for one results panel: its ResultsPanel pairs_source."""
+        rise_pairs, fall_pairs, fps = self._current_direction_pairs()
+        return (rise_pairs if direction == "rising" else fall_pairs), fps
 
     def _pairs_signature(self) -> tuple:
         """What the positional exclusion indices actually depend on: which pairs
@@ -1841,82 +1407,18 @@ class MainWindow(QMainWindow):
         signature = self._pairs_signature()
         if signature != self._pair_signature:
             self._pair_signature = signature
-            self._rise_excluded.clear()
-            self._fall_excluded.clear()
-            self._rise_show_excluded_only = False
-            self._fall_show_excluded_only = False
+            for panel in self._panels.values():
+                panel.reset_exclusions()
         self._update_results_table()
-        self._refresh_edit_panel()
+        self._edits.refresh_panel()
         self._schedule_sidecar_save()
 
-    def _sync_exclude_controls(self, direction: str) -> None:
-        rise_pairs, fall_pairs, _ = self._current_direction_pairs()
-        if direction == "rising":
-            excluded, show_only = self._rise_excluded, self._rise_show_excluded_only
-            clear_btn, show_btn = self.rise_clear_excluded_btn, self.rise_show_excluded_btn
-            flagged_btn, pairs = self.rise_exclude_flagged_btn, rise_pairs
-        else:
-            excluded, show_only = self._fall_excluded, self._fall_show_excluded_only
-            clear_btn, show_btn = self.fall_clear_excluded_btn, self.fall_show_excluded_btn
-            flagged_btn, pairs = self.fall_exclude_flagged_btn, fall_pairs
-        has_excluded = bool(excluded)
-        if show_only and not has_excluded:
-            # The last exclusion in this direction is gone, by whichever route.
-            # Left on, the filter would show an empty table behind a disabled
-            # button, with no way back to the full list.
-            show_only = False
-            if direction == "rising":
-                self._rise_show_excluded_only = False
-                self._rise_results_proxy.set_show_only(False)
-            else:
-                self._fall_show_excluded_only = False
-                self._fall_results_proxy.set_show_only(False)
-        clear_btn.setEnabled(has_excluded)
-        show_btn.setEnabled(has_excluded)
-        show_btn.blockSignals(True)
-        show_btn.setChecked(show_only)
-        show_btn.blockSignals(False)
-        # Enabled by there being something left to exclude, not by there being
-        # something already excluded — unlike the two buttons above.
-        flagged_btn.setEnabled(
-            any(i not in excluded and not p.is_clean() for i, p in enumerate(pairs))
-        )
-
-    def _on_exclude_toggled(self, direction: str, item: QStandardItem) -> None:
-        if item.column() != self._exclude_col:
-            return
-        excluded = self._rise_excluded if direction == "rising" else self._fall_excluded
-        idx = item.row()  # source-model row == pair index; the proxy only filters, never reorders
-        if item.checkState() == Qt.CheckState.Checked:
-            excluded.add(idx)
-        else:
-            excluded.discard(idx)
-
-        rise_pairs, fall_pairs, fps = self._current_direction_pairs()
-        self.brightness_graph.set_excluded_pairs(self._rise_excluded, self._fall_excluded)
-        if direction == "rising":
-            included = [p for i, p in enumerate(rise_pairs) if i not in self._rise_excluded]
-            self._populate_summary_model(self._rise_summary_model, included, fps)
-        else:
-            included = [p for i, p in enumerate(fall_pairs) if i not in self._fall_excluded]
-            self._populate_summary_model(self._fall_summary_model, included, fps)
-        self._sync_exclude_controls(direction)
-
-    def _on_clear_excluded(self, direction: str) -> None:
-        if direction == "rising":
-            self._rise_excluded.clear()
-            self._rise_show_excluded_only = False
-        else:
-            self._fall_excluded.clear()
-            self._fall_show_excluded_only = False
-        self._update_results_table()
-
-    def _on_toggle_show_excluded(self, direction: str, checked: bool) -> None:
-        if direction == "rising":
-            self._rise_show_excluded_only = checked
-        else:
-            self._fall_show_excluded_only = checked
-        self._update_results_table()
+    def _push_exclusions_to_graph(self) -> None:
+        """Mute the excluded pairs' markers. A rendering hint only:
+        set_excluded_pairs never emits pairs_updated, so this is safe from
+        inside a panel's itemChanged handler."""
+        self.brightness_graph.set_excluded_pairs(
+            self.rise_panel.excluded, self.fall_panel.excluded)
 
     def _update_results_table(self) -> None:
         """Repopulates both rise/fall panels (table + summary) for whatever
@@ -1925,22 +1427,9 @@ class MainWindow(QMainWindow):
         change (analysis completes, or results are invalidated), never as a
         reaction to the pulldown alone. Both panels are always visible; a
         direction with no matching pairs just shows blank/placeholder rows."""
-        rise_pairs, fall_pairs, fps = self._current_direction_pairs()
-
-        self.brightness_graph.set_excluded_pairs(self._rise_excluded, self._fall_excluded)
-        self._rise_results_proxy.set_show_only(self._rise_show_excluded_only)
-        self._fall_results_proxy.set_show_only(self._fall_show_excluded_only)
-
-        rise_included = [p for i, p in enumerate(rise_pairs) if i not in self._rise_excluded]
-        fall_included = [p for i, p in enumerate(fall_pairs) if i not in self._fall_excluded]
-
-        self._populate_results_model(self._rise_results_model, rise_pairs, fps, self._rise_excluded)
-        self._populate_results_model(self._fall_results_model, fall_pairs, fps, self._fall_excluded)
-        self._populate_summary_model(self._rise_summary_model, rise_included, fps)
-        self._populate_summary_model(self._fall_summary_model, fall_included, fps)
-
-        self._sync_exclude_controls("rising")
-        self._sync_exclude_controls("falling")
+        self._push_exclusions_to_graph()
+        for panel in self._panels.values():
+            panel.refresh()
         # Driven from here rather than straight off pairs_updated: the banner
         # counts flagged pairs over the PINNED polarity, and that is not set
         # until Analyze, so firing on the signal alone left it stale.
@@ -1960,108 +1449,22 @@ class MainWindow(QMainWindow):
         self._current_playhead_pair fresh against the current table, so it
         self-heals regardless of whether playhead_pair_changed or a table
         repopulate happened first."""
-        self._clear_playhead_highlight()
+        for panel in self._panels.values():
+            panel.clear_highlight()
         pair = self._current_playhead_pair
         if pair is None:
             return
-        rise_pairs, fall_pairs, _ = self._current_direction_pairs()
-        if pair.polarity == "rising":
-            model, proxy, table, pairs = (
-                self._rise_results_model, self._rise_results_proxy, self.rise_results_table, rise_pairs)
-        else:
-            model, proxy, table, pairs = (
-                self._fall_results_model, self._fall_results_proxy, self.fall_results_table, fall_pairs)
+        pairs, _ = self._panel_pairs(pair.polarity)
         if pair not in pairs:
             return  # e.g. polarity-gated off from the pinned _results_polarity
-        row = pairs.index(pair)
-        for col in range(model.columnCount()):
-            if col == self._exclude_col:
-                continue  # avoid spuriously re-firing _on_exclude_toggled via itemChanged
-            item = model.item(row, col)
-            if item is not None:
-                item.setBackground(QBrush(QColor(255, 255, 255, 40)))
-        self._highlighted_row = (model, row)
-        if not self._playback_timer.isActive():
-            proxy_index = proxy.mapFromSource(model.index(row, 0))
-            if proxy_index.isValid():
-                table.scrollTo(proxy_index)
-
-    def _clear_playhead_highlight(self) -> None:
-        if self._highlighted_row is None:
-            return
-        model, row = self._highlighted_row
-        if row < model.rowCount():
-            for col in range(model.columnCount()):
-                if col == self._exclude_col:
-                    continue
-                item = model.item(row, col)
-                if item is not None:
-                    item.setData(None, Qt.ItemDataRole.BackgroundRole)
-        self._highlighted_row = None
-
-    def _populate_results_model(
-        self, model: QStandardItemModel, pairs: list, fps: float, excluded: set[int]
-    ) -> None:
-        model.setRowCount(0)
-        for idx, p in enumerate(pairs):
-            exclude_item = QStandardItem()
-            exclude_item.setCheckable(True)
-            exclude_item.setCheckState(
-                Qt.CheckState.Checked if idx in excluded else Qt.CheckState.Unchecked)
-            exclude_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-
-            warnings = p.quality_warnings()
-            warn_item = QStandardItem("⚠" if warnings else "")
-            warn_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            if warnings:
-                # Explain what was seen, not which check fired — "unsteady-level"
-                # names the code, not the problem.
-                warn_item.setToolTip(_warning_tooltip(warnings))
-                warn_item.setForeground(QBrush(QColor(230, 90, 230)))
-
-            manual_ends = p.manual_ends()
-            manual_item = QStandardItem("✎" if manual_ends else "")
-            manual_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            if manual_ends:
-                manual_item.setToolTip(
-                    "Placed by hand: "
-                    + " and ".join(manual_ends)
-                    + ". Reset it from the Transition Editing panel."
-                )
-                manual_item.setForeground(QBrush(QColor(255, 255, 255)))
-
-            model.appendRow([
-                exclude_item,
-                warn_item,
-                manual_item,
-                QStandardItem(str(p.orig_first_frame())),
-                QStandardItem(str(p.disp_first_frame())),
-                QStandardItem(f"{p.first_delta_ms(fps):.1f}"),
-                QStandardItem(f"{p.avg_delta_ms(fps):.1f}"),
-                QStandardItem(f"{p.full_delta_ms(fps):.1f}"),
-            ])
-
-    def _populate_summary_model(self, model: QStandardItemModel, pairs: list, fps: float) -> None:
-        for row, (label, accessor) in enumerate(SUMMARY_METRICS):
-            model.setItem(row, 0, QStandardItem(label))
-            if not pairs:
-                values = ["--.- ms"] * 4
-            else:
-                latencies = [getattr(p, accessor)(fps) for p in pairs]
-                values = [
-                    f"{sum(latencies) / len(latencies):.1f} ms",
-                    f"{min(latencies):.1f} ms",
-                    f"{max(latencies):.1f} ms",
-                    f"{statistics.median(latencies):.1f} ms",
-                ]
-            for col, text in enumerate(values, start=1):
-                model.setItem(row, col, QStandardItem(text))
+        self._panels[pair.polarity].highlight_row(
+            pairs.index(pair), scroll=not self._playback_timer.isActive())
 
     def _on_export_csv(self) -> None:
         rise_pairs, fall_pairs, fps = self._current_direction_pairs()
         combined = sorted(
-            [(p, i in self._rise_excluded) for i, p in enumerate(rise_pairs)]
-            + [(p, i in self._fall_excluded) for i, p in enumerate(fall_pairs)],
+            [(p, i in self.rise_panel.excluded) for i, p in enumerate(rise_pairs)]
+            + [(p, i in self.fall_panel.excluded) for i, p in enumerate(fall_pairs)],
             key=lambda t: t[0].orig_frame,
         )
         if not combined:
@@ -2138,7 +1541,7 @@ class MainWindow(QMainWindow):
         if flagged:
             # Labels, not slugs, and lower-cased because they sit mid-sentence.
             checks = sorted(
-                {_warning_label(w).lower()
+                {warning_label(w).lower()
                  for p in flagged for w in p.quality_warnings()}
             )
             bits.append(
@@ -2168,19 +1571,6 @@ class MainWindow(QMainWindow):
             "color: %s; font-size: 11px;" % ("#e65ae6" if flagged else "#9a9a9a")
         )
         self.quality_label.setVisible(True)
-
-    def _on_exclude_flagged(self, direction: str) -> None:
-        """Tick the Exclude box on every flagged pair. Deliberately a button
-        rather than automatic: a flag is a prompt to look, not a verdict, and
-        silently dropping data from a measurement would be worse than reporting
-        it with a warning attached."""
-        rise_pairs, fall_pairs, _ = self._current_direction_pairs()
-        pairs = rise_pairs if direction == "rising" else fall_pairs
-        excluded = self._rise_excluded if direction == "rising" else self._fall_excluded
-        excluded.update(i for i, p in enumerate(pairs) if not p.is_clean())
-        # Same repopulate path the Clear All button uses; it re-applies the
-        # exclusion sets to the graph and both summaries on its own.
-        self._update_results_table()
 
     def _update_pairs_label(self) -> None:
         pairs = self.brightness_graph.get_pairs()
@@ -2219,7 +1609,10 @@ class MainWindow(QMainWindow):
         a flag the user actually typed wins and every flag they omitted comes
         from the sidecar. main() relies on that ordering: open_file first, this
         second."""
-        self._cli_args = args
+        # Each applies to the first analysis only. The namespace itself is
+        # left as main() built it.
+        self._delta_override.one_shot = args.min_delta
+        self._max_latency_override.one_shot = args.max_latency
         if getattr(args, "no_sidecar", False):
             self._sidecar_enabled = False
         # main() calls this straight after open_file. If the sidecar read left
@@ -2233,12 +1626,6 @@ class MainWindow(QMainWindow):
             self._post_message(
                 self._warning_text(warnings + pending[0], pending[1]), "warning")
         self._open_warning = None
-
-    @staticmethod
-    def _clamp_to_spin(spin, value):
-        """`value` limited to the range `spin` can show. A setting the control
-        cannot display must never be the one in effect."""
-        return min(max(value, spin.minimum()), spin.maximum())
 
     def _apply_settings(self, args, source: str = "cli") -> list[str]:
         """Apply a settings bundle — a CLI namespace or a restored
@@ -2263,7 +1650,7 @@ class MainWindow(QMainWindow):
             if value != value:  # NaN (--fps nan): no range it could clamp into
                 warnings.append(f"{opt(name)} {value} is not a number and was ignored")
                 return
-            clamped = self._clamp_to_spin(spin, value)
+            clamped = clamp_to_spin(spin, value)
             if clamped != value:
                 warnings.append(
                     f"{opt(name)} {value} is out of range and was clamped to {clamped}"
@@ -2326,29 +1713,25 @@ class MainWindow(QMainWindow):
         return warnings
 
     def _build_cli_command(self) -> str:
-        parts = ["python main.py"]
-        if self.reader is not None:
-            parts.append(f'"{self.reader.metadata.path}"')
-        parts.append(f"--fps {self.fps_spin.value():.3f}")
-        for name in ("original", "display"):
-            roi = self.frame_view.get_roi(name)
-            if roi is not None:
-                parts.append(f"--roi-{name} {roi.x},{roi.y},{roi.width},{roi.height}")
-        parts.append(f"--direction {self.polarity_combo.currentData()}")
         # Before the first analysis the spinbox holds its widget default,
         # which was never an effective threshold — printing it would force a
         # threshold the current session never used. Only a value that has
         # actually applied (post-analysis, or user-set) reproduces the run.
-        if self.delta_spin.isEnabled() or self._delta_user_set:
-            parts.append(f"--min-delta {self.delta_spin.value()}")
-        parts.append(f"--min-spacing {self.spacing_spin.value()}")
-        parts.append(f"--edge-sigma {self.edge_sigma_spin.value():g}")
-        parts.append(f"--max-latency {self.max_latency_spin.value()}")
-        parts.append(f"--in-point {self.timeline.in_point}")
-        parts.append(f"--out-point {self.timeline.out_point}")
-        if not self._sidecar_enabled:
-            parts.append("--no-sidecar")
-        return " ".join(parts)
+        delta_in_effect = self.delta_spin.isEnabled() or self._delta_override.user_set
+        return cli.format_command(
+            path=self.reader.metadata.path if self.reader is not None else None,
+            fps=self.fps_spin.value(),
+            roi_original=self.frame_view.get_roi("original"),
+            roi_display=self.frame_view.get_roi("display"),
+            direction=self.polarity_combo.currentData(),
+            min_delta=self.delta_spin.value() if delta_in_effect else None,
+            min_spacing=self.spacing_spin.value(),
+            edge_sigma=self.edge_sigma_spin.value(),
+            max_latency=self.max_latency_spin.value(),
+            in_point=self.timeline.in_point,
+            out_point=self.timeline.out_point,
+            sidecar=self._sidecar_enabled,
+        )
 
     def _on_show_cli(self) -> None:
         cmd = self._build_cli_command()
@@ -2377,13 +1760,13 @@ class MainWindow(QMainWindow):
         # A user-chosen threshold survives re-analysis; only an untouched
         # spinbox gets the auto-computed value (programmatic updates go
         # through blockSignals and don't land here).
-        self._delta_user_set = True
+        self._delta_override.user_set = True
         self.brightness_graph.set_delta(float(value))
 
     def _on_max_latency_spin_changed(self, value: int) -> None:
         # Same pattern as _on_delta_spin_changed: a user-chosen cap survives
         # re-analysis; only an untouched spinbox gets the auto-computed value.
-        self._max_latency_user_set = True
+        self._max_latency_override.user_set = True
         self.brightness_graph.set_max_latency(value)
 
     def _on_max_latency_auto_clicked(self) -> None:
@@ -2391,11 +1774,9 @@ class MainWindow(QMainWindow):
         value = default_max_latency_frames(period_fr)
         # Always mark as a deliberate override, even if the computed value
         # happens to match what's already shown (setValue alone wouldn't
-        # emit valueChanged, and _max_latency_user_set must still flip).
-        self._max_latency_user_set = True
-        self.max_latency_spin.blockSignals(True)
-        self.max_latency_spin.setValue(value)
-        self.max_latency_spin.blockSignals(False)
+        # emit valueChanged, and user_set must still flip).
+        self._max_latency_override.user_set = True
+        self._max_latency_override.show(value)
         self.brightness_graph.set_max_latency(value)
 
     def _on_extract_error(self, msg: str, session: int | None = None) -> None:
@@ -2408,30 +1789,20 @@ class MainWindow(QMainWindow):
         self._brightness_original = None
         self._brightness_display = None
         self._extraction_in_point = 0
-        if hasattr(self, "brightness_graph"):
-            self.brightness_graph.clear_data()
-        if hasattr(self, "prev_trans_button"):
-            self.prev_trans_button.setEnabled(False)
-            self.next_trans_button.setEnabled(False)
-            self.prev_unmatched_button.setEnabled(False)
-            self.next_unmatched_button.setEnabled(False)
-        if hasattr(self, "delta_spin"):
-            self.delta_spin.setEnabled(False)
-        if hasattr(self, "spacing_spin"):
-            self.spacing_spin.setEnabled(False)
-        if hasattr(self, "max_latency_spin"):
-            self.max_latency_spin.setEnabled(False)
-        if hasattr(self, "max_latency_auto_btn"):
-            self.max_latency_auto_btn.setEnabled(False)
-        if hasattr(self, "pairs_label"):
-            self.pairs_label.setText("")
-        if hasattr(self, "fps_verify_widget"):
-            self.fps_verify_widget.hide()
-        if hasattr(self, "_rise_results_model"):
-            self._results_polarity = None
-            self._update_results_table()
-        if hasattr(self, "export_csv_btn"):
-            self.export_csv_btn.setEnabled(False)
+        self.brightness_graph.clear_data()
+        self.prev_trans_button.setEnabled(False)
+        self.next_trans_button.setEnabled(False)
+        self.prev_unmatched_button.setEnabled(False)
+        self.next_unmatched_button.setEnabled(False)
+        self.delta_spin.setEnabled(False)
+        self.spacing_spin.setEnabled(False)
+        self.max_latency_spin.setEnabled(False)
+        self.max_latency_auto_btn.setEnabled(False)
+        self.pairs_label.setText("")
+        self.fps_verify_widget.hide()
+        self._results_polarity = None
+        self._update_results_table()
+        self.export_csv_btn.setEnabled(False)
 
     def _stop_extractor(self) -> None:
         self._extraction_session += 1  # drop anything already queued
@@ -2440,6 +1811,81 @@ class MainWindow(QMainWindow):
             self._extractor.wait()
         self._extractor = None
         self._hide_analysis_progress()
+
+    # ------------------------------------------------ names kept for tests
+    # The parts of the two results panels used to be attributes of this class,
+    # and tests/ still reaches them by those names. Nothing in the application
+    # uses these: new code goes through rise_panel / fall_panel.
+
+    rise_results_container = property(lambda self: self.rise_panel)
+    rise_results_table = property(lambda self: self.rise_panel.table)
+    rise_clear_excluded_btn = property(lambda self: self.rise_panel.clear_all_btn)
+    rise_show_excluded_btn = property(lambda self: self.rise_panel.show_excluded_btn)
+    rise_exclude_flagged_btn = property(lambda self: self.rise_panel.exclude_flagged_btn)
+    _rise_results_model = property(lambda self: self.rise_panel.model)
+    _rise_results_proxy = property(lambda self: self.rise_panel.proxy)
+    _rise_summary_model = property(lambda self: self.rise_panel.summary_model)
+    _rise_excluded = property(lambda self: self.rise_panel.excluded)
+    _rise_show_excluded_only = property(lambda self: self.rise_panel.show_excluded_only)
+    fall_results_container = property(lambda self: self.fall_panel)
+    fall_results_table = property(lambda self: self.fall_panel.table)
+    fall_clear_excluded_btn = property(lambda self: self.fall_panel.clear_all_btn)
+    fall_show_excluded_btn = property(lambda self: self.fall_panel.show_excluded_btn)
+    fall_exclude_flagged_btn = property(lambda self: self.fall_panel.exclude_flagged_btn)
+    _fall_results_model = property(lambda self: self.fall_panel.model)
+    _fall_results_proxy = property(lambda self: self.fall_panel.proxy)
+    _fall_summary_model = property(lambda self: self.fall_panel.summary_model)
+    _fall_excluded = property(lambda self: self.fall_panel.excluded)
+    _fall_show_excluded_only = property(lambda self: self.fall_panel.show_excluded_only)
+    _exclude_col = EXCLUDE_COL
+    _warn_col = WARN_COL
+    _manual_col = MANUAL_COL
+    _orig_frame_col = ORIG_FRAME_COL
+    _populate_results_model = staticmethod(populate_results_model)
+
+    def _on_results_row_clicked(self, index) -> None:
+        frame = ResultsPanel.frame_at(index)
+        if frame is not None:
+            self._goto_results_frame(frame)
+
+    # Likewise the manual edits and the two overridable settings, which were
+    # plain attributes and methods here before they became objects.
+    _manual_edits = property(lambda self: self._edits.edits)
+    _selection_info = property(lambda self: self._edits.selection_info)
+    _delete_selected = property(lambda self: self._edits.delete_selected)
+    _reset_selected = property(lambda self: self._edits.reset_selected)
+    _reset_all_edits = property(lambda self: self._edits.reset_all)
+
+    @property
+    def _delta_user_set(self) -> bool:
+        return self._delta_override.user_set
+
+    @_delta_user_set.setter
+    def _delta_user_set(self, value: bool) -> None:
+        self._delta_override.user_set = value
+
+    @property
+    def _max_latency_user_set(self) -> bool:
+        return self._max_latency_override.user_set
+
+    @_max_latency_user_set.setter
+    def _max_latency_user_set(self, value: bool) -> None:
+        self._max_latency_override.user_set = value
+
+    @property
+    def _cli_args(self) -> SimpleNamespace:
+        """The one-shot command-line values still waiting for an analysis,
+        under their argparse names; None once consumed. A fresh object on
+        every read: assigning to its fields changes nothing."""
+        return SimpleNamespace(
+            min_delta=self._delta_override.one_shot,
+            max_latency=self._max_latency_override.one_shot,
+        )
+
+    @_cli_args.setter
+    def _cli_args(self, args) -> None:
+        self._delta_override.one_shot = args.min_delta
+        self._max_latency_override.one_shot = args.max_latency
 
     # ----------------------------------------------------------------- close
 
@@ -2455,57 +1901,11 @@ class MainWindow(QMainWindow):
         event.accept()
 
 
-def _parse_roi(s: str):
-    try:
-        parts = [int(p) for p in s.split(",")]
-        if len(parts) != 4:
-            raise ValueError
-        return tuple(parts)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"ROI must be x,y,w,h — got: {s!r}")
-
-
-def _existing_file(s: str) -> str:
-    if not os.path.exists(s):
-        raise argparse.ArgumentTypeError(f"video file not found: {s!r}")
-    return s
-
-
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Glass-to-Glass Latency Tool")
-    parser.add_argument("file",           nargs="?", type=_existing_file, help="Video file to open")
-    parser.add_argument("--fps",          type=float,        metavar="FLOAT")
-    parser.add_argument("--roi-original", type=_parse_roi,   metavar="x,y,w,h")
-    parser.add_argument("--roi-display",  type=_parse_roi,   metavar="x,y,w,h")
-    parser.add_argument("--direction",    choices=["both", "rising", "falling"])
-    parser.add_argument("--min-delta",    type=int,          metavar="BRIGHTNESS")
-    parser.add_argument("--min-spacing",  type=int,          metavar="FRAMES")
-    parser.add_argument("--edge-sigma",   type=float,        metavar="SIGMAS")
-    parser.add_argument("--max-latency",  type=int,          metavar="FRAMES")
-    parser.add_argument("--in-point",     type=int,          metavar="FRAME")
-    parser.add_argument("--out-point",    type=int,          metavar="FRAME")
-    parser.add_argument(
-        "--no-sidecar", action="store_true",
-        help="Don't read or write the <video>.latency.json settings file",
-    )
-    args = parser.parse_args()
-
-    app = QApplication(sys.argv)
-    # Before the window exists, so an error while building it is reported too.
-    # Here and not at import: a test importing this module must keep whatever
-    # hook it is running under.
-    crash_handler.install()
-    window = MainWindow()
-    window.show()
-    # Before open_file, which is what reads the sidecar — apply_cli_args runs
-    # too late to suppress a read that has already happened.
-    window.set_sidecar_enabled(not args.no_sidecar)
-    if args.file:
-        window.open_file(args.file)
-    # After open_file, so a flag the user typed overrides the restored value
-    # and an omitted flag leaves it alone.
-    window.apply_cli_args(args)
-    sys.exit(app.exec())
+    """Entry point: main.py and the PyInstaller spec import it from here. The
+    start-up sequence is ui.cli.run; the classes are passed in from this
+    module's namespace."""
+    cli.run(QApplication, crash_handler.install, MainWindow)
 
 
 if __name__ == "__main__":

@@ -37,7 +37,18 @@ core/
   export.py               CSV export of latency pairs (stdlib csv)
   view_range.py            pure clamp/center/zoom/pan math for graph zoom
 ui/
-  main_window.py          MainWindow: layout, wiring, CLI args, CSV export
+  main_window.py          MainWindow: layout, wiring and the top-level flow
+                          (open, analyze, sidecar, message line, CSV export)
+  results_panel.py        ResultsPanel: one direction's summary, pair table,
+                          Exclude checkboxes and buttons; built twice
+  edit_controller.py      ManualEditController: owns the manual edits and
+                          applies each editing action to the selected marker
+  overridable_setting.py  OverridableSetting: auto / user-set / one-shot CLI
+                          value, used for Min ΔBrightness and Max Latency
+  cli.py                  argparse definition, start-up sequence (run), and
+                          formatting the Show CLI Options command
+  warning_text.py         labels and explanations for core.edges' warning slugs
+  frame_image.py          BGR frame to QPixmap
   roi_frame_view.py       RoiFrameView: frame display + click-drag ROI overlay
   brightness_graph.py     BrightnessGraphWidget: traces, detection, pair markers
   timeline.py             TimelineWidget: playhead + draggable in/out handles
@@ -45,7 +56,8 @@ ui/
   edit_panel.py           TransitionEditPanel: the selected marker's state, and
                           the mouse equivalent of every editing keystroke
   crash_handler.py        sys.excepthook: logs an uncaught exception, shows one
-                          dialog, keeps the app running (installed by main())
+                          dialog, keeps the app running (installed at start-up
+                          by ui.cli.run)
   focus.py                keyboard-focus rules: roles, per-class defaults, the
                           audit, and FocusManager (see "Keyboard focus")
 ```
@@ -74,7 +86,8 @@ importable without a GUI. `ui/` depends on `core/`, never the other way around.
    `core.detection`: `np.diff` against a delta threshold, consecutive
    over-threshold frames collapsed to the steepest step. An analysis is one
    pass: MainWindow settles Min ΔBrightness and Max Latency (CLI one-shot, then
-   user-set, then auto) and passes both to `set_data`, which emits
+   user-set, then auto; one `OverridableSetting` each, see "The settings
+   sidecar") and passes both to `set_data`, which emits
    `pairs_updated` once. An auto Max Latency is requested with
    `AUTO_MAX_LATENCY` and derived inside that pass, from the original anchors
    detected at the final delta and before pairing. Detection re-runs live
@@ -98,7 +111,15 @@ importable without a GUI. `ui/` depends on `core/`, never the other way around.
    list, not a stable id — so it is dropped whenever the list of pairs itself
    changes, and unconditionally on a new Analyze run (see "Exclusions are now
    cleared by the pairs changing" below; a manual nudge provably cannot change
-   the pairs, and deliberately keeps them). `MainWindow` owns the exclude sets;
+   the pairs, and deliberately keeps them). Each direction is one
+   `ResultsPanel` (`ui/results_panel.py`), which owns its widgets, its exclude
+   set and its Show Excluded flag and reads its pairs through a callable
+   MainWindow gives it. MainWindow keeps what spans both panels: the pinned
+   polarity, the pair signature that decides when exclusions are dropped,
+   passing the two sets to the graph, the quality banner and CSV export. A
+   ticked checkbox makes the panel emit `exclusion_changed`; its three buttons
+   emit `refresh_requested`, which MainWindow answers with
+   `_update_results_table` (both panels, the graph, the banner).
    `BrightnessGraphWidget.set_excluded_pairs()` is a pure rendering hint
    (mutes the matched marker/connector color for excluded pairs) and must
    never emit `pairs_updated`, or it would immediately clear the sets it was
@@ -106,8 +127,11 @@ importable without a GUI. `ui/` depends on `core/`, never the other way around.
    (first use of a proxy model in this codebase) so the "Show Excluded"
    filter doesn't require rebuilding the underlying `QStandardItemModel` —
    avoids reentering the model's own `itemChanged` signal from its handler.
+   For the same reason the checkbox handler (`ResultsPanel._on_item_changed`)
+   updates the summary and buttons in place and never calls `refresh()`,
+   which rebuilds the model.
    When a direction's exclude set becomes empty by any route, its Show
-   Excluded filter turns off (`_sync_exclude_controls`, which every route
+   Excluded filter turns off (`ResultsPanel._sync_controls`, which every route
    ends in): the button is disabled with nothing excluded, so a filter left
    on would show an empty table the user could not get out of.
    The playhead landing on a matched frame also tints that pair's row (not
@@ -118,8 +142,10 @@ importable without a GUI. `ui/` depends on `core/`, never the other way around.
    but does not touch the results table. Auto-scroll is suppressed while
    `_playback_timer` is running, so continuous playback doesn't yank the
    table view on every transition it sweeps past; the row still tints.
-   `MainWindow._apply_playhead_highlight` is idempotent and re-resolves the
-   highlighted pair fresh against the current table on every call (from
+   `MainWindow._apply_playhead_highlight` picks the panel and row and the
+   panel tints it (`highlight_row` / `clear_highlight`). It is idempotent and
+   re-resolves the highlighted pair fresh against the current table on every
+   call (from
    either the signal or the end of `_update_results_table`), so it
    self-heals regardless of which fires first around a redetect.
 
@@ -568,8 +594,9 @@ draws nothing — a cross where detection found nothing this pass would claim
 something was removed that was never there.
 
 `BrightnessGraphWidget` owns the rebinding (it is where the anchor lists live)
-and hands the updated list back through `manual_edits_rebound`. MainWindow, which
-owns the authoritative list, must only **store** what arrives there; calling
+and hands the updated list back through `manual_edits_rebound`.
+`ManualEditController` (`ui/edit_controller.py`), which owns the authoritative
+list and applies every editing action, must only **store** what arrives there; calling
 `set_manual_edits` in response would re-enter the redetect that produced it — the
 same non-reentrancy rule that already governs `set_excluded_pairs`.
 
@@ -664,10 +691,10 @@ Direction change at once instead of waiting for the next redetect.
 
 A review pass is real work, so it is saved, along with every analysis parameter,
 and restored when the clip is reopened. `SessionState` carries the **same field
-names as the argparse namespace** in `main()`, so a restored session and a
+names as the argparse namespace** built in `ui/cli.py`, so a restored session and a
 command line are applied by one code path (`MainWindow._apply_settings`) and
 cannot drift apart in what they mean. That is also what makes the precedence rule
-one sentence: `main()` calls `open_file` (which reads the sidecar) before
+one sentence: `ui.cli.run` calls `open_file` (which reads the sidecar) before
 `apply_cli_args`, so a flag the user typed wins and a flag they omitted comes
 from the sidecar. `--no-sidecar` turns the mechanism off entirely, and must be
 applied before `open_file` — `apply_cli_args` runs too late to suppress a read
@@ -705,6 +732,15 @@ recomputes it exactly as the original did. A restored number sets the existing
 *user-set* flags, or the auto-computation when extraction finishes would replace
 the saved value. Sidecars from before this rule always carry numbers and keep
 loading as pinned.
+
+Both parameters follow one rule, implemented once in `OverridableSetting`
+(`ui/overridable_setting.py`) and instantiated per spinbox. `resolve(auto)`
+returns the value an analysis runs at: a pending one-shot value (the command
+line's, clamped to the spinbox range, consumed by that analysis and from then
+on a user choice), else the spinbox value if `user_set`, else the automatic
+value. `saved_value()` is what the sidecar stores: the number if `user_set`,
+otherwise `None`. `apply_cli_args` hands the one-shot values over and leaves
+the argparse namespace as it was parsed.
 
 The sidecar records which footage it was written for: `clip` holds the frame
 count, width, height and file size in bytes — metadata the app already has plus
@@ -769,7 +805,7 @@ than widening the column.
 `_apply_settings` returns its warnings as well as posting them. For a sidecar,
 `_load_sidecar` reposts them as one warning-level message with the restore
 notice after them, so an off-frame ROI is neither replaced by "Restored
-settings from …" nor hidden behind it. `main()` then calls `apply_cli_args`
+settings from …" nor hidden behind it. `ui.cli.run` then calls `apply_cli_args`
 straight after `open_file`: if that sidecar warning (or the "different footage"
 notice) is still the message on show and the flags produce warnings too,
 `apply_cli_args` posts one message holding both sets, the command line's first,
@@ -844,7 +880,7 @@ pointing at the hidden popup list, and the manager clears it.
 PyQt6 calls `qFatal` when a Python exception escapes a slot while
 `sys.excepthook` is the default hook, and the packaged build is windowed
 (`console=False` in `main.spec`), so an uncaught exception used to close the
-window with nothing shown or written anywhere. `main()` installs
+window with nothing shown or written anywhere. `ui.cli.run` installs
 `ui.crash_handler.CrashHandler` as `sys.excepthook` right after creating the
 `QApplication` and before building the window. It is not installed at import,
 so the test suite keeps pytest-qt's own hook.
