@@ -48,6 +48,18 @@ class OverridableSetting:
             return self._spin.value()
         return auto()
 
+    def user_edited(self) -> None:
+        """The user changed the spinbox. Their value is now the choice, and it
+        outranks a one-shot that has not been used yet."""
+        self.user_set = True
+        self.one_shot = None
+
+    def reset(self) -> None:
+        """A different clip was opened: back to automatic. A one-shot that
+        was never used belonged to the previous clip and goes with it."""
+        self.user_set = False
+        self.one_shot = None
+
     def show(self, value) -> None:
         """Put the value in effect into the spinbox without it counting as a
         user edit (valueChanged is not emitted)."""

@@ -2585,3 +2585,55 @@ class TestCrashHandlerIsInstalledByMain:
         with pytest.raises(SystemExit):
             main()
         assert order == ["app", "hook", "window"]
+
+
+class TestUnusedCliValue:
+    """A --min-delta / --max-latency value applies to the first analysis. It
+    used to stay pending through anything that happened before that analysis."""
+
+    def test_a_spinbox_edit_outranks_a_cli_value_not_yet_used(self, loaded, qtbot):
+        loaded._cli_args = SimpleNamespace(min_delta=41, max_latency=7)
+        loaded.delta_spin.setValue(50)        # signals live: a user edit
+        loaded.max_latency_spin.setValue(9)
+        assert loaded._cli_args.min_delta is None
+        assert loaded._cli_args.max_latency is None
+        analyze(loaded, qtbot)
+        assert loaded.delta_spin.value() == 50
+        assert loaded.brightness_graph.get_delta() == 50.0
+        assert loaded.max_latency_spin.value() == 9
+        assert loaded.brightness_graph.get_max_latency() == 9
+
+    def test_the_auto_button_outranks_a_cli_max_latency_not_yet_used(self, loaded):
+        loaded._cli_args = SimpleNamespace(min_delta=None, max_latency=7)
+        loaded._on_max_latency_auto_clicked()
+        assert loaded._cli_args.max_latency is None
+
+    def test_a_cli_value_not_yet_used_does_not_follow_to_another_clip(
+            self, loaded, synth_video):
+        loaded._cli_args = SimpleNamespace(min_delta=41, max_latency=7)
+        loaded.open_file(synth_video)
+        assert loaded._cli_args.min_delta is None
+        assert loaded._cli_args.max_latency is None
+        assert not loaded._delta_user_set
+        assert not loaded._max_latency_user_set
+
+
+class TestResultsPolarityWhileAnalyzing:
+    def test_the_previous_run_keeps_its_polarity_until_new_results_arrive(
+            self, loaded, qtbot):
+        """Regression: Analyze re-pinned the results polarity at the click,
+        while the tables still showed the previous run. Ticking Exclude in
+        that window recomputed the summary against the new polarity's pairs."""
+        load_multi_pairs(loaded)              # previous run, pinned to "both"
+        loaded.polarity_combo.setCurrentIndex(
+            loaded.polarity_combo.findData("falling"))
+        loaded._on_analyze_clicked()
+        try:
+            assert loaded._results_polarity == "both"
+            assert len(loaded._panel_pairs("rising")[0]) == 3
+            assert loaded._rise_results_model.rowCount() == 3
+        finally:
+            qtbot.waitUntil(lambda: loaded._extractor is None, timeout=10000)
+        assert loaded._results_polarity == "falling"
+        assert loaded._panel_pairs("rising")[0] == []
+        assert loaded._rise_results_model.rowCount() == 0

@@ -759,8 +759,9 @@ Both parameters follow one rule, implemented once in `OverridableSetting`
 returns the value an analysis runs at: a pending one-shot value (the command
 line's, clamped to the spinbox range, consumed by that analysis and from then
 on a user choice), else the spinbox value if `user_set`, else the automatic
-value. `saved_value()` is what the sidecar stores: the number if `user_set`,
-otherwise `None`. `apply_cli_args` hands the one-shot values over and leaves
+value. A spinbox edit or the Auto button (`user_edited()`) and opening a clip
+(`reset()`) both drop a one-shot no analysis has used. `saved_value()` is what
+the sidecar stores: the number if `user_set`, otherwise `None`. `apply_cli_args` hands the one-shot values over and leaves
 the argparse namespace as it was parsed.
 
 The sidecar records which footage it was written for: `clip` holds the frame
