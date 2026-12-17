@@ -1,12 +1,14 @@
 """
-Score a detector against every clip in the reference library.
+Score a detector against every clip in the reference library: the recorded
+clips, then the synthetic ones (core/reference_synth.py).
 
     uv run python scripts/reference_score.py [--detector NAME] [--verbose]
+                                             [--clips all|recorded|synthetic]
 
 For each display of each clip it prints how many labelled flashes the detector
 got right, got wrong, or missed, how many flashes it reported that are not
 labelled, and how many display transitions it located without attaching them
-to a flash. Exit status is 0 only when every display passes.
+to a flash. Exit status is 0 only when every display that was scored passes.
 
 A detector is a function taking the analysed slice of the original trace and of
 one display trace and returning (detections, stray_count), with frames counted
@@ -24,7 +26,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from core.detection import apply_min_spacing, find_falling, find_rising  # noqa: E402
 from core.edges import characterize_signal  # noqa: E402
 from core.latency import default_max_latency_frames, pair_transitions  # noqa: E402
-from core.reference import Detection, load_library, score_display  # noqa: E402
+from core.reference import (  # noqa: E402
+    Detection, ReferenceClip, Score, load_library, score_display,
+)
+from core.reference_synth import synthetic_clips  # noqa: E402
 
 
 def detect_v0(orig: np.ndarray, disp: np.ndarray, polarity: str):
@@ -61,37 +66,60 @@ def detect_v0(orig: np.ndarray, disp: np.ndarray, polarity: str):
 DETECTORS = {"v0": detect_v0}
 
 
+def clips_to_score(which: str) -> list[ReferenceClip]:
+    """The recorded clips, then the synthetic ones; `which` is "all",
+    "recorded" or "synthetic"."""
+    clips: list[ReferenceClip] = []
+    if which in ("all", "recorded"):
+        clips += load_library()
+    if which in ("all", "synthetic"):
+        clips += synthetic_clips()
+    return clips
+
+
+def score_clip(clip: ReferenceClip, detect) -> list[tuple[str, Score]]:
+    """Run a detector over each display of a clip and score it."""
+    orig = clip.analysed(clip.original_mean())
+    scores = []
+    for display in clip.display_names:
+        disp = clip.analysed(clip.display_mean(display))
+        detections: list[Detection] = []
+        stray = 0
+        for polarity in clip.truth_polarities:
+            found, unattached = detect(orig, disp, polarity)
+            stray += unattached
+            detections += [
+                Detection(
+                    d.original + clip.in_point,
+                    None if d.display is None else d.display + clip.in_point,
+                )
+                for d in found
+            ]
+        scores.append((display, score_display(clip, display, detections, stray)))
+    return scores
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--detector", choices=sorted(DETECTORS), default="v0")
+    parser.add_argument("--clips", choices=("all", "recorded", "synthetic"), default="all",
+                        help="which clips to score (default: all)")
     parser.add_argument("--verbose", action="store_true",
                         help="list the latency error of every wrong flash")
     args = parser.parse_args()
     detect = DETECTORS[args.detector]
 
+    clips = clips_to_score(args.clips)
+    # The clip column is 20 wide, or as wide as the longest ID needs.
+    width = max([20] + [len(clip.id) + 2 for clip in clips])
     print(f"detector: {args.detector}")
-    print(f"{'clip':<20}{'display':<9}{'flashes':>8}{'correct':>8}{'wrong':>7}"
+    print(f"{'clip':<{width}}{'display':<9}{'flashes':>8}{'correct':>8}{'wrong':>7}"
           f"{'missed':>8}{'extra':>7}{'stray':>7}")
     all_passed = True
-    for clip in load_library():
-        orig = clip.analysed(clip.original_mean())
-        for display in clip.display_names:
-            disp = clip.analysed(clip.display_mean(display))
-            detections: list[Detection] = []
-            stray = 0
-            for polarity in clip.truth_polarities:
-                found, unattached = detect(orig, disp, polarity)
-                stray += unattached
-                detections += [
-                    Detection(
-                        d.original + clip.in_point,
-                        None if d.display is None else d.display + clip.in_point,
-                    )
-                    for d in found
-                ]
-            score = score_display(clip, display, detections, stray)
+    for clip in clips:
+        for display, score in score_clip(clip, detect):
             all_passed = all_passed and score.passed
-            print(f"{clip.id:<20}{display:<9}{score.flashes:>8}{score.correct:>8}"
+            print(f"{clip.id:<{width}}{display:<9}{score.flashes:>8}{score.correct:>8}"
                   f"{score.wrong:>7}{score.missed:>8}{score.extra:>7}{score.stray:>7}")
             if args.verbose and score.errors:
                 print(f"    latency error of each wrong flash, frames: {sorted(score.errors)}")
