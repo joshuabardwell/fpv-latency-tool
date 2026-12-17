@@ -4,19 +4,17 @@ from core.edges import TransitionEdge
 from core.export import pairs_to_rows, write_pairs_csv
 from core.latency import LatencyPair
 
-# Pins the exact output format, byte for byte. This used to be captured from
-# the pandas implementation the stdlib writer replaced; that equivalence stopped
-# being the point once the single Latency pair of columns was replaced by the
-# three reported metrics, so it now pins the current format on its own terms.
+# Pins the exact output format, byte for byte. First-pixel latency is the only
+# metric: the Avg and Full columns this file used to carry were removed along
+# with those metrics.
 #
-# The pairs below carry no edges, so all three metrics fall back to the anchor
-# delta and report the same number — which is also exactly what an
-# instantaneous transition produces.
+# The pairs below carry no edges, so first-pixel falls back to the anchor
+# delta, which is also exactly what an instantaneous transition produces.
 FORMAT_GOLDEN = (
     "#,Original 1st Pixel,Display 1st Pixel,Direction,"
-    "First (frames),First (ms),Avg (frames),Avg (ms),Full (frames),Full (ms),Warnings\n"
-    "1,10,13,Dark→Light,3.0,100.0,3.0,100.0,3.0,100.0,\n"
-    "2,25,28,Light→Dark,3.0,100.0,3.0,100.0,3.0,100.0,\n"
+    "First (frames),First (ms),Warnings\n"
+    "1,10,13,Dark→Light,3.0,100.0,\n"
+    "2,25,28,Light→Dark,3.0,100.0,\n"
 )
 
 
@@ -49,8 +47,8 @@ class TestCsvExport:
         line = path.read_text(encoding="utf-8").splitlines()[1]
         assert line.endswith(",333.33,")  # trailing empty Warnings field
 
-    def test_three_metrics_land_in_their_own_columns(self, tmp_path):
-        """Source ramps 8->12, display 20->28: first 12, full 20 (28-8), avg 16."""
+    def test_first_pixel_lands_in_its_columns(self, tmp_path):
+        """Source ramps 8->12, display 20->28: first-pixel is 20-8 = 12."""
         pair = LatencyPair(10, 22, "rising",
                            orig_edge=edge(10, 8, 12), disp_edge=edge(22, 20, 28))
         path = tmp_path / "out.csv"
@@ -61,15 +59,13 @@ class TestCsvExport:
         assert row["Original 1st Pixel"] == "8"   # first-pixel, not the anchor 10
         assert row["Display 1st Pixel"] == "20"   # first-pixel, not the anchor 22
         assert row["First (frames)"] == "12.0"
-        assert row["Avg (frames)"] == "16.0"
-        assert row["Full (frames)"] == "20.0"
+        assert row["First (ms)"] == "12.0"
 
-    def test_half_frame_average_survives_export(self, tmp_path):
-        pair = LatencyPair(10, 22, "rising",
-                           orig_edge=edge(10, 8, 12), disp_edge=edge(22, 20, 27))
+    def test_no_average_or_full_frame_columns(self, tmp_path):
         path = tmp_path / "out.csv"
-        write_pairs_csv(path, [pair], fps=1000.0)
-        assert ",15.5," in path.read_text(encoding="utf-8").splitlines()[1]
+        write_pairs_csv(path, [], fps=30.0)
+        header = path.read_text(encoding="utf-8").splitlines()[0]
+        assert "Avg" not in header and "Full" not in header
 
     def test_warnings_are_exported_semicolon_joined(self, tmp_path):
         """An exported measurement carries its own caveats; leaving them behind

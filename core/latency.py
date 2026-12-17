@@ -16,64 +16,32 @@ class LatencyPair:
 
     def delta_frames(self) -> int:
         """Anchor to anchor: the steepest-step difference, which is what
-        pairing keys on. Deliberately unchanged and still an int — the three
-        reported metrics below are what the UI shows."""
+        pairing keys on. Deliberately unchanged and still an int — the first-pixel
+        latency below is what the UI shows."""
         return self.disp_frame - self.orig_frame
 
     def delta_ms(self, fps: float) -> float:
         return self.delta_frames() / fps * 1000.0
 
-    # --- the three reported metrics ---------------------------------------
-    # First-pixel and full-frame both measure FROM the source's own first-light
-    # frame — not each end's own matching point. Comparing full-frame against
-    # the source's own full_frame depended on that measurement being
-    # trustworthy, and it wasn't always: two edges each individually measured
-    # with first_frame <= full_frame give no guarantee about the relationship
-    # between one edge's full_frame and the other's, so a source whose own
-    # settling was slower or noisier than the display's could make full-frame
-    # latency read BELOW first-pixel latency for the same pair — physically
-    # backwards, since the display can't finish showing a change earlier than
-    # its own reported first-light delay would suggest. Sharing one zero point
-    # ties `full_delta - first_delta` to exactly the DISPLAY's own ramp length
-    # (`disp.full_frame - disp.first_frame`), which is >= 0 by construction, so
-    # full-frame latency can never again read below first-pixel latency.
+    # --- the reported metric ----------------------------------------------
+    # First-pixel latency is the only one. Full-frame latency (display
+    # fully-lit minus source first-light) and the average of the two were
+    # reported through 0.2.x and then removed: full-frame is only meaningful
+    # when the whole frame is inside the Display ROI, and it varies with the
+    # display's frame rate.
     #
-    # Where either end could not be characterized, all three fall back to the
-    # anchor delta rather than reporting nothing: a transition at the very edge
-    # of the analysis range still deserves a usable row.
-
-    def _edge_delta(self, orig_attr: str, disp_attr: str) -> float | None:
-        if self.orig_edge is None or self.disp_edge is None:
-            return None
-        return float(getattr(self.disp_edge, disp_attr) - getattr(self.orig_edge, orig_attr))
+    # Where either end could not be characterized it falls back to the anchor
+    # delta rather than reporting nothing: a transition at the very edge of the
+    # analysis range still deserves a usable row.
 
     def first_delta_frames(self) -> float:
         """Display first-light minus source first-light."""
-        delta = self._edge_delta("first_frame", "first_frame")
-        return float(self.delta_frames()) if delta is None else delta
-
-    def full_delta_frames(self) -> float:
-        """Display fully-lit minus source first-light — the same zero point as
-        first-pixel latency, not the source's own fully-lit frame. That's what
-        guarantees this can never read below first_delta_frames(): the gap
-        between the two is exactly the display's own ramp length, never
-        negative."""
-        delta = self._edge_delta("first_frame", "full_frame")
-        return float(self.delta_frames()) if delta is None else delta
-
-    def avg_delta_frames(self) -> float:
-        """Mean of the two. Commonly a half-frame value, which is a genuine
-        gain in resolution rather than a rounding artifact."""
-        return (self.first_delta_frames() + self.full_delta_frames()) / 2.0
+        if self.orig_edge is None or self.disp_edge is None:
+            return float(self.delta_frames())
+        return float(self.disp_edge.first_frame - self.orig_edge.first_frame)
 
     def first_delta_ms(self, fps: float) -> float:
         return self.first_delta_frames() / fps * 1000.0
-
-    def full_delta_ms(self, fps: float) -> float:
-        return self.full_delta_frames() / fps * 1000.0
-
-    def avg_delta_ms(self, fps: float) -> float:
-        return self.avg_delta_frames() / fps * 1000.0
 
     def orig_first_frame(self) -> int:
         """The frame the source first shows any light — the frame the UI
@@ -81,8 +49,8 @@ class LatencyPair:
         be characterized, matching the delta accessors above.
 
         The anchor (`orig_frame`) is the steepest single-frame step and is an
-        internal matching detail: it is not drawn on the graph and is not one
-        of the three reported metrics."""
+        internal matching detail: it is not drawn on the graph and is not the
+        reported metric."""
         return self.orig_edge.first_frame if self.orig_edge else self.orig_frame
 
     def disp_first_frame(self) -> int:

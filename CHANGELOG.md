@@ -81,6 +81,7 @@ Findings from a fourth audit round, re-verified against this branch before fixin
 - Results panel now shows two fixed 50/50 tables ("Dark To Light Transitions" / "Light To Dark Transitions"), each with its own Mean/Min/Max/Median summary row, instead of one combined table with a Direction column and a single mean/min/max text line. Drops the "#" row-number column in favor of "Original Frame" as the natural index. Both panels are always visible; a direction with no matching results just shows blank rows and "--.- ms" placeholders. The panel content is pinned to whichever direction Analyze was last run with — changing the Direction pulldown afterward stages the next run but doesn't reshuffle the loaded results until Analyze is clicked again. CSV export is unchanged (still one interleaved file with Direction and #, and still follows the pulldown live); the Export CSV button now sits below both tables instead of above them.
 
 ### Removed
+- 2026-12-17: Average and full-frame latency are no longer reported: the results table, the summary and the CSV now carry first-pixel latency only (the CSV loses its `Avg` and `Full` columns). Decided this because full-frame is only meaningful when the whole frame is inside the Display ROI and it varies with the display's frame rate. First-pixel numbers are unchanged.
 - The dashed horizontal lines on the brightness graph (drawn at each signal's min/max midpoint). They were never tied to the actual delta-based detection and could be mistaken for the real detection threshold.
 
 ## v0.2.2

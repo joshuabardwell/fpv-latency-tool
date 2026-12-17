@@ -7,10 +7,10 @@ from pathlib import Path
 
 from core.latency import LatencyPair
 
-# The single "Latency" pair of columns is gone, replaced by the three reported
-# metrics. Keeping a lone "Latency" here would have to mean the anchor delta,
-# which is no longer what the tool reports on screen — a column that quietly
-# disagrees with the UI is worse than a renamed one.
+# First-pixel latency is the only metric, matching the results table. The
+# columns keep the name "First" rather than "Latency" so a file from this
+# version cannot be mistaken for one from before the first-pixel/full-frame
+# split, whose "Latency" column was the anchor delta.
 CSV_COLUMNS = [
     "#",
     "Original 1st Pixel",
@@ -18,10 +18,6 @@ CSV_COLUMNS = [
     "Direction",
     "First (frames)",
     "First (ms)",
-    "Avg (frames)",
-    "Avg (ms)",
-    "Full (frames)",
-    "Full (ms)",
     "Warnings",
 ]
 
@@ -46,10 +42,6 @@ def pairs_to_rows(
             "Direction": "Dark→Light" if p.polarity == "rising" else "Light→Dark",
             "First (frames)": round(p.first_delta_frames(), 2),
             "First (ms)": round(p.first_delta_ms(fps), 2),
-            "Avg (frames)": round(p.avg_delta_frames(), 2),
-            "Avg (ms)": round(p.avg_delta_ms(fps), 2),
-            "Full (frames)": round(p.full_delta_frames(), 2),
-            "Full (ms)": round(p.full_delta_ms(fps), 2),
             # An exported measurement should carry its own caveats rather than
             # leaving them behind in the GUI.
             "Warnings": ";".join(p.quality_warnings()),

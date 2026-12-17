@@ -286,9 +286,9 @@ Detection runs in **two stages**, deliberately kept in separate modules:
    anchor, walk outward to find first-light and fully-lit.
 
 The anchor is not drawn and is not reported. It is the most robust point on the
-curve for matching, but it is not any of the three metrics: on an asymmetric
-ramp the steepest step sits early, which is what made the single number this
-tool used to report neither first-pixel nor full-frame.
+curve for matching, but it is not the reported metric: on an asymmetric ramp
+the steepest step sits early, so the single number this tool used to report
+was not the first-pixel latency.
 
 ### The source light is not always an LED
 
@@ -312,51 +312,22 @@ is noise, not signal. It would optimise for one source at the others' expense.
 The same applies to ramp length: a multi-frame rise is a property of the source,
 not a defect, and must not be treated as bad data on its own.
 
-### The three metrics
+### The reported metric
 
     first-pixel latency = display first_frame - source first_frame
-    full-frame  latency = display full_frame  - source first_frame
-    average     latency = mean of the two
 
-Both metrics are anchored at the **same zero point**: the source's own
-first-light frame. First-pixel compares it against the display's first-light;
-full-frame against the display's fully-lit. Average is a genuine half-frame
-value when the two differ, which is a resolution gain, not a rounding
-artifact. Where either end could not be characterized, all three fall back to
-the anchor delta rather than mixing an edge frame against an anchor frame.
+First-pixel latency is the only metric reported. Where either end could not be
+characterized it falls back to the anchor delta rather than mixing an edge
+frame against an anchor frame. For an instantaneous transition first = anchor,
+so a square-wave clip measures exactly as it did when the tool reported the
+anchor delta.
 
-Full-frame deliberately does **not** subtract the source's own `full_frame`.
-An earlier version did, on the reasoning that each metric should compare "the
-same point on the curve at both ends" — but two edges each individually
-measured with `first_frame <= full_frame` give no guarantee about the
-relationship between *one edge's* `full_frame` and the *other's*. On footage
-of a flickering LED source whose plateau bounced for several frames after its
-steepest step, the source's own `full_frame` landed later than its
-`first_frame` purely from that bounce, and because the display settled cleanly
-and fast, full-frame latency came out *below* first-pixel latency for the same
-pair (29.2 ms vs 37.5 ms) — physically backwards, since the display can't
-finish showing a change earlier than its own reported first-light delay would
-suggest.
-
-Anchoring both metrics at the source's first-light instead fixes this
-structurally, not just for that footage: `full_delta - first_delta` is now
-always exactly `display.full_frame - display.first_frame`, the display's own
-ramp length, which is `>= 0` for every edge by construction (see
-`TransitionEdge` below). Full-frame latency can therefore never again read
-below first-pixel latency, regardless of how a given source settles.
-
-The tradeoff is explicit, not hidden: for a source with a real, non-trivial
-rise time — a computer-monitor test pattern filling by scanline is the
-documented case above — that rise time now flows into full-frame and average
-latency rather than canceling out against the source's own measurement. This
-is intentional. A known-fast source (an LED reaching full brightness in 1-2
-frames) contributes next to nothing either way; a source with a genuinely
-comparable rise time to the display contributes a real, honest amount, rather
-than a number whose sign depended on how precisely two independent
-measurements of the source's own settling happened to agree.
-
-For an instantaneous transition first = full = anchor, so a square-wave clip
-measures exactly as it did before this split existed.
+Full-frame latency (display `full_frame` minus source `first_frame`) and the
+average of the two were reported through 0.2.x and then removed from the
+results table, the summary and the CSV. Full-frame is only meaningful when the
+whole frame is inside the Display ROI, which a user's framing does not
+guarantee, and it varies with the display's frame rate. `TransitionEdge` still
+measures `full_frame`, and the graph and manual editing still show it.
 
 ### Baseline drift, and why there is no detrending
 

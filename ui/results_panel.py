@@ -50,29 +50,27 @@ from ui.warning_text import warning_tooltip
 COL_ORIG_FIRST = "Original\n1st Pixel"
 COL_DISP_FIRST = "Display\n1st Pixel"
 
-# Latency-in-frames is not in the table: with three metrics it would triple the
-# width for a number nobody reads once ms is present, and the average is a
-# half-frame value that reads badly as an integer. All three still go to the
-# CSV in frames.
+# First-pixel latency is the only metric reported. Full-frame needs the whole
+# frame inside the Display ROI and varies with the display's frame rate, so it
+# and the average built on it were removed. Latency in frames goes to the CSV
+# only.
 # ✎ sits beside ⚠ rather than replacing it: they answer different questions
 # ("did a person place this" vs "does the signal look trustworthy") and a pair
 # can carry both.
 RESULT_COLUMNS = [
     "Exclude", "⚠", "✎", COL_ORIG_FIRST, COL_DISP_FIRST,
-    "First (ms)", "Avg (ms)", "Full (ms)",
+    "First (ms)",
 ]
 EXCLUDE_COL = RESULT_COLUMNS.index("Exclude")
 WARN_COL = RESULT_COLUMNS.index("⚠")
 MANUAL_COL = RESULT_COLUMNS.index("✎")
 ORIG_FRAME_COL = RESULT_COLUMNS.index(COL_ORIG_FIRST)
 
-# The three reported metrics, in the order they appear in the summary table.
-# Each entry is (row label, name of the LatencyPair method taking fps and
-# returning ms).
+# The reported metrics, in the order they appear in the summary table. Each
+# entry is (row label, name of the LatencyPair method taking fps and returning
+# ms).
 SUMMARY_METRICS = [
     ("First pixel", "first_delta_ms"),
-    ("Average", "avg_delta_ms"),
-    ("Full frame", "full_delta_ms"),
 ]
 
 _HIGHLIGHT = QColor(255, 255, 255, 40)
@@ -141,8 +139,6 @@ def populate_results_model(
             QStandardItem(str(p.orig_first_frame())),
             QStandardItem(str(p.disp_first_frame())),
             QStandardItem(f"{p.first_delta_ms(fps):.1f}"),
-            QStandardItem(f"{p.avg_delta_ms(fps):.1f}"),
-            QStandardItem(f"{p.full_delta_ms(fps):.1f}"),
         ])
 
 

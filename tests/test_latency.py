@@ -92,59 +92,50 @@ def edge(anchor, first, full, polarity="rising", warnings=()):
     )
 
 
-class TestThreeMetrics:
-    def test_each_metric_compares_like_for_like(self):
+class TestFirstPixelMetric:
+    def test_compares_first_light_at_both_ends(self):
         # Source ramps 8->12 (anchor 10), display ramps 20->28 (anchor 22).
-        # Both metrics share the source's first-light zero point (8):
-        # first: 20-8 = 12.  full: 28-8 = 20.  avg: 16.
+        # First-pixel is display first-light minus source first-light: 20-8.
         p = LatencyPair(10, 22, "rising",
                         orig_edge=edge(10, 8, 12), disp_edge=edge(22, 20, 28))
         assert p.first_delta_frames() == 12.0
-        assert p.full_delta_frames() == 20.0
-        assert p.avg_delta_frames() == 16.0
 
-    def test_average_can_be_a_half_frame(self):
-        # first 12, full 19 (27-8) -> 15.5, a real resolution gain over integer frames.
-        p = LatencyPair(10, 22, "rising",
-                        orig_edge=edge(10, 8, 12), disp_edge=edge(22, 20, 27))
-        assert p.avg_delta_frames() == 15.5
+    def test_ignores_where_either_end_settles(self):
+        """Fully-lit plays no part: the same first-light frames give the same
+        latency however long either ramp runs."""
+        short = LatencyPair(10, 22, "rising",
+                            orig_edge=edge(10, 8, 9), disp_edge=edge(22, 20, 21))
+        long = LatencyPair(10, 22, "rising",
+                           orig_edge=edge(10, 8, 19), disp_edge=edge(22, 20, 40))
+        assert short.first_delta_frames() == long.first_delta_frames() == 12.0
 
-    def test_metrics_differ_from_the_anchor_delta(self):
-        """The whole point: the anchor sits somewhere inside the ramp, so it
-        matches none of the three unless the transition is instantaneous."""
+    def test_full_frame_and_average_are_not_reported(self):
+        """Removed on purpose: full-frame needs the whole frame inside the
+        Display ROI and varies with the display's frame rate."""
+        p = LatencyPair(10, 22, "rising")
+        for name in ("full_delta_frames", "full_delta_ms",
+                     "avg_delta_frames", "avg_delta_ms"):
+            assert not hasattr(p, name)
+
+    def test_can_differ_from_the_anchor_delta(self):
+        """The anchor sits somewhere inside the ramp, so it matches first-pixel
+        only when both ends start their ramps equally far ahead of it."""
         p = LatencyPair(10, 22, "rising",
-                        orig_edge=edge(10, 8, 12), disp_edge=edge(22, 20, 28))
+                        orig_edge=edge(10, 8, 12), disp_edge=edge(22, 21, 28))
         assert p.delta_frames() == 12
-        assert p.full_delta_frames() != p.delta_frames()
-
-    def test_full_delta_cannot_read_below_first_delta(self):
-        """Regression: a source that settles slower than the display used to
-        make full-frame latency read BELOW first-pixel latency for the same
-        pair — physically backwards. Source ramps 8->12 (4 frames), display
-        ramps 20->22 (2 frames): the old formula gave full = 22-12 = 10,
-        first = 20-8 = 12, so full < first. Sharing the source's first-light
-        as the zero point for both ties the gap between them to the
-        display's own ramp (never negative), so full is now guaranteed
-        >= first: full = 22-8 = 14."""
-        p = LatencyPair(10, 21, "rising",
-                        orig_edge=edge(10, 8, 12), disp_edge=edge(21, 20, 22))
-        assert p.full_delta_frames() == 14.0
-        assert p.full_delta_frames() >= p.first_delta_frames()
+        assert p.first_delta_frames() == 13.0
 
     def test_instantaneous_transitions_collapse_to_the_anchor_delta(self):
-        """Compatibility: on a square wave first == full == anchor, so all
-        three metrics reproduce exactly what the tool reported before."""
+        """Compatibility: on a square wave first == anchor, so first-pixel
+        reproduces exactly what the tool reported before."""
         p = LatencyPair(10, 13, "rising",
                         orig_edge=edge(10, 10, 10), disp_edge=edge(13, 13, 13))
         assert p.first_delta_frames() == 3.0
-        assert p.avg_delta_frames() == 3.0
-        assert p.full_delta_frames() == 3.0
 
     def test_ms_conversion_matches_frames(self):
         p = LatencyPair(10, 22, "rising",
                         orig_edge=edge(10, 8, 12), disp_edge=edge(22, 20, 28))
         assert p.first_delta_ms(240.0) == 12.0 / 240.0 * 1000.0
-        assert p.avg_delta_ms(240.0) == 16.0 / 240.0 * 1000.0
 
     def test_negative_first_latency_is_reported_not_clamped(self):
         """A display first-light before the source's means the band is too
@@ -159,8 +150,6 @@ class TestMissingEdges:
     def test_no_edges_falls_back_to_the_anchor_delta(self):
         p = LatencyPair(10, 13, "rising")
         assert p.first_delta_frames() == 3.0
-        assert p.avg_delta_frames() == 3.0
-        assert p.full_delta_frames() == 3.0
 
     def test_one_missing_edge_still_falls_back(self):
         # Half a measurement is not a measurement; don't mix an edge frame

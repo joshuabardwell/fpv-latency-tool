@@ -194,7 +194,7 @@ class TestAnalysisLifecycle:
     def test_results_table_headers(self, window):
         """Regression: columns used to label orig_frame 'Display Frame'."""
         expected = ["Exclude", "⚠", "✎", "Original\n1st Pixel", "Display\n1st Pixel",
-                    "First (ms)", "Avg (ms)", "Full (ms)"]
+                    "First (ms)"]
         for model in (window._rise_results_model, window._fall_results_model):
             headers = [
                 model.headerData(c, Qt.Orientation.Horizontal)
@@ -821,11 +821,11 @@ class TestExcludePairs:
         loaded._rise_results_model.item(2, loaded._exclude_col).setCheckState(Qt.CheckState.Checked)
 
         # Column 0 is the metric name now, so the stats start at column 1.
-        remaining_ms = [p.avg_delta_ms(fps) for p in rise_pairs[:2]]
-        avg_row = [m for m, _ in SUMMARY_METRICS].index("Average")
-        assert loaded._rise_summary_model.item(avg_row, 1).text() == \
+        remaining_ms = [p.first_delta_ms(fps) for p in rise_pairs[:2]]
+        first_row = [m for m, _ in SUMMARY_METRICS].index("First pixel")
+        assert loaded._rise_summary_model.item(first_row, 1).text() == \
             f"{sum(remaining_ms) / len(remaining_ms):.1f} ms"
-        assert loaded._rise_summary_model.item(avg_row, 3).text() == f"{max(remaining_ms):.1f} ms"
+        assert loaded._rise_summary_model.item(first_row, 3).text() == f"{max(remaining_ms):.1f} ms"
 
     def test_excluded_row_stays_visible_and_checked_in_normal_view(self, loaded):
         load_multi_pairs(loaded)
@@ -1140,8 +1140,20 @@ def _ramped_arrays():
     return shape(0), shape(3)
 
 
-class TestThreeMetricColumns:
-    def test_row_carries_all_three_metrics(self, loaded):
+class TestFirstPixelColumns:
+    def test_first_pixel_is_the_only_metric_reported(self, window):
+        """Full-frame and average latency were removed: full-frame needs the
+        whole frame inside the Display ROI and varies with the display's frame
+        rate. Neither may come back as a column or a summary row."""
+        assert [label for label, _ in SUMMARY_METRICS] == ["First pixel"]
+        for model in (window._rise_results_model, window._fall_results_model):
+            headers = [model.headerData(c, Qt.Orientation.Horizontal)
+                       for c in range(model.columnCount())]
+            assert not any("Avg" in h or "Full" in h for h in headers)
+        for model in (window._rise_summary_model, window._fall_summary_model):
+            assert model.rowCount() == 1
+
+    def test_row_carries_first_pixel_latency_on_a_ramp(self, loaded):
         orig, disp = _ramped_arrays()
         loaded.brightness_graph.set_data(orig, disp, in_point=0)
         loaded._results_polarity = "both"
@@ -1154,13 +1166,11 @@ class TestThreeMetricColumns:
                    for c in range(model.columnCount())]
         row = {h: model.item(0, c).text() for c, h in enumerate(headers)}
         assert row["First (ms)"] == f"{pair.first_delta_ms(fps):.1f}"
-        assert row["Avg (ms)"] == f"{pair.avg_delta_ms(fps):.1f}"
-        assert row["Full (ms)"] == f"{pair.full_delta_ms(fps):.1f}"
 
     def test_frame_columns_hold_first_pixel_not_the_anchor(self, loaded):
         """The frame columns used to show the steepest-step anchor, which is an
-        internal matching detail — not drawn on the graph, not one of the three
-        reported metrics, and not where Up/Down navigation lands. On real
+        internal matching detail — not drawn on the graph, not the reported
+        metric, and not where Up/Down navigation lands. On real
         footage that made the column read 1153 where first-pixel was 1152."""
         orig, disp = _asymmetric_ramp_arrays()
         loaded.brightness_graph.set_data(orig, disp, in_point=0)
@@ -1186,10 +1196,10 @@ class TestThreeMetricColumns:
             header = getattr(loaded, name).horizontalHeader()
             assert not header.highlightSections()
 
-    def test_instantaneous_clip_reports_the_same_number_three_times(self, loaded, qtbot):
+    def test_instantaneous_clip_reports_the_anchor_delta(self, loaded, qtbot):
         """Compatibility check on the real synthetic clip: square-wave
-        transitions make first = full = anchor, so the tool still reports
-        exactly what it did before the metrics were split apart."""
+        transitions make first-pixel = anchor, so the tool still reports
+        exactly what it did before first-pixel replaced the anchor delta."""
         analyze(loaded, qtbot)
         fps = loaded.reader.fps_effective
         pair = loaded.brightness_graph.get_pairs_for("rising")[0]
@@ -1198,7 +1208,7 @@ class TestThreeMetricColumns:
         headers = [model.headerData(c, Qt.Orientation.Horizontal)
                    for c in range(model.columnCount())]
         row = {h: model.item(0, c).text() for c, h in enumerate(headers)}
-        assert row["First (ms)"] == row["Avg (ms)"] == row["Full (ms)"] == expected
+        assert row["First (ms)"] == expected
 
 
 class TestQualityBanner:
