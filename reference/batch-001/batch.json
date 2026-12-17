@@ -1,0 +1,15 @@
+{
+  "format": 1,
+  "setup": {
+    "capture": "240 fps action camera, exposure locked, dark room",
+    "source": "LED, switched by hand at irregular intervals",
+    "displays": {
+      "a": "goggle A, one eyepiece; picture changes in stages over about three display refreshes",
+      "b": "goggle B, one eyepiece; picture changes in a single step"
+    },
+    "notes": "Both goggles are in the same shot. The framing drifts about 70 px over the clip, so each screen moves inside its ROI."
+  },
+  "clips": [
+    "49279648"
+  ]
+}
