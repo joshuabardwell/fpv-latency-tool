@@ -95,6 +95,11 @@ W_LOW_SNR = "low-snr"
 W_AMBIGUOUS_EDGE = "ambiguous-edge"
 W_SLOW_RAMP = "slow-ramp"
 W_UNSTEADY_LEVEL = "unsteady-level"
+# Not a property of one transition and never set by this module: a frame was
+# dropped between the two first-pixel frames of a pair (core.timing finds the
+# gaps, core.latency.flag_dropped_frames marks the pairs). It is defined here
+# so every per-measurement warning slug is in one place.
+W_DROPPED_FRAME = "dropped-frame"
 
 
 @dataclass(frozen=True)

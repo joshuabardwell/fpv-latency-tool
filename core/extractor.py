@@ -1,7 +1,8 @@
 """
 BrightnessExtractor — QThread worker that sequentially reads every frame in an
 in/out range, computes mean grayscale brightness for two ROIs, and stores the
-results as a pair of float32 NumPy arrays.
+results as a pair of float32 NumPy arrays. The same pass records each frame's
+presentation timestamp, which core/timing.py turns into frame-timing warnings.
 
 Sequential reads are faster than repeated random seeks, so this is done in one
 forward pass rather than re-seeking for each frame.
@@ -23,12 +24,15 @@ class BrightnessExtractor(QThread):
     # (frames_done, frames_total) — emitted every 30 frames and at completion
     progress = pyqtSignal(int, int)
 
-    # (orig_array, disp_array, first_frame) — float32 arrays, one value per frame.
+    # (orig_array, disp_array, first_frame, timestamps_ms) — two float32
+    # arrays, one value per frame, and a float64 array of each frame's
+    # presentation time in ms as the decoder reported it (see core/timing.py,
+    # which decides whether those are usable).
     # May hold fewer frames than requested if the file ends early (container
     # frame counts are unreliable); the receiver compares against what it asked
     # for. Deliberately NOT named "finished": that would shadow the built-in
     # QThread.finished, which the GUI relies on to know the thread has exited.
-    extraction_done = pyqtSignal(object, object, int)
+    extraction_done = pyqtSignal(object, object, int, object)
 
     # human-readable error message
     error = pyqtSignal(str)
@@ -65,6 +69,9 @@ class BrightnessExtractor(QThread):
             count = self._out_point - self._in_point + 1
             orig = np.empty(count, dtype=np.float32)
             disp = np.empty(count, dtype=np.float32)
+            # Collected in this same pass so frame timing costs no second
+            # decode of the file.
+            times = np.zeros(count, dtype=np.float64)
 
             ro = self._roi_orig
             rd = self._roi_disp
@@ -90,7 +97,8 @@ class BrightnessExtractor(QThread):
                     if i > 0:
                         self.progress.emit(i, count)
                         self.extraction_done.emit(
-                            orig[:i].copy(), disp[:i].copy(), self._in_point
+                            orig[:i].copy(), disp[:i].copy(), self._in_point,
+                            times[:i].copy(),
                         )
                     else:
                         self.error.emit(
@@ -104,12 +112,15 @@ class BrightnessExtractor(QThread):
                 # TestMeanBrightnessMatchesWholeFrameConversion).
                 orig[i] = ro.mean_brightness(frame)
                 disp[i] = rd.mean_brightness(frame)
+                # After read(), POS_MSEC is the presentation time of the frame
+                # just decoded.
+                times[i] = cap.get(cv2.CAP_PROP_POS_MSEC)
 
                 if (i + 1) % 30 == 0 or i == count - 1:
                     self.progress.emit(i + 1, count)
 
             if not self._cancelled:
-                self.extraction_done.emit(orig, disp, self._in_point)
+                self.extraction_done.emit(orig, disp, self._in_point, times)
 
         except Exception as exc:
             self.error.emit(str(exc))

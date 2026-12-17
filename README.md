@@ -77,6 +77,15 @@ that matter:
 - Do **not** trust the file's reported fps for slow-motion clips; containers
   frequently store the playback rate, not the capture rate. That is exactly
   what the FPS verification row is for.
+- The FPS field is yours to set and the tool never changes it. After each
+  analysis it reads the timestamps of the frames it decoded and warns on the
+  message line when the file's reported rate differs from the spacing of its
+  frames (a phone that shot at 120.00 is often stored as about 118), when the
+  frames are 1/30 s apart or more (possibly a slow-motion file: set FPS to the
+  rate the camera shot at), and when the camera dropped frames. A measurement
+  whose Original and Display frames have a dropped frame between them gets a
+  ⚠ in the results table and `dropped-frame` in the CSV. Its latency is not
+  corrected, so it reads short by the missing frames; exclude it or re-shoot.
 
 **Framing.** Both screens fully visible in one shot, side by side
 *horizontally* rather than stacked — rolling-shutter cameras scan the frame

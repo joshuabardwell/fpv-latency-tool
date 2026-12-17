@@ -2647,3 +2647,171 @@ class TestResultsPolarityWhileAnalyzing:
         assert loaded._results_polarity == "falling"
         assert loaded._panel_pairs("rising")[0] == []
         assert loaded._rise_results_model.rowCount() == 0
+
+
+def _timestamps(count, fps, gaps=None):
+    """`count` frame timestamps in ms at `fps`; the interval after frame i is
+    gaps[i] usual intervals long."""
+    intervals = np.full(count - 1, 1000.0 / fps)
+    for index, factor in (gaps or {}).items():
+        intervals[index] *= factor
+    return np.concatenate([[0.0], np.cumsum(intervals)])
+
+
+class TestFrameTimingWarnings:
+    """core.timing's report, as MainWindow shows it: one clip-level message
+    per Analyze, and a per-pair warning for a measurement that spans a dropped
+    frame. Extraction is bypassed so the timestamps can be synthetic."""
+
+    def _finish(self, win, timestamps, fps_field=None, arrays=None):
+        orig, disp = arrays or _multi_pair_arrays()
+        if fps_field is not None:
+            win.fps_spin.setValue(fps_field)
+        win._pending_results_polarity = "both"
+        win._extraction_requested = len(orig)
+        win._on_extract_finished(orig, disp, 0, None, timestamps)
+        return orig
+
+    def test_no_timestamps_leaves_the_completion_message_as_it_was(self, loaded):
+        orig = self._finish(loaded, None)
+        assert loaded.message_label.text() == (
+            f"Analysis complete — {len(orig)} frames extracted "
+            f"(frames 0–{len(orig) - 1})")
+        assert loaded._message_level == "info"
+
+    def test_regular_high_rate_timestamps_post_no_warning(self, loaded):
+        container = loaded.reader.metadata.fps_reported
+        orig, _ = _multi_pair_arrays()
+        # Timestamps agreeing with the container, FPS field above the
+        # slow-motion limit: nothing to say.
+        self._finish(loaded, _timestamps(len(orig), container), fps_field=240.0)
+        assert loaded.message_label.text().startswith("Analysis complete")
+        assert loaded._message_level == "info"
+
+    def test_rate_mismatch_is_posted_with_the_completion_notice(self, loaded):
+        container = loaded.reader.metadata.fps_reported
+        orig, _ = _multi_pair_arrays()
+        self._finish(loaded, _timestamps(len(orig), 120.0), fps_field=60.0)
+        text = loaded.message_label.text()
+        assert text.startswith("Warning: ")
+        assert f"the file reports {container:.2f} fps" in text
+        assert "spaced at 120.00 fps" in text
+        assert "check the FPS field" in text
+        # One message holding both, so neither replaces the other.
+        assert "Analysis complete" in text
+        assert loaded._message_level == "warning"
+
+    def test_fps_field_is_never_changed(self, loaded):
+        orig, _ = _multi_pair_arrays()
+        self._finish(loaded, _timestamps(len(orig), 120.0), fps_field=60.0)
+        assert loaded.fps_spin.value() == 60.0
+        assert loaded.reader.fps_effective == 60.0
+
+    def test_mismatch_not_posted_when_the_fps_field_matches_the_frames(self, loaded):
+        orig, _ = _multi_pair_arrays()
+        self._finish(loaded, _timestamps(len(orig), 120.0), fps_field=120.0)
+        assert loaded.message_label.text().startswith("Analysis complete")
+
+    def test_low_rate_file_is_posted(self, loaded):
+        orig, _ = _multi_pair_arrays()
+        self._finish(loaded, _timestamps(len(orig), 30.0), fps_field=30.0)
+        text = loaded.message_label.text()
+        assert "slow-motion" in text
+        assert "FPS field" in text
+        assert loaded._message_level == "warning"
+
+    def test_dropped_frames_are_posted(self, loaded):
+        orig, _ = _multi_pair_arrays()
+        self._finish(loaded, _timestamps(len(orig), 120.0, {20: 3.0}), fps_field=120.0)
+        text = loaded.message_label.text()
+        assert "Warning: 2 frames dropped in the analyzed range" in text
+        assert "Analysis complete" in text
+
+    def test_real_extraction_carries_timestamps_through(self, loaded, qtbot):
+        """End to end on the synthetic clip, which is a regular 30 fps file:
+        the timestamps arrive from the extractor thread and the low-rate
+        warning is the only one."""
+        analyze(loaded, qtbot)
+        assert loaded._timing_report.known
+        assert loaded._timing_report.dropped_gaps == ()
+        text = loaded.message_label.text()
+        assert "slow-motion" in text
+        assert "dropped" not in text
+        assert "Analysis complete" in text
+
+    def test_reanalysis_with_changed_parameters_does_not_repost(self, loaded):
+        orig, _ = _multi_pair_arrays()
+        self._finish(loaded, _timestamps(len(orig), 120.0, {20: 3.0}), fps_field=120.0)
+        loaded._post_message("Something newer")
+        loaded.spacing_spin.setValue(loaded.spacing_spin.value() + 1)
+        loaded.edge_sigma_spin.setValue(loaded.edge_sigma_spin.value() + 0.5)
+        assert loaded.message_label.text() == "Something newer"
+
+    def test_pair_spanning_a_dropped_frame_is_flagged_in_the_table(self, loaded):
+        from core.edges import W_DROPPED_FRAME
+
+        orig, _ = _multi_pair_arrays()
+        baseline = [(p.orig_first_frame(), p.disp_first_frame(), p.first_delta_frames())
+                    for p in (self._finish(loaded, None),
+                              loaded.brightness_graph.get_pairs_for("rising", active="both"))[1]]
+        assert all(loaded._rise_results_model.item(r, loaded._warn_col).text() == ""
+                   for r in range(loaded._rise_results_model.rowCount()))
+
+        first, second = baseline[0], baseline[1]
+        assert first[0] < first[1], "fixture pairs should span at least one frame"
+        gap_index = first[0]            # between the first pair's two frames
+        self._finish(loaded, _timestamps(len(orig), 120.0, {gap_index: 2.0}),
+                     fps_field=120.0)
+
+        pairs = loaded.brightness_graph.get_pairs_for("rising", active="both")
+        # Same frames and the same latency as without the warning.
+        assert [(p.orig_first_frame(), p.disp_first_frame(), p.first_delta_frames())
+                for p in pairs] == baseline
+        assert W_DROPPED_FRAME in pairs[0].quality_warnings()
+        assert all(W_DROPPED_FRAME not in p.quality_warnings() for p in pairs[1:])
+        assert not (second[0] <= gap_index < second[1])
+
+        model = loaded._rise_results_model
+        item = model.item(0, loaded._warn_col)
+        assert item.text() == "⚠"
+        label, explanation = WARNING_TEXT[W_DROPPED_FRAME]
+        assert item.toolTip().startswith(label)
+        assert explanation in item.toolTip()
+        assert model.item(1, loaded._warn_col).text() == ""
+        assert "dropped frame" in loaded.quality_label.text()
+
+    def test_flag_survives_a_parameter_change_and_goes_with_the_data(self, loaded):
+        from core.edges import W_DROPPED_FRAME
+
+        orig, _ = _multi_pair_arrays()
+        self._finish(loaded, None)
+        gap_index = loaded.brightness_graph.get_pairs_for(
+            "rising", active="both")[0].orig_first_frame()
+        self._finish(loaded, _timestamps(len(orig), 120.0, {gap_index: 2.0}),
+                     fps_field=120.0)
+        loaded.edge_sigma_spin.setValue(loaded.edge_sigma_spin.value() + 0.5)
+        pairs = loaded.brightness_graph.get_pairs_for("rising", active="both")
+        assert W_DROPPED_FRAME in pairs[0].quality_warnings()
+
+        # A later analysis with no usable timestamps flags nothing.
+        self._finish(loaded, None)
+        pairs = loaded.brightness_graph.get_pairs_for("rising", active="both")
+        assert all(p.is_clean() for p in pairs)
+
+    def test_dropped_frame_warning_is_exported(self, loaded, monkeypatch, tmp_path):
+        orig, _ = _multi_pair_arrays()
+        self._finish(loaded, None)
+        gap_index = loaded.brightness_graph.get_pairs_for(
+            "rising", active="both")[0].orig_first_frame()
+        self._finish(loaded, _timestamps(len(orig), 120.0, {gap_index: 2.0}),
+                     fps_field=120.0)
+        out_path = tmp_path / "out.csv"
+        monkeypatch.setattr(
+            "ui.main_window.QFileDialog.getSaveFileName",
+            lambda *a, **k: (str(out_path), ""))
+        loaded._on_export_csv()
+        lines = out_path.read_text(encoding="utf-8").splitlines()
+        header = lines[0].split(",")
+        warnings = [line.split(",")[header.index("Warnings")] for line in lines[1:]]
+        assert warnings.count("dropped-frame") >= 1
+        assert "" in warnings

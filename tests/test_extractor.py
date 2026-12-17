@@ -130,3 +130,30 @@ class TestExtraction:
         ex.cancel()
         ex.run()
         assert results == [] and errors == []
+
+
+class TestFrameTimestamps:
+    def test_one_timestamp_per_extracted_frame(self, synth_video, qapp):
+        ex = BrightnessExtractor(
+            path=str(synth_video), in_point=0, out_point=SYNTH_FRAME_COUNT - 1,
+            roi_original=ROI_ORIG, roi_display=ROI_DISP,
+            frame_w=SYNTH_W, frame_h=SYNTH_H,
+        )
+        results = []
+        ex.extraction_done.connect(lambda *a: results.append(a))
+        ex.run()
+        orig, _, _, times = results[0]
+        assert times.dtype == np.float64
+        assert len(times) == len(orig) == SYNTH_FRAME_COUNT
+
+    def test_truncated_file_trims_timestamps_with_the_data(self, synth_video, qapp):
+        ex = BrightnessExtractor(
+            path=str(synth_video), in_point=0, out_point=SYNTH_FRAME_COUNT + 19,
+            roi_original=ROI_ORIG, roi_display=ROI_DISP,
+            frame_w=SYNTH_W, frame_h=SYNTH_H,
+        )
+        results = []
+        ex.extraction_done.connect(lambda *a: results.append(a))
+        ex.run()
+        orig, _, _, times = results[0]
+        assert len(times) == len(orig) == SYNTH_FRAME_COUNT

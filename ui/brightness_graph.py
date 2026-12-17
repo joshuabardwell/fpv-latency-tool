@@ -45,7 +45,8 @@ from PyQt6.QtGui import QPainterPath
 
 from core.detection import apply_min_spacing, find_falling, find_rising
 from core.edges import DEFAULT_SIGMA_K, SignalQuality, TransitionEdge, characterize_signal
-from core.latency import LatencyPair, default_max_latency_frames, pair_transitions
+from core.latency import (LatencyPair, default_max_latency_frames,
+                          flag_dropped_frames, pair_transitions)
 from core.manual import (
     EditTarget,
     ManualEdit,
@@ -515,6 +516,8 @@ class BrightnessGraphWidget(pg.PlotWidget):
         # anchors against, so it is kept until the next _redetect replaces it
         # and emptied by clear_data.
         self._detected_anchors: dict[tuple[str, str], set[int]] = {}
+        # Dropped-frame gaps of the loaded data (see set_data).
+        self._dropped_gaps: tuple[int, ...] = ()
         # Set by set_data(max_latency=AUTO_MAX_LATENCY): the next _redetect
         # derives the cap from the anchors it detects, before pairing.
         self._max_latency_auto_pending: bool = False
@@ -545,6 +548,7 @@ class BrightnessGraphWidget(pg.PlotWidget):
         *,
         delta: float | None = None,
         max_latency: int | str | None = None,
+        dropped_gaps=(),
     ) -> float:
         """Load brightness arrays and run the pipeline once. Returns the
         auto-computed delta (`auto_delta(orig, disp)`), whether or not it was
@@ -558,12 +562,18 @@ class BrightnessGraphWidget(pg.PlotWidget):
         period, measured on the anchors this same pass detects at `delta`
         (after manual deletions), before pairing.
 
+        `dropped_gaps`: absolute frame indices of the dropped-frame gaps in
+        this data (core.timing; gap i lies between frames i and i + 1). Every
+        pairing pass marks the pairs that span one. They change no frame and
+        no latency.
+
         Both are parameters so that an analysis is a single pass with its final
         settings. Detecting first at one delta and again at another would put a
         transient set of anchors between the user's manual edits and the anchors
         they belong to. `get_delta()` and `get_max_latency()` report the values
         that were used."""
         self._in_point  = in_point
+        self._dropped_gaps = tuple(dropped_gaps)
         self._n         = len(orig)
         self._orig_data = orig
         self._disp_data = disp
@@ -684,6 +694,7 @@ class BrightnessGraphWidget(pg.PlotWidget):
         # Also drops rebind's "previous pass": anchors from this data must not
         # be matched against whatever is loaded next.
         self._detected_anchors = {}
+        self._dropped_gaps = ()
         self._max_latency_auto_pending = False
         for sc in (*(s.triangles(self) for s in _SERIES),
                    *(s.midpoints(self) for s in _SERIES),
@@ -1306,6 +1317,10 @@ class BrightnessGraphWidget(pg.PlotWidget):
         self._fall_pairs, self._fall_orig_unmatched, self._fall_disp_unmatched = \
             pair_transitions(self._fall_orig_frames, self._fall_disp_frames, "falling", max_frames=max_fr,
                              orig_edges=self._orig_edges, disp_edges=self._disp_edges)
+        # After pairing, and on every pass: the span is first-pixel to
+        # first-pixel, which a manual nudge moves. Marks pairs and nothing else.
+        flag_dropped_frames(self._rise_pairs, self._dropped_gaps)
+        flag_dropped_frames(self._fall_pairs, self._dropped_gaps)
 
         self._populate_transitions()
         self._apply_polarity()

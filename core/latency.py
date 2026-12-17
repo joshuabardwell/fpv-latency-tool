@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 
-from core.edges import TransitionEdge
+from core.edges import TransitionEdge, W_DROPPED_FRAME
+from core.timing import spans_dropped_frame
 
 
 @dataclass
@@ -13,6 +14,9 @@ class LatencyPair:
     # "rising") — keeps working everywhere it already appears.
     orig_edge: TransitionEdge | None = None
     disp_edge: TransitionEdge | None = None
+    # Warnings about the span between the two ends rather than about either
+    # end (see flag_dropped_frames). They take no part in any delta.
+    span_warnings: tuple[str, ...] = ()
 
     def delta_frames(self) -> int:
         """Anchor to anchor: the steepest-step difference, which is what
@@ -60,9 +64,9 @@ class LatencyPair:
     # --- quality ----------------------------------------------------------
 
     def quality_warnings(self) -> tuple[str, ...]:
-        """Both ends' quality flags, deduplicated, source end first. A pair is
-        only as trustworthy as its worse end, so these are unioned rather than
-        reported separately."""
+        """Both ends' quality flags, deduplicated, source end first, then the
+        warnings about the span between them. A pair is only as trustworthy as
+        its worse end, so these are unioned rather than reported separately."""
         seen: list[str] = []
         for edge in (self.orig_edge, self.disp_edge):
             if edge is None:
@@ -70,6 +74,9 @@ class LatencyPair:
             for warning in edge.warnings:
                 if warning not in seen:
                     seen.append(warning)
+        for warning in self.span_warnings:
+            if warning not in seen:
+                seen.append(warning)
         return tuple(seen)
 
     def is_clean(self) -> bool:
@@ -104,6 +111,23 @@ def default_max_latency_frames(orig_period_frames: float | None) -> int:
     if orig_period_frames is None:
         return 0
     return round(DEFAULT_MAX_LATENCY_FRACTION * orig_period_frames)
+
+
+def flag_dropped_frames(pairs: list[LatencyPair], dropped_gaps) -> None:
+    """Mark each pair whose span, Original first-pixel frame to Display
+    first-pixel frame, contains a dropped-frame gap (core.timing). The frames
+    and the latency are left exactly as they were: with a frame missing from
+    the file, frames x frame time is shorter than the time that passed, and
+    the warning says so instead of correcting it.
+
+    `dropped_gaps` holds absolute frame indices, gap i lying between frames i
+    and i + 1. Sets every pair's span_warnings, so calling it again with
+    different gaps replaces the earlier result."""
+    gaps = tuple(dropped_gaps)
+    for pair in pairs:
+        spans = bool(gaps) and spans_dropped_frame(
+            pair.orig_first_frame(), pair.disp_first_frame(), gaps)
+        pair.span_warnings = (W_DROPPED_FRAME,) if spans else ()
 
 
 def pair_transitions(
