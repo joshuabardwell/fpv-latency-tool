@@ -52,6 +52,7 @@ from PyQt6.QtWidgets import (
 from core.edges import DEFAULT_SIGMA_K, W_LOW_SNR
 from core.export import write_pairs_csv
 from core.extractor import BrightnessExtractor
+from core.timing import UNKNOWN_TIMING, analyze_timestamps, clip_warnings
 from core.latency import default_max_latency_frames
 from core.roi import ROI
 from core.session import (
@@ -132,6 +133,8 @@ class MainWindow(QMainWindow):
         self._brightness_original: np.ndarray | None = None
         self._brightness_display: np.ndarray | None = None
         self._extraction_in_point: int = 0
+        # Frame timing of the last extraction (core/timing.py): warnings only.
+        self._timing_report = UNKNOWN_TIMING
         self._extraction_requested: int = 0
         # Monotonic token: bumped whenever extraction state is invalidated
         # (new analysis, ROI change, file open). Worker signals carry the
@@ -1244,7 +1247,7 @@ class MainWindow(QMainWindow):
         self._extractor.progress.connect(
             lambda done, total, s=sess: self._on_extract_progress(done, total, s))
         self._extractor.extraction_done.connect(
-            lambda o, d, f, s=sess: self._on_extract_finished(o, d, f, s))
+            lambda o, d, f, t, s=sess: self._on_extract_finished(o, d, f, s, t))
         self._extractor.error.connect(
             lambda msg, s=sess: self._on_extract_error(msg, s))
         # Built-in QThread.finished: fires when the thread has actually
@@ -1281,6 +1284,7 @@ class MainWindow(QMainWindow):
     def _on_extract_finished(
         self, orig: np.ndarray, disp: np.ndarray, first_frame: int,
         session: int | None = None,
+        timestamps: np.ndarray | None = None,
     ) -> None:
         # A queued delivery from an invalidated session (different file
         # opened, ROIs changed, analysis restarted) would populate results
@@ -1290,6 +1294,11 @@ class MainWindow(QMainWindow):
         self._brightness_original = orig
         self._brightness_display = disp
         self._extraction_in_point = first_frame
+        # Frame timing only ever produces warnings (core/timing.py). The rate
+        # compared against is the file's own, not the FPS field.
+        self._timing_report = analyze_timestamps(
+            timestamps, self.reader.metadata.fps_reported if self.reader else 0.0,
+            first_frame)
         if self._pending_results_polarity is not None:
             self._results_polarity = self._pending_results_polarity
             self._pending_results_polarity = None
@@ -1312,7 +1321,8 @@ class MainWindow(QMainWindow):
         max_latency_arg = self._max_latency_override.resolve(lambda: AUTO_MAX_LATENCY)
 
         graph.set_data(
-            orig, disp, first_frame, delta=effective_delta, max_latency=max_latency_arg)
+            orig, disp, first_frame, delta=effective_delta, max_latency=max_latency_arg,
+            dropped_gaps=self._timing_report.dropped_gaps)
 
         self._delta_override.show(int(effective_delta))
         self.delta_spin.setEnabled(True)
@@ -1332,18 +1342,27 @@ class MainWindow(QMainWindow):
         # pairs_updated (_on_pairs_rebuilt), gated by the polarity captured on
         # click; nothing since has changed the pairs.
         count = len(orig)
+        # The clip's frame-timing warnings go in the same message as the
+        # completion notice, ahead of it, the way a sidecar's warnings share a
+        # message with its restore notice: posted separately, one would
+        # replace the other. They are posted here only, once per Analyze, so
+        # a parameter change that re-runs detection never brings them back
+        # over a newer message.
+        timing_warnings = clip_warnings(self._timing_report, self.fps_spin.value())
         if count < self._extraction_requested:
-            self._post_message(
+            notice = (
                 f"Analysis stopped early — file ended: {count} of "
                 f"{self._extraction_requested} frames extracted "
-                f"(frames {first_frame}–{first_frame + count - 1})",
-                "warning",
+                f"(frames {first_frame}–{first_frame + count - 1})"
             )
+            level = "warning"
         else:
-            self._post_message(
+            notice = (
                 f"Analysis complete — {count} frames extracted "
                 f"(frames {first_frame}–{first_frame + count - 1})"
             )
+            level = "warning" if timing_warnings else "info"
+        self._post_message(self._warning_text(timing_warnings, notice), level)
         # From here on this clip's settings are worth keeping. Gating on a
         # completed analysis is what stops a sidecar appearing beside footage
         # somebody only opened and scrubbed through.
@@ -1807,6 +1826,7 @@ class MainWindow(QMainWindow):
         self._brightness_original = None
         self._brightness_display = None
         self._extraction_in_point = 0
+        self._timing_report = UNKNOWN_TIMING
         self.brightness_graph.clear_data()
         self.prev_trans_button.setEnabled(False)
         self.next_trans_button.setEnabled(False)

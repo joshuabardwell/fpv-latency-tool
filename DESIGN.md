@@ -29,6 +29,9 @@ core/
   edges.py                TransitionEdge: measures each transition's extent
                           (first-light / fully-lit) + quality checks
   latency.py              LatencyPair + pair_transitions (greedy matching)
+  timing.py               frame-timing report from per-frame timestamps:
+                          usual interval, dropped-frame gaps, container-rate
+                          mismatch, low rate; warnings only
   manual.py               ManualEdit: the user's own placement of a transition,
                           overriding detection; bound to a transition, not a
                           list position, so it survives parameter changes
@@ -400,7 +403,8 @@ matter within one transition is flagged instead.
 ### The dirty-data guard
 
 Per transition (`TransitionEdge.warnings`): `low-snr`, `ambiguous-edge`,
-`slow-ramp`, `unsteady-level`. Per signal (`SignalQuality`):
+`slow-ramp`, `unsteady-level`. Per pair (`LatencyPair.span_warnings`):
+`dropped-frame` (see "Frame-accuracy caveats"). Per signal (`SignalQuality`):
 `unstable_baseline`, `inconsistent_amplitude`, each comparing transitions
 against each other — baselines **within a polarity only**, since on a square
 wave a rising transition's baseline is the dark level and a falling one's is
@@ -920,6 +924,32 @@ the file and the reason, with the session left as it was.
   The FPS verification row exists precisely because of this: measure the test
   pattern's period in frames, enter its known period in ms, and the true
   capture fps falls out.
+- Frame timing is checked and never corrected. `BrightnessExtractor` records
+  `CAP_PROP_POS_MSEC` after each `read()` in its one decode pass and delivers
+  the array with the brightness data. `core/timing.py` (`analyze_timestamps`)
+  takes the median interval as the usual one and reports: the rate it implies;
+  each interval over 1.5x the usual one as a dropped-frame gap, except the one
+  between frames 0 and 1, which is long on nearly every phone file; whether the
+  container rate is more than 0.5 % from the implied rate; and whether the
+  implied rate is 30 fps or lower. Timestamps that are missing, fewer than
+  four, not finite or not strictly increasing make the timing unknown, and
+  unknown timing warns about nothing.
+  The owner's decision is that the FPS field stays the user's: nothing here
+  sets it, and no latency or frame count is adjusted for a dropped frame.
+  `MainWindow._on_extract_finished` puts the clip-level phrases
+  (`clip_warnings`) in front of the completion notice as one warning-level
+  message, once per Analyze; a parameter change that re-runs detection does
+  not post it again. The rate-mismatch phrase is left out when the FPS field
+  already agrees with the frame spacing, and the low-rate phrase when the FPS
+  field holds a rate above the limit. The gap indices go to
+  `BrightnessGraphWidget.set_data`, and every pairing pass calls
+  `core.latency.flag_dropped_frames`, which sets `LatencyPair.span_warnings`
+  to `dropped-frame` on each pair with a gap between its Original and Display
+  first-pixel frames. `quality_warnings()` appends it after the two edges'
+  flags, so the ⚠ column, its tooltip, the banner, Exclude Flagged and the CSV
+  pick it up with no further code. It is a field of the pair and not of a
+  `TransitionEdge` because it describes the span between two transitions;
+  graph markers, which are styled per edge, do not show it.
 - `CAP_PROP_POS_FRAMES` seeks can be approximate on long-GOP codecs. Latency
   *deltas* are immune (both ROIs come from the same frames), but absolute frame
   labels can be offset if the initial seek lands wrong.

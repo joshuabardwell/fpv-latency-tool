@@ -115,3 +115,30 @@ class TestCsvExport:
             namespace["pairs_to_rows"](
                 [LatencyPair(10, 13, "rising")], 30.0, excluded_flags=[False, True]
             )
+
+    def test_dropped_frame_warning_reaches_the_csv(self, tmp_path):
+        """A pair that spans a dropped frame carries the slug in the Warnings
+        column, after its transitions' own, and its numbers are the ones it
+        would have had without it."""
+        from core.edges import W_DROPPED_FRAME, W_LOW_SNR
+        from core.latency import flag_dropped_frames
+
+        pairs = [
+            LatencyPair(10, 13, "rising",
+                        edge(10, 10, 10, warnings=(W_LOW_SNR,)), edge(13, 13, 13)),
+            LatencyPair(25, 28, "falling"),
+        ]
+        plain = pairs_to_rows(pairs, fps=30.0)
+        flag_dropped_frames(pairs, (11,))
+        rows = pairs_to_rows(pairs, fps=30.0)
+        assert rows[0]["Warnings"] == f"{W_LOW_SNR};{W_DROPPED_FRAME}"
+        assert rows[1]["Warnings"] == ""
+        for before, after in zip(plain, rows):
+            assert {k: v for k, v in before.items() if k != "Warnings"} == \
+                {k: v for k, v in after.items() if k != "Warnings"}
+
+        path = tmp_path / "out.csv"
+        write_pairs_csv(path, pairs, fps=30.0)
+        lines = path.read_text(encoding="utf-8").splitlines()
+        assert lines[1] == "1,10,13,Dark→Light,3.0,100.0,low-snr;dropped-frame"
+        assert lines[2] == "2,25,28,Light→Dark,3.0,100.0,"

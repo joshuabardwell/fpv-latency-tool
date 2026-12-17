@@ -10,6 +10,7 @@ in a way a sentence is not.
 
 from core.edges import (
     W_AMBIGUOUS_EDGE,
+    W_DROPPED_FRAME,
     W_LOW_SNR,
     W_SLOW_RAMP,
     W_UNSTEADY_LEVEL,
@@ -41,6 +42,13 @@ WARNING_TEXT = {
         "Never settles",
         "the brightness is still changing when the next transition arrives, "
         "so the fully-lit frame is approximate rather than measured.",
+    ),
+    W_DROPPED_FRAME: (
+        "Dropped frame",
+        "the camera dropped at least one frame between the Original and "
+        "Display frames of this measurement, so more time passed than the "
+        "frame count shows and the latency reads short. Nothing was "
+        "corrected.",
     ),
 }
 
