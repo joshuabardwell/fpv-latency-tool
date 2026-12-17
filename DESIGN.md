@@ -36,6 +36,13 @@ core/
                           every manual edit, read/written per clip
   export.py               CSV export of latency pairs (stdlib csv)
   view_range.py            pure clamp/center/zoom/pan math for graph zoom
+  reference.py            reader and scorer for the reference library
+reference/                recorded test footage reduced to per-frame data with
+                          hand-checked truth, grouped by test setup; the
+                          detector is scored against it (see reference/README.md)
+scripts/
+  reference_extract.py    reduce a video to a reference clip
+  reference_score.py      score a detector against every reference clip
 ui/
   main_window.py          MainWindow: layout, wiring and the top-level flow
                           (open, analyze, sidecar, message line, CSV export)

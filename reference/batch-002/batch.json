@@ -1,0 +1,14 @@
+{
+  "format": 1,
+  "setup": {
+    "capture": "240 fps action camera, exposure locked, dark room",
+    "source": "LED, switched by hand at irregular intervals; out of focus in the shot",
+    "displays": {
+      "a": "one goggle eyepiece, close up; brightens over about three camera frames"
+    },
+    "notes": "The framing drifts about 40 px over the clip."
+  },
+  "clips": [
+    "524fef50"
+  ]
+}
