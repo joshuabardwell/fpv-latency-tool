@@ -296,3 +296,289 @@ class TestPositions:
         prep = FramePreparer(FRAME_W, FRAME_H)
         with pytest.raises(ValueError, match="anchor"):
             track_rois(lambda i: None, prep, [ROI_IN_TARGET], 5, 10, 20)
+
+
+# ---------------------------------------------- one anchor per ROI, and a file
+
+from core.tracking import rect_on, track_capture  # noqa: E402
+
+SECOND_ROI = ROI(432, 228, 44, 34)   # another rectangle inside the target
+
+
+def write_moving_video(path, frames: int, kind: str = "solid") -> np.ndarray:
+    """Write the wandering scene to `path` as Motion JPEG (every frame a key
+    frame, so a seek lands on the frame asked for) and return the camera path.
+    Also used by tests/test_extractor.py and tests/test_main_window.py."""
+    camera = wander(frames)
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 120.0,
+                             (FRAME_W, FRAME_H))
+    assert writer.isOpened()
+    for i in range(frames):
+        grey = render(i, (float(camera[i, 0]), float(camera[i, 1])), kind)
+        writer.write(cv2.cvtColor(grey, cv2.COLOR_GRAY2BGR))
+    writer.release()
+    return camera
+
+
+def drawn_on(roi: ROI, camera: np.ndarray, frame: int) -> ROI:
+    """`roi` (given for frame 0) as a user would draw it on `frame`."""
+    return ROI(roi.x + round(float(camera[frame, 0])), roi.y + round(float(camera[frame, 1])),
+               roi.width, roi.height)
+
+
+def same_track(a: RoiTrack, b: RoiTrack) -> bool:
+    """Bit for bit. Holds only when both runs were given the very same
+    feature arrays: cv2.magnitude, which FramePreparer.features ends with,
+    does not return the same float32 bits on every call for the same input
+    (they differ in the last place), so features computed twice differ by
+    about 1e-5 and offsets by about 1e-6."""
+    return (a.roi == b.roi and a.first_frame == b.first_frame and a.anchor == b.anchor
+            and a.dx.tobytes() == b.dx.tobytes() and a.dy.tobytes() == b.dy.tobytes()
+            and a.confidence.tobytes() == b.confidence.tobytes()
+            and a.lost.tobytes() == b.lost.tobytes())
+
+
+def same_rectangles(a: RoiTrack, b: RoiTrack) -> bool:
+    """What an extraction reads from a track: the whole-pixel rectangle and
+    the lost flag of every frame, exactly; the fractional offsets to within
+    the feature noise `same_track` describes."""
+    return (a.roi == b.roi and a.first_frame == b.first_frame and a.anchor == b.anchor
+            and a.positions().tobytes() == b.positions().tobytes()
+            and a.lost.tobytes() == b.lost.tobytes()
+            and np.allclose(a.dx, b.dx, atol=1e-3) and np.allclose(a.dy, b.dy, atol=1e-3)
+            and np.allclose(a.confidence, b.confidence, atol=1e-3))
+
+
+class TestOneAnchorPerRoi:
+    FRAMES = 110
+
+    def features(self, calls: list | None = None):
+        camera = wander(self.FRAMES)
+        prep = FramePreparer(FRAME_W, FRAME_H)
+        # Kept, so two runs are given the same arrays (see same_track).
+        kept: dict[int, np.ndarray] = {}
+
+        def features_at(i: int):
+            if calls is not None:
+                calls.append(i)
+            if i >= self.FRAMES:
+                return None
+            if i not in kept:
+                kept[i] = prep(render(i, (float(camera[i, 0]), float(camera[i, 1]))))
+            return kept[i]
+
+        return camera, prep, features_at
+
+    def test_two_anchors_equal_two_single_anchor_runs(self):
+        camera, prep, features_at = self.features()
+        anchors = (70, 25)
+        rois = [drawn_on(ROI_IN_TARGET, camera, 70), drawn_on(SECOND_ROI, camera, 25)]
+        both = track_rois(features_at, prep, rois, anchors, 0, self.FRAMES - 1)
+        for roi, anchor, track in zip(rois, anchors, both):
+            alone = track_rois(features_at, prep, [roi], anchor, 0, self.FRAMES - 1)[0]
+            assert track.anchor == anchor and track.first_frame == 0
+            assert len(track) == self.FRAMES
+            assert same_track(track, alone)
+            assert not track.lost.any()
+
+    def test_the_frames_are_asked_for_ascending_then_descending(self):
+        calls: list[int] = []
+        _, prep, features_at = self.features(calls)
+        track_rois(features_at, prep, [ROI_IN_TARGET, SECOND_ROI], (40, 12), 5, 60)
+        assert calls == list(range(12, 61)) + list(range(39, 4, -1))
+
+    def test_one_anchor_is_asked_for_as_before(self):
+        calls: list[int] = []
+        _, prep, features_at = self.features(calls)
+        track_rois(features_at, prep, [ROI_IN_TARGET, SECOND_ROI], 30, 5, 60)
+        assert calls == list(range(30, 61)) + list(range(29, 4, -1))
+
+    def test_a_sequence_of_one_anchor_is_the_same_as_the_number(self):
+        _, prep, features_at = self.features()
+        one = track_rois(features_at, prep, [ROI_IN_TARGET], 30, 0, 80)[0]
+        listed = track_rois(features_at, prep, [ROI_IN_TARGET], [30], 0, 80)[0]
+        assert same_track(one, listed)
+
+    def test_the_number_of_anchors_must_match_the_rois(self):
+        _, prep, features_at = self.features()
+        with pytest.raises(ValueError, match="one anchor"):
+            track_rois(features_at, prep, [ROI_IN_TARGET], (3, 4), 0, 20)
+
+
+TRACKED_FRAMES = 70
+
+
+@pytest.fixture(scope="module")
+def video(tmp_path_factory):
+    path = tmp_path_factory.mktemp("tracked") / "moving.avi"
+    return str(path), write_moving_video(path, TRACKED_FRAMES)
+
+
+class TestTrackCapture:
+    FRAMES = TRACKED_FRAMES
+
+    def decoded(self, path: str):
+        """Every frame of the file, read in order, as features."""
+        cap = cv2.VideoCapture(path)
+        frames = []
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            frames.append(frame)
+        cap.release()
+        prep = FramePreparer(FRAME_W, FRAME_H)
+        return prep, lambda i: prep(frames[i]) if i < len(frames) else None
+
+    @pytest.mark.parametrize("anchors, first, last", [
+        ((0, 0), 0, 69),        # no seek at all
+        ((33, 33), 0, 69),      # both legs
+        ((50, 9), 4, 60),       # two anchors, a range inside the file
+        ((69, 69), 20, 69),     # backward only
+    ])
+    def test_equals_tracking_frames_decoded_in_order(self, video, anchors, first, last):
+        path, camera = video
+        rois = [drawn_on(ROI_IN_TARGET, camera, anchors[0]),
+                drawn_on(SECOND_ROI, camera, anchors[1])]
+        cap = cv2.VideoCapture(path)
+        # A block far smaller than the backward leg, so several are read.
+        got = track_capture(cap, rois, anchors, first, last, block=16)
+        cap.release()
+        prep, features_at = self.decoded(path)
+        want = track_rois(features_at, prep, rois, anchors, first, last)
+        for a, b in zip(got, want):
+            assert same_rectangles(a, b)
+            assert a.first_frame == first and len(a) == last - first + 1
+
+    def test_the_block_size_does_not_change_the_tracks(self, video):
+        path, camera = video
+        rois = [drawn_on(ROI_IN_TARGET, camera, 60)]
+        tracks = []
+        for block in (7, 256):
+            cap = cv2.VideoCapture(path)
+            tracks.append(track_capture(cap, rois, 60, 0, 69, block=block)[0])
+            cap.release()
+        assert same_rectangles(*tracks)
+
+    def test_counts_one_call_per_frame_decoded(self, video):
+        path, camera = video
+        rois = [drawn_on(ROI_IN_TARGET, camera, 40), drawn_on(SECOND_ROI, camera, 15)]
+        count = [0]
+        cap = cv2.VideoCapture(path)
+        track_capture(cap, rois, (40, 15), 10, 55, block=8,
+                      on_frame=lambda: count.__setitem__(0, count[0] + 1))
+        cap.release()
+        assert count[0] == (55 - 15 + 1) + (40 - 10)
+
+    def test_stopping_returns_none(self, video):
+        path, camera = video
+        seen = [0]
+
+        def should_stop() -> bool:
+            seen[0] += 1
+            return seen[0] > 25
+
+        cap = cv2.VideoCapture(path)
+        result = track_capture(cap, [ROI_IN_TARGET], 0, 0, 69, should_stop=should_stop)
+        cap.release()
+        assert result is None
+
+    def test_the_track_stops_where_the_file_does(self, video):
+        path, _ = video
+        cap = cv2.VideoCapture(path)
+        track = track_capture(cap, [ROI_IN_TARGET], 0, 0, self.FRAMES + 30)[0]
+        cap.release()
+        assert len(track) == self.FRAMES
+
+    def test_rect_on_keeps_the_rectangle_on_the_picture(self):
+        dx = np.array([0.0, 30.0], np.float32)
+        track = RoiTrack(roi=ROI(940, 50, 40, 20), first_frame=5, anchor=5, dx=dx,
+                         dy=np.zeros_like(dx), confidence=np.ones_like(dx),
+                         lost=np.zeros(2, bool))
+        assert track.rect(6) == ROI(970, 50, 40, 20)
+        assert rect_on(track, 6, FRAME_W, FRAME_H) == ROI(959, 50, 1, 20)
+        assert rect_on(track, 5, FRAME_W, FRAME_H) == ROI(940, 50, 20, 20)
+
+
+# ------------------------------------------- what tracking did, in sentences
+
+from core.tracking import clip_messages, lost_frames, untextured  # noqa: E402
+
+
+def made(dx, dy=None, lost=None, confidence=None, roi=ROI(100, 50, 20, 20),
+         first_frame=10, anchor=10) -> RoiTrack:
+    dx = np.asarray(dx, np.float32)
+    return RoiTrack(
+        roi=roi, first_frame=first_frame, anchor=anchor, dx=dx,
+        dy=np.zeros_like(dx) if dy is None else np.asarray(dy, np.float32),
+        confidence=np.ones_like(dx) if confidence is None else np.asarray(confidence, np.float32),
+        lost=np.zeros(len(dx), bool) if lost is None else np.asarray(lost, bool))
+
+
+class TestClipMessages:
+    W, H = 640, 360
+
+    def test_a_clean_track_gives_only_the_information_sentence(self):
+        original = made([0, 3, 4, 3], dy=[0, 0, 3, 4])
+        display = made([0, 1, 12, 1])
+        warnings, note = clip_messages(
+            [("Original", original), ("Display", display)], 10, 13, self.W, self.H)
+        assert warnings == []
+        assert note == "Tracked: Original moved up to 5 px, Display up to 12 px."
+
+    def test_only_the_analysed_frames_are_described(self):
+        track = made([0, 90, 2, 3, 80], lost=[0, 1, 0, 0, 1])
+        warnings, note = clip_messages([("Original", track)], 12, 13, self.W, self.H)
+        assert warnings == []
+        assert note == "Tracked: Original moved up to 3 px."
+
+    def test_lost_frames_are_counted_with_the_first_and_those_off_the_picture(self):
+        # Lost on frames 12, 13 and 15; on 15 the rectangle hangs off the left.
+        track = made([0, 2, 2, 2, 3, -105], lost=[0, 0, 1, 1, 0, 1])
+        warnings, _ = clip_messages([("Display", track)], 10, 15, self.W, self.H)
+        assert warnings == [
+            "tracking lost the Display ROI on 3 of 6 frames (first at frame 12; "
+            "1 with the ROI partly outside the picture)"]
+
+    def test_nothing_to_follow_on_the_drawing_frame(self):
+        track = made([0, 0, 0], lost=[1, 1, 1], confidence=[0, 0, 0], first_frame=4, anchor=5)
+        assert untextured(track)
+        warnings, note = clip_messages([("Original", track)], 4, 6, self.W, self.H)
+        assert warnings == [
+            "the Original ROI could not be tracked: nothing around it to follow "
+            "on frame 5 (dark or plain surround). Draw it on a frame where its "
+            "surroundings are visible, or turn Track ROIs off"]
+        assert note == "Tracked: Original moved up to 0 px."
+
+    def test_a_track_lost_later_is_not_called_untextured(self):
+        track = made([0, 1, 1], lost=[0, 1, 1], confidence=[1, 0, 0])
+        assert not untextured(track)
+
+    def test_a_single_step_over_36_px_is_reported(self):
+        track = made([0, 2, 42, 43], dy=[0, 0, 9, 9])
+        warnings, _ = clip_messages([("Display", track)], 10, 13, self.W, self.H)
+        assert warnings == [
+            "the Display ROI jumped 41 px at frame 12; check the box on the video"]
+
+    def test_a_step_of_36_px_or_across_a_lost_frame_is_not(self):
+        steady = made([0, 36, 72])
+        assert clip_messages([("Display", steady)], 10, 12, self.W, self.H)[0] == []
+        across = made([0, 0, 200, 200], lost=[0, 1, 0, 0])
+        (only,) = clip_messages([("Display", across)], 10, 13, self.W, self.H)[0]
+        assert only.startswith("tracking lost the Display ROI on 1 of 4 frames")
+
+    def test_lost_frames_are_absolute_and_inside_the_range(self):
+        track = made([0, 0, 0, 0, 0], lost=[1, 0, 1, 1, 0])
+        assert lost_frames(track, 10, 14) == [10, 12, 13]
+        assert lost_frames(track, 11, 12) == [12]
+        assert lost_frames(track, 0, 5) == []
+
+    def test_a_blank_scene_says_it_cannot_be_tracked(self):
+        prep = FramePreparer(FRAME_W, FRAME_H)
+        blank = prep(np.full((FRAME_H, FRAME_W, 3), 40, np.uint8))
+        (track,) = track_rois(lambda i: blank if i < 20 else None, prep,
+                              [ROI(400, 200, 80, 60)], 6, 0, 19)
+        assert untextured(track) and track.lost.all()
+        warnings, _ = clip_messages([("Display", track)], 0, 19, FRAME_W, FRAME_H)
+        assert len(warnings) == 1 and "could not be tracked" in warnings[0]
+        assert "on frame 6" in warnings[0]

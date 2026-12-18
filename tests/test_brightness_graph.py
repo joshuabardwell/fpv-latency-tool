@@ -1329,3 +1329,141 @@ class TestCoincidentMarkerOrder:
         first_rising = min(f for (_, pol, f) in g._ordered_transitions() if pol == "rising")
         assert first_falling < first_rising
         assert g._hit_test_any_marker(QPointF(5.0, 0.0)) == first_falling
+
+
+# ------------------------------------- flashes handed in, and tracked ROIs
+
+from dataclasses import replace  # noqa: E402
+
+from core.analysis import W_TRACKING_LOST  # noqa: E402
+from core.detect_v1 import Flash  # noqa: E402
+
+
+def steps(delay):
+    d = np.full(30, 20.0)
+    d[5 + delay : 15 + delay] = 220.0
+    return d
+
+
+class TestFlashesFromTheExtractor:
+    """The extractor has already run the detector; the graph uses what it is
+    given and does not run it again."""
+
+    def test_given_flashes_are_used_and_detect_is_not_called(self, qtbot, monkeypatch):
+        calls = _detect_calls(monkeypatch)
+        g = make_graph(qtbot)
+        # Not what the detector would say for this data (5 -> 9, 15 -> 19).
+        given = (Flash("rising", 5, 11), Flash("falling", 15, None, "because"))
+        set_data(g, steps(0), steps(4), in_point=100, flashes=given)
+        assert calls == []
+        assert [m.key for m in g.analysis().measurements] == [(105, 111), (115, None)]
+        assert g.analysis().measurements[1].note == "because"
+
+    def test_no_flashes_given_is_not_the_same_as_none(self, qtbot, monkeypatch):
+        calls = _detect_calls(monkeypatch)
+        g = make_graph(qtbot)
+        set_data(g, steps(0), steps(4), flashes=())
+        assert calls == [] and g.analysis().measurements == ()
+
+    def test_none_detects_as_before(self, qtbot, monkeypatch):
+        calls = _detect_calls(monkeypatch)
+        g = make_graph(qtbot)
+        set_data(g, steps(0), steps(4), flashes=None)
+        assert len(calls) == 1
+        assert [m.key for m in g.analysis().measurements] == [(5, 9), (15, 19)]
+
+    def test_an_edit_rebuilds_from_the_given_flashes(self, qtbot, monkeypatch):
+        calls = _detect_calls(monkeypatch)
+        g = make_graph(qtbot)
+        set_data(g, steps(0), steps(4), flashes=(Flash("rising", 5, 11),))
+        g.set_manual_edits([ManualEdit("display", "rising", 11, first_frame=12, full_frame=12)])
+        assert calls == []
+        assert g.analysis().measurements[0].display.frame == 12
+
+
+def set_lost_data(g, orig, disp, lost_orig=(), lost_disp=(), in_point=0, **kwargs):
+    """Load two traces with the given frames (counted from the in point)
+    flagged lost, the way a tracked extraction delivers them."""
+    def series(trace, lost):
+        flags = np.zeros(len(trace), bool)
+        flags[list(lost)] = True
+        return replace(series_from_mean(trace), lost=flags)
+
+    g.set_data(series(orig, lost_orig), series(disp, lost_disp), in_point, **kwargs)
+
+
+class TestLostFrames:
+    def test_untracked_series_draw_no_band_and_no_gap(self, qtbot):
+        g = load_graph_with_steps(qtbot)
+        assert g.lost_runs() == []
+        for line in (g._line_orig, g._line_disp):
+            _, y = line.getData()
+            assert not np.isnan(y).any()
+
+    def test_flags_that_are_all_false_draw_as_untracked(self, qtbot):
+        g = make_graph(qtbot)
+        set_lost_data(g, steps(0), steps(4))
+        plain = load_graph_with_steps(qtbot)
+        assert g.lost_runs() == []
+        assert np.array_equal(g._line_orig.getData()[1], plain._line_orig.getData()[1])
+        assert g.analysis() == plain.analysis()
+
+    def test_a_lost_frame_is_a_gap_in_that_trace_only(self, qtbot):
+        g = make_graph(qtbot)
+        set_lost_data(g, steps(0), steps(4), lost_disp=[20, 21, 22], in_point=50)
+        _, y_orig = g._line_orig.getData()
+        _, y_disp = g._line_disp.getData()
+        assert not np.isnan(y_orig).any()
+        assert list(np.flatnonzero(np.isnan(y_disp))) == [20, 21, 22]
+
+    def test_a_band_is_drawn_behind_each_lost_run_of_either_roi(self, qtbot):
+        g = make_graph(qtbot)
+        set_lost_data(g, steps(0), steps(4), lost_orig=[2, 3], lost_disp=[3, 4, 25], in_point=50)
+        assert g.lost_runs() == [(52, 54), (75, 75)]
+        assert g._lost_band.zValue() < 0
+
+    def test_the_y_range_comes_from_the_located_frames(self, qtbot):
+        g = make_graph(qtbot)
+        orig, disp = steps(0), steps(4)
+        # On its lost frames the rectangle was on something far brighter.
+        disp[24:27] = 255.0
+        orig[26] = 0.0
+        set_lost_data(g, orig, disp, lost_orig=[26], lost_disp=[24, 25, 26])
+        assert (g._ydata_min, g._ydata_max) == (20.0, 220.0)
+
+    def test_every_frame_lost_still_draws(self, qtbot):
+        g = make_graph(qtbot)
+        set_lost_data(g, steps(0), steps(4), lost_orig=range(30), lost_disp=range(30))
+        assert g.lost_runs() == [(0, 29)]
+        assert (g._ydata_min, g._ydata_max) == (20.0, 220.0)
+        assert g.analysis().measurements == ()
+
+    def test_the_lost_frames_reach_the_measurements(self, qtbot):
+        g = make_graph(qtbot)
+        set_lost_data(g, steps(0), steps(4), lost_orig=[2], in_point=100,
+                      flashes=(Flash("rising", 5, 9), Flash("falling", 15, 19)))
+        rising, falling = g.analysis().measurements
+        assert rising.quality_warnings() == (W_TRACKING_LOST,)   # 102 is within 6 of 105
+        assert falling.quality_warnings() == ()
+
+    def test_an_edit_keeps_the_flag(self, qtbot):
+        g = make_graph(qtbot)
+        set_lost_data(g, steps(0), steps(4), lost_disp=[8],
+                      flashes=(Flash("rising", 5, 9), Flash("falling", 15, 19)))
+        g.set_manual_edits([ManualEdit("original", "falling", 15, first_frame=16, full_frame=16)])
+        assert g.analysis().measurements[0].quality_warnings() == (W_TRACKING_LOST,)
+
+    def test_a_marker_on_a_lost_frame_keeps_its_height(self, qtbot):
+        g = make_graph(qtbot)
+        set_lost_data(g, steps(0), steps(4), lost_disp=[9],
+                      flashes=(Flash("rising", 5, 9),))
+        assert list(g._sc_rise_disp.data["y"]) == [220.0]
+
+    def test_clearing_removes_the_bands(self, qtbot):
+        g = make_graph(qtbot)
+        set_lost_data(g, steps(0), steps(4), lost_disp=[8, 9])
+        g.clear_data()
+        assert g.lost_runs() == []
+        set_data(g, steps(0), steps(4))
+        assert g.lost_runs() == []
+        assert g.analysis().measurements[0].quality_warnings() == ()

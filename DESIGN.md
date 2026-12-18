@@ -28,7 +28,8 @@ core/
                           frame's ROI, the one function the extractor and the
                           reference library both reduce a frame with
   extractor.py            BrightnessExtractor: QThread, one sequential pass
-                          that fills a RoiSeries per ROI
+                          that fills a RoiSeries per ROI, then runs the
+                          detector; with Track ROIs on, a tracking pass first
   detect_v1.py            detector v1, the one Analyze runs: finds the
                           source's transitions, then the display's first
                           change after each, from the ROI mean, colour and
@@ -52,7 +53,8 @@ core/
   tracking.py             follows an ROI's rectangle through a clip as the
                           camera moves: per-frame offset, confidence and a
                           lost flag; matches the surround, never the ROI's
-                          own pixels. Not used by the app yet
+                          own pixels. Used by the extractor when Track ROIs
+                          is on, and by reference_extract.py --track
   reference.py            reader and scorer for the reference library
   reference_synth.py      generates the synthetic reference clips, one per
                           kind of display behaviour, with exact truth; nothing
@@ -77,9 +79,11 @@ ui/
   warning_text.py         labels and explanations for the warning slugs a
                           measurement can carry
   frame_image.py          BGR frame to QPixmap
-  roi_frame_view.py       RoiFrameView: frame display + click-drag ROI overlay
-  brightness_graph.py     BrightnessGraphWidget: traces, the one detector
-                          run per analysis, markers
+  roi_frame_view.py       RoiFrameView: frame display + click-drag ROI overlay;
+                          remembers the frame each ROI was drawn on and can
+                          show a tracked rectangle in place of a drawn one
+  brightness_graph.py     BrightnessGraphWidget: traces, markers, and the
+                          measurements built from the detector's flashes
   timeline.py             TimelineWidget: playhead + draggable in/out handles
   zoom_bar.py              ZoomBarWidget: graph zoom/pan bar above the timeline
   track.py                what the timeline and the zoom bar share: track
@@ -122,7 +126,9 @@ first, `_hit_test_any_marker` the second.
    OpenCV/ffmpeg).
 2. **ROI selection** — user drags rectangles on `RoiFrameView`; it emits
    `roi_changed(name, ROI)` in *original-frame pixel coordinates*. A live
-   mean-brightness readout is recomputed per scrubbed frame.
+   mean-brightness readout is recomputed per scrubbed frame. The view also
+   records the video frame each rectangle was drawn on, which only ROI
+   tracking reads.
 3. **Extraction** — Analyze starts a `BrightnessExtractor` thread. It opens its
    *own* `cv2.VideoCapture` (never shares the GUI reader across threads), seeks
    to the in point once and reads sequentially — one forward pass, no per-frame
@@ -131,16 +137,21 @@ first, `_hit_test_any_marker` the second.
    what the reference library stores (`tests/test_extractor.py` pins the
    arrays bit for bit). Output: one `RoiSeries` per ROI (mean gray brightness,
    colour mean, 8 x 8 colour thumbnail, per frame; `lost` is None because the
-   app's ROIs are fixed rectangles), sent as
-   `extraction_done(original, display, first_frame, timestamps)`.
+   ROIs are fixed rectangles). With Track ROIs ticked a tracking pass runs
+   first and the rectangles move; see "Tracking in the app".
    If the file ends before the metadata-reported frame count (common), the
    frames extracted so far are delivered and the message line says so.
-4. **Detection** — `MainWindow` passes both series to
-   `BrightnessGraphWidget.set_data(original, display, in_point,
-   dropped_gaps=...)`. It draws the two `mean` traces and calls
-   `core.detect_v1.detect` once (see "Detector v1"). The result is a list of
+4. **Detection** — still in the extractor thread, `core.detect_v1.detect`
+   runs once over the two series (see "Detector v1"). The result is a list of
    `Flash`: one per transition of the source, with the display's first frame
-   or none. The graph keeps that list. There are no detection settings.
+   or none. There are no detection settings. The thread then emits
+   `extraction_done(original, display, first_frame, timestamps, detail)`,
+   `detail` being an `ExtractionDetail`: the flashes, and the two tracks or
+   None. `MainWindow` passes the series and the flashes to
+   `BrightnessGraphWidget.set_data(original, display, in_point,
+   dropped_gaps=..., flashes=...)`, which draws the two `mean` traces and
+   keeps the flashes. Given no flashes (`flashes=None`, which only tests do),
+   `set_data` runs the detector itself.
 5. **Measurements** — `core.analysis.build` turns the kept flashes into
    `Measurement` objects: frames made absolute, the manual edits applied
    (see "Manual transition editing"), and `dropped-frame` set on a measurement
@@ -205,8 +216,9 @@ first, `_hit_test_any_marker` the second.
 
 Exactly two threads matter:
 
-- **GUI thread** — everything except extraction.
-- **Extractor thread** — `BrightnessExtractor.run`. Communicates only via queued
+- **GUI thread** — everything except what the extractor thread does.
+- **Extractor thread** — `BrightnessExtractor.run`: ROI tracking when it is
+  on, extraction, then detection. Communicates only via queued
   signals (`progress`, `extraction_done`, `error`). Cancellation is a plain
   boolean flag polled once per frame; a Python bool store/load is atomic, no
   lock needed. The result signal is deliberately *not* named `finished` — that
@@ -327,8 +339,9 @@ tooltip, a red Original marker the Unmatched buttons walk, and a banner line
 "N of M flashes have no confident reading and are left out of the
 statistics". It is never in Mean/Min/Max/Median.
 
-**Warnings.** Per measurement: `no-reading`, and `dropped-frame` (see
-"Frame-accuracy caveats"). Per clip, on the completion notice only
+**Warnings.** Per measurement: `no-reading`, `dropped-frame` (see
+"Frame-accuracy caveats"), and `tracking-lost`, which only an analysis with
+Track ROIs on can carry (see "Tracking in the app"). Per clip, on the completion notice only
 (`core.analysis.detection_warnings` after the three timing warnings): no
 transitions of the source were found; or more than half of one direction's
 flashes, and at least two, have no reading. The second names the usual cause:
@@ -338,11 +351,11 @@ transition. The per-transition checks of 0.2.x (`low-snr`, `ambiguous-edge`,
 `slow-ramp`, `unsteady-level`) and its per-signal banner sentences are gone
 with the code that produced them.
 
-**Cost.** `detect` runs on the GUI thread inside `set_data`, after extraction
-has finished. On synthetic data it takes about 1.1 s per 10,000 frames, so a
-long range freezes the window for that long once per Analyze. Moving it to the
-extractor thread is possible (the series are complete there) and has not been
-done.
+**Cost.** `detect` takes about 1.1 s per 10,000 frames on synthetic data. It
+runs in the extractor thread once the frames are in, so the window stays
+responsive; the progress bar sits at 100 % while it runs. It is not
+interruptible: Cancel during it takes effect when it returns, and the result
+is then dropped.
 
 **Zero latency reads as no reading.** A display trace identical to the
 source's, frame for frame, gives no reading under v1. A real display is
@@ -566,13 +579,14 @@ These are properties of stage 1:
   dropping Min Δ to chase a dim transition could start detecting AE hunting as
   transitions. The tell is transitions appearing at implausibly regular
   intervals through a stretch where nothing flashed.
-## ROI tracking (not yet used by the app)
+## ROI tracking
 
-`core/tracking.py` follows a rectangle's target through a clip. The analysis
-does not call it: `BrightnessExtractor` still reads two fixed rectangles, and
-every number the app reports is unchanged. The one user is
-`scripts/reference_extract.py --track`, which stores the track in a format 2
-reference clip (`reference/README.md`).
+`core/tracking.py` follows a rectangle's target through a clip. It has two
+users: the app's analysis when Track ROIs is ticked ("Tracking in the app",
+below), and `scripts/reference_extract.py --track`, which stores the track in
+a format 2 reference clip (`reference/README.md`). With Track ROIs unticked,
+which is the default, none of it runs and `BrightnessExtractor` reads two
+fixed rectangles.
 
 Why it exists: on a tripod the picture still creeps 40 to 70 px over a clip,
 and in handheld footage a goggle eyepiece moves by more than its own width in
@@ -653,6 +667,146 @@ Limits:
   affected, and the whole-frame search refuses a match that is not clearly
   better than the next-best place, but a target lost among stripes may stay
   lost.
+
+### Tracking in the app
+
+Track ROIs is a checkbox in the ROI Selection group, off by default. Off, the
+extraction is the loop it always was and the series, the measurements and the
+CSV are bit for bit what they were before the checkbox existed
+(`tests/test_extractor.py` pins the series). It is a switch and not automatic
+because the tracker fails on some footage without saying so (the limits
+above): a user who has a tripod shot loses nothing by leaving it off.
+
+**One drawing frame per ROI.** `RoiFrameView` records the video frame each
+rectangle was drawn on (`roi_frame(name)`; MainWindow tells it the frame on
+screen with `set_current_index`). That frame is the ROI's anchor: the tracker
+starts there and works outward. The two ROIs can be drawn on different
+frames. Drawing an ROI again replaces its frame; there is no second anchor
+and no way to correct a track part-way through. An ROI whose frame is not
+known (it came from a settings file or command line without one) is taken as
+drawn on the in point, and the completion notice says so.
+
+**Data flow.** With `track=True`, `BrightnessExtractor.run` makes two passes
+over the file:
+
+1. `core.tracking.track_capture(cap, rois, anchors, first, last)` with
+   `first = min(in point, anchors)` and `last = max(out point, anchors)`. It
+   seeks once to the earlier anchor and reads forward to `last`, then reads
+   the frames before the later anchor again in blocks of 256 (one seek and a
+   sequential read each, held as reduced grey frames) and tracks backward
+   through them. `track_rois` takes one anchor per ROI, creates each ROI's
+   trackers on its own anchor frame and updates them only with the frames
+   beyond it, so one ROI's track does not depend on the other's anchor.
+2. The extraction loop, unchanged except that each frame's rectangle is
+   `core.tracking.rect_on(track, frame, w, h)`: the track's whole-pixel
+   position, clipped to the picture. `RoiSeries.lost` is the track's lost
+   flags for the in/out range.
+
+`scripts/reference_extract.py --track` calls the same `track_capture` and the
+same `rect_on`, so the app with tracking on reads what the reference library
+stores for the same frames (`tests/test_extractor.py`,
+`TestTrackedExtraction`, compares mean, colour, thumbnail, position and lost
+flag against the script's output). The detector then runs on the series as it
+does on a format 2 reference clip: it leaves lost frames out
+(`RoiSeries.lost`).
+
+A frame the tracks do not cover is never read from the drawn rectangle. If
+the file ends, the data ends there, as without tracking. If a frame before a
+drawing frame cannot be read, the run fails with a read error.
+
+The tracks come back in `ExtractionDetail.tracks`. MainWindow keeps them
+until the brightness data is cleared (a new clip, an ROI drawn, cleared or
+undone) or the checkbox is toggled, and drops them when an analysis without
+tracking finishes.
+
+**On screen.** `show_frame` asks the kept track for the rectangle on the
+frame being shown and hands it to `RoiFrameView.set_shown(name, roi,
+dashed)`, which draws it in place of the drawn rectangle without changing
+it: `get_roi` still returns the rectangle as drawn, which is what the
+settings file stores and what the next Analyze starts from. On a lost frame
+the box is dashed, labelled "(lost)", and stays where the ROI was last
+placed. On a frame the track does not cover (outside the tracked range) the
+drawn rectangle is shown. The live read-out reads the same rectangle through
+`rect_on`, so the box, the read-out and the graph's value at a frame are one
+rectangle and one number (`tests/test_main_window.py`,
+`TestAnalysisWithTrackingOn`).
+
+On the graph a lost frame is left out of that ROI's trace, a grey band is
+drawn behind every run of lost frames of either ROI, and the y range comes
+from the frames that were located.
+
+**Per-flash warning.** `core.analysis.build` is given the lost frames of both
+ROIs and sets `tracking-lost` (label "Tracking lost") on a flash when:
+
+- it has no reading and the detector's reason is that the change follows a
+  lost frame: the tooltip repeats that reason;
+- it has no reading for another reason and the Display ROI was lost on at
+  least one frame between it and the source's next transition: "the Display
+  ROI could not be followed on N of the M frames after this flash, so a
+  response there would not be seen.";
+- it has a reading and either ROI was lost on a frame from 6 before its
+  Original frame to its Display frame: "tracking lost an ROI just before or
+  during this measurement; check it against the video."
+
+The detector and the scorer are not involved and no frame or latency
+changes. The slug goes through the ⚠ column, the banner, Exclude Flagged and
+the CSV like `dropped-frame`.
+
+**Per-clip messages.** `core.tracking.clip_messages` writes them and they
+lead the completion notice's warnings, ahead of the timing ones:
+
+- "tracking lost the Display ROI on N of M frames (first at frame F; K with
+  the ROI partly outside the picture)". The K frames are the ones lost
+  because the rectangle left the picture; the rest could not be matched.
+- "the Display ROI could not be tracked: nothing around it to follow on frame
+  A (dark or plain surround). Draw it on a frame where its surroundings are
+  visible, or turn Track ROIs off". Every frame of that ROI is then lost.
+- "the Display ROI jumped D px at frame F; check the box on the video", for a
+  step of more than 36 px between two consecutive located frames. 36 px is
+  the frame-to-frame search radius at 1920 x 1080; a larger step came from a
+  whole-frame search, which is where a track can land on the wrong object.
+- "the Display ROI has no recorded drawing frame and was taken as drawn on
+  the in point (frame N)".
+
+"No transitions of the source were found; check the Original ROI" is not
+said when the Original ROI was lost on over half the frames: the tracking
+message already gives the cause. After the notice, at information level, a
+tracked analysis always adds "Tracked: Original moved up to A px, Display up
+to B px.", which is the quickest check that the tracker followed something:
+a tripod shot reads a few px, a hand-held one tens or hundreds.
+
+**What it needs, and where it fails.** Each ROI needs visible, distinct
+surroundings: the tracker follows the edges around the rectangle, not its
+content. It fails on:
+
+- a dark or plain surround (a goggle eyepiece in a dark room, an ROI in the
+  middle of a large blank screen): nothing to follow, reported as above, or
+  followed for a while and then lost;
+- a repeating surround (stripes, a grid, a keyboard): the track can slide by
+  one period, or be lost and not found again;
+- a surround that is not fixed to the target (see "A slid track is not
+  flagged" above). The rectangle follows the surround, the lost flag stays
+  clear, and only the "moved up to" figure, the jump message and the box on
+  the video show it.
+
+A slide of the second and third kind is the reason the box is drawn on every
+frame: the tool cannot tell, and the user can.
+
+**Cost.** Analyze takes roughly 2.5 to 3 times as long with tracking on
+(measured on 480 frames of 1920 x 1080 with both ROIs drawn on the first
+frame: 2.3 s against 6.0 s as Motion JPEG, 1.2 s against 3.7 s as MPEG-4).
+The frames before a drawing frame are decoded once more for the backward
+leg, so an ROI drawn late in a long range costs up to one more decode of
+that range. The progress counter counts every frame decoded in both passes,
+so its total is larger than the in/out range.
+
+**Not the same on every run, in the last place.** `cv2.magnitude`, which ends
+the tracker's edge image, does not return the same float32 bits on every
+call for the same input (OpenCV 5.0.0). The tracked offsets therefore differ
+by about one part in a million between two runs on the same file. The
+whole-pixel rectangle positions, which are all the extraction reads, come out
+the same unless an offset lies that close to a rounding threshold; no such
+case has been seen. With tracking off nothing of this applies.
 
 ## Detector v1
 
@@ -988,6 +1142,15 @@ The file written is `"version": 2`. It holds `detector` (`"v1"`, the detector
 the edits were made against), `fps`, `roi_original`, `roi_display`,
 `direction`, `in_point`, `out_point`, `manual_edits` and `clip`.
 
+Three more fields are optional and were added without a new version: `track`
+(true when Track ROIs is on), `roi_original_frame` and `roi_display_frame`
+(the frame each ROI was drawn on). They are written only while tracking is
+on, so a clip analysed without it gets the file it always got, and a drawing
+frame is written only when it is known. A file without `track` opens with
+tracking off. Opening any clip unticks the checkbox first; the file or the
+command line then turns it on. A build from before these fields ignores
+them.
+
 Version 1 is what 0.2.x wrote. It has no `detector` and carries four detection
 settings this version has no use for: `min_delta`, `min_spacing`,
 `edge_sigma`, `max_latency`. `load_session` reads both versions. From a
@@ -1044,6 +1207,13 @@ They are hidden from `--help` and do nothing. When one is given,
 longer used and were ignored"); `ui.cli.run` prints that to stderr and
 `apply_cli_args` adds it to the message line. Show CLI Options no longer
 writes them.
+
+`--track` / `--no-track` set Track ROIs; with neither, the namespace holds
+None and the settings file decides. `--roi-original-frame N` and
+`--roi-display-frame N` give the frame each ROI was drawn on. An ROI given
+without its frame has none, whatever the settings file held for the ROI it
+replaces. A frame outside the video is ignored and named in the warning.
+Show CLI Options writes these flags only when tracking is on.
 
 ## The message line
 

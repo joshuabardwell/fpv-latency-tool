@@ -33,6 +33,15 @@ RISING, FALLING = "rising", "falling"
 # `note` says which of the detector's reasons applied.
 W_NO_READING = "no-reading"
 
+# ROI tracking lost an ROI where it matters to this flash (see `build`).
+# Only an analysis with Track ROIs on can carry it.
+W_TRACKING_LOST = "tracking-lost"
+# A reading is flagged when either ROI was lost on a frame from this many
+# before its Original frame to its Display frame: the detector compares a
+# frame with up to 6 before it (detect_v1.REFERENCE_MAX_FRAMES,
+# SOURCE_REFERENCE_FRAMES), so a loss that near is inside what it read.
+TRACKING_LOST_LEAD_FRAMES = 6
+
 
 @dataclass(frozen=True)
 class Point:
@@ -56,8 +65,11 @@ class Measurement:
     original: Point                # frame never None
     display: Point                 # frame None = no confident reading
     note: str = ""                 # detect_v1.NO_RESPONSE / AFTER_LOST_FRAME
-    # Warnings about the span between the two ends (dropped-frame).
+    # Warnings about the span between the two ends (dropped-frame,
+    # tracking-lost).
     span_warnings: tuple[str, ...] = ()
+    # What tracking-lost says about this flash, when it carries it.
+    tracking_note: str = ""
 
     @property
     def has_reading(self) -> bool:
@@ -91,10 +103,14 @@ class Measurement:
 
     def warning_details(self) -> dict[str, str]:
         """Text that is specific to this flash, by warning slug: for
-        `no-reading`, the detector's reason."""
-        if self.has_reading or not self.note:
-            return {}
-        return {W_NO_READING: self.note}
+        `no-reading`, the detector's reason; for `tracking-lost`, what was
+        lost and where."""
+        details: dict[str, str] = {}
+        if not self.has_reading and self.note:
+            details[W_NO_READING] = self.note
+        if self.tracking_note and W_TRACKING_LOST in self.span_warnings:
+            details[W_TRACKING_LOST] = self.tracking_note
+        return details
 
     def is_clean(self) -> bool:
         return not self.quality_warnings()
@@ -129,6 +145,12 @@ class Analysis:
 
 EMPTY = Analysis(detect_v1.VERSION, (), {}, ())
 
+# What tracking-lost says about a flash that has a reading.
+TRACKING_LOST_READING = (
+    "tracking lost an ROI just before or during this measurement; check it "
+    "against the video."
+)
+
 
 def _clamp(value: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, value))
@@ -142,6 +164,8 @@ def build(
     edits: Iterable[ManualEdit] = (),
     prev_detected: Mapping[tuple[str, str], Iterable[int]] | None = None,
     dropped_gaps: Iterable[int] = (),
+    lost_original: Iterable[int] = (),
+    lost_display: Iterable[int] = (),
 ) -> Analysis:
     """Turn the detector's flashes into measurements, with the user's edits
     and the dropped-frame flags applied.
@@ -162,9 +186,27 @@ def build(
     A deletion on a Display edit is not applied; this build never makes one.
 
     `dropped_gaps` are absolute frame indices (core.timing); a measurement
-    whose reported frames span one carries `dropped-frame`."""
+    whose reported frames span one carries `dropped-frame`.
+
+    `lost_original` and `lost_display` are the absolute frames on which ROI
+    tracking lost each ROI; both are empty when the ROIs were not tracked. A
+    flash carries `tracking-lost`, with a sentence saying why, when
+
+    - it has no reading and the detector's reason is that the change follows
+      a lost frame (detect_v1.AFTER_LOST_FRAME): the sentence is that reason;
+    - it has no reading for another reason and the Display ROI was lost on at
+      least one frame after it and before the source's next transition (the
+      end of the range for the last flash);
+    - it has a reading and either ROI was lost on a frame from
+      TRACKING_LOST_LEAD_FRAMES before its Original frame to its Display
+      frame, both as reported.
+
+    The flags change no frame and no latency, and the detector is not run
+    again: it has already left the lost frames out."""
     lo, hi = in_point, in_point + max(0, frame_count - 1)
     gaps = tuple(dropped_gaps)
+    lost_o = frozenset(int(f) for f in lost_original)
+    lost_d = frozenset(int(f) for f in lost_display)
     found = [
         (f.polarity, f.source + in_point,
          None if f.display is None else f.display + in_point, f.note)
@@ -197,17 +239,45 @@ def build(
             return Point(auto, auto), edit.deleted
         return Point(auto, _clamp(edit.first_frame, lo, hi), manual=True), edit.deleted
 
+    def tracking_lost(k: int, original: Point, shown: Point, note: str) -> str:
+        """What tracking-lost says about flash `k`, or "" when it does not
+        apply."""
+        if not lost_o and not lost_d:
+            return ""
+        if shown.frame is None:
+            if note == detect_v1.AFTER_LOST_FRAME:
+                return note
+            # The frames the detector searched for this flash's response.
+            source = found[k][1]
+            until = found[k + 1][1] - 1 if k + 1 < len(found) else hi
+            searched = until - source
+            unseen = sum(1 for f in range(source + 1, until + 1) if f in lost_d)
+            if unseen:
+                return (
+                    f"the Display ROI could not be followed on {unseen} of the "
+                    f"{searched} frames after this flash, so a response there "
+                    "would not be seen."
+                )
+            return ""
+        start = original.frame - TRACKING_LOST_LEAD_FRAMES
+        if any(f in lost_o or f in lost_d for f in range(start, shown.frame + 1)):
+            return TRACKING_LOST_READING
+        return ""
+
     measurements: list[Measurement] = []
-    for polarity, source, display, note in found:
+    for k, (polarity, source, display, note) in enumerate(found):
         original, deleted = point(ORIGINAL, polarity, source)
         if deleted:
             continue
         shown, _ = point(DISPLAY, polarity, display)
         spans = shown.frame is not None and bool(gaps) and spans_dropped_frame(
             original.frame, shown.frame, gaps)
+        lost_note = tracking_lost(k, original, shown, note)
         measurements.append(Measurement(
             polarity, original, shown, note,
-            (W_DROPPED_FRAME,) if spans else (),
+            ((W_DROPPED_FRAME,) if spans else ())
+            + ((W_TRACKING_LOST,) if lost_note else ()),
+            lost_note,
         ))
     return Analysis(detect_v1.VERSION, tuple(measurements), detected, tuple(bound))
 
@@ -220,12 +290,21 @@ UNREAD_SHARE = 0.5
 MIN_UNREAD_FLASHES = 2
 
 
-def detection_warnings(analysis: Analysis, polarities: Iterable[str]) -> list[str]:
+def detection_warnings(
+    analysis: Analysis, polarities: Iterable[str], *, source_lost: bool = False,
+) -> list[str]:
     """Clip-level warnings about what the detector found, as phrases for the
     message line (the counterpart of core.timing.clip_warnings). `polarities`
-    are the directions being reported."""
+    are the directions being reported.
+
+    `source_lost`: tracking lost the Original ROI on over half the frames.
+    Finding no transitions is then the tracking's doing, which the tracking
+    messages already say, and pointing at where the ROI was drawn would
+    mislead."""
     shown = [m for m in analysis.measurements if m.polarity in tuple(polarities)]
     if not any(analysis.detected.get((ORIGINAL, p)) for p in (RISING, FALLING)):
+        if source_lost:
+            return []
         return [
             "no transitions of the source were found; check that the Original "
             "ROI is on the light or screen that flashes"

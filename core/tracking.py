@@ -1,9 +1,10 @@
 """
 ROI tracking: follow a rectangle's target through a clip as the camera moves.
 
-Pure OpenCV and NumPy, no Qt. Nothing in the app calls this yet: the analysis
-still reads fixed rectangles. `scripts/reference_extract.py --track` is the one
-user so far.
+Pure OpenCV and NumPy, no Qt. Two users: the app's analysis when Track ROIs
+is ticked (core/extractor.py; off by default, and then nothing here runs) and
+`scripts/reference_extract.py --track`. Both go through `track_capture` and
+read the rectangle with `rect_on`.
 
 What it matches on
 ------------------
@@ -597,62 +598,266 @@ def track_rois(
     features_at: Callable[[int], np.ndarray | None],
     prep: FramePreparer,
     rois: Sequence[ROI],
-    anchor: int,
+    anchor: int | Sequence[int],
     first: int,
     last: int,
     config: TrackerConfig | None = None,
 ) -> list[RoiTrack]:
-    """Track each ROI over frames first..last, forward from `anchor` (the frame
-    the ROIs were drawn on) and then backward from it.
+    """Track each ROI over frames first..last, forward from its anchor (the
+    frame that ROI was drawn on) and then backward from it.
+
+    `anchor` is one frame for every ROI, or one frame per ROI.
 
     `features_at(i)` returns `prep(frame i)`, or None past the end of the file.
-    It is called for anchor, anchor+1, ..., last and then anchor-1, ..., first,
-    each exactly once. A sequential decoder serves the forward leg directly;
-    for the backward leg, buffer `prep.reduce(frame)` for the frames before the
-    anchor while decoding and return `prep.features(buffered)`.
+    It is called for min(anchors), ..., last ascending and then for
+    max(anchors) - 1, ..., first descending. With one anchor that is anchor,
+    anchor+1, ..., last and then anchor-1, ..., first, each exactly once; with
+    two, the frames between them are asked for in both legs. A sequential
+    decoder serves the ascending leg directly; `track_capture` shows one way
+    to serve the descending leg.
+
+    Each ROI's trackers are created on its own anchor frame and updated only
+    with the frames beyond it, so a track does not depend on what the other
+    ROIs' anchors are.
 
     The tracks end early if the file does. Each ROI is tracked on its own: the
     source and a display are different objects at different distances and do
     not move together in the picture."""
-    if not first <= anchor <= last:
+    anchors = [anchor] * len(rois) if isinstance(anchor, (int, np.integer)) else list(anchor)
+    if len(anchors) != len(rois):
+        raise ValueError("one anchor frame per ROI is needed")
+    if not all(first <= a <= last for a in anchors):
         raise ValueError("the anchor frame must be inside first..last")
-    anchor_feat = features_at(anchor)
-    if anchor_feat is None:
-        raise ValueError("the anchor frame could not be read")
-    forward = [RoiTracker(roi, prep, anchor_feat, config) for roi in rois]
-    backward = [RoiTracker(roi, prep, anchor_feat, config) for roi in rois]
+    if not rois:
+        return []
+    forward: list[RoiTracker | None] = [None] * len(rois)
+    backward: list[RoiTracker | None] = [None] * len(rois)
 
     fwd_points: list[list[TrackPoint]] = [[] for _ in rois]
-    for i in range(anchor + 1, last + 1):
+    for i in range(min(anchors), last + 1):
         feat = features_at(i)
         if feat is None:
             break
-        for points, tracker in zip(fwd_points, forward):
-            points.append(tracker.update(feat))
+        for k, roi in enumerate(rois):
+            if i == anchors[k]:
+                forward[k] = RoiTracker(roi, prep, feat, config)
+                backward[k] = RoiTracker(roi, prep, feat, config)
+            elif i > anchors[k]:
+                fwd_points[k].append(forward[k].update(feat))
+    if any(tracker is None for tracker in forward):
+        raise ValueError("the anchor frame could not be read")
     back_points: list[list[TrackPoint]] = [[] for _ in rois]
-    for i in range(anchor - 1, first - 1, -1):
+    for i in range(max(anchors) - 1, first - 1, -1):
         feat = features_at(i)
         if feat is None:
             break
-        for points, tracker in zip(back_points, backward):
-            points.append(tracker.update(feat))
+        for k in range(len(rois)):
+            if i < anchors[k]:
+                back_points[k].append(backward[k].update(feat))
 
     tracks = []
-    for roi, tracker, fwd, back in zip(rois, forward, fwd_points, back_points):
+    for roi, at, tracker, fwd, back in zip(rois, anchors, forward, fwd_points, back_points):
         fwd = _flag_coasts_before_loss(fwd)
         back = _flag_coasts_before_loss(back)
         start = TrackPoint(0.0, 0.0, 1.0 if tracker.textured else 0.0, not tracker.textured)
         points = back[::-1] + [start] + fwd
         tracks.append(RoiTrack(
             roi=roi,
-            first_frame=anchor - len(back),
-            anchor=anchor,
+            first_frame=at - len(back),
+            anchor=at,
             dx=np.array([p.dx for p in points], np.float32),
             dy=np.array([p.dy for p in points], np.float32),
             confidence=np.array([p.confidence for p in points], np.float32),
             lost=np.array([p.lost for p in points], bool),
         ))
     return tracks
+
+
+class _Stopped(Exception):
+    """Raised inside `track_capture` when `should_stop` says to give up."""
+
+
+def track_capture(
+    cap: cv2.VideoCapture,
+    rois: Sequence[ROI],
+    anchors: int | Sequence[int],
+    first: int,
+    last: int,
+    *,
+    config: TrackerConfig | None = None,
+    block: int = 256,
+    should_stop: Callable[[], bool] | None = None,
+    on_frame: Callable[[], None] | None = None,
+) -> list[RoiTrack] | None:
+    """Track each ROI over frames first..last of an open video, each from its
+    own anchor frame. Returns None when `should_stop()` became true.
+
+    The capture is positioned once at min(anchors) (not at all when that is
+    frame 0) and read sequentially to `last`: the ascending leg. The frames
+    before max(anchors) are then read again in blocks of `block` frames, each
+    block being one seek and a sequential read, kept as reduced grey frames
+    only and handed over newest first: the descending leg. No more than one
+    block is held at a time.
+
+    The matching size comes from the first frame decoded, not from the
+    container's metadata, which can disagree with it.
+
+    `should_stop` is asked and `on_frame` called once per frame decoded:
+    (last - min(anchors) + 1) + (max(anchors) - first) times when the file
+    holds every frame.
+
+    Seeking is by frame number and has the caveat core/video_io.py describes:
+    on long-GOP codecs it can land a few frames off."""
+    each = [anchors] * len(rois) if isinstance(anchors, (int, np.integer)) else list(anchors)
+    if not rois:
+        return []
+    lo = min(each)
+
+    def read() -> np.ndarray | None:
+        if should_stop is not None and should_stop():
+            raise _Stopped
+        ok, frame = cap.read()
+        if not ok:
+            return None
+        if on_frame is not None:
+            on_frame()
+        return frame
+
+    if lo > 0:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, lo)
+    try:
+        opening = read()
+    except _Stopped:
+        return None
+    if opening is None:
+        raise ValueError("the anchor frame could not be read")
+    prep = FramePreparer(opening.shape[1], opening.shape[0])
+    # The next frame a sequential read gives in the ascending leg, and the
+    # one frame decoded ahead of it.
+    state = {"next": lo, "held": opening}
+    buffered: dict[int, np.ndarray] = {}
+
+    def features_at(index: int) -> np.ndarray | None:
+        if index >= state["next"]:
+            frame = None
+            while state["next"] <= index:
+                frame, state["held"] = state["held"], None
+                if frame is None:
+                    frame = read()
+                if frame is None:
+                    return None
+                state["next"] += 1
+            return prep(frame)
+        if index not in buffered:
+            buffered.clear()
+            start = max(first, index - block + 1)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, start)
+            for i in range(start, index + 1):
+                frame = read()
+                if frame is None:
+                    break
+                buffered[i] = prep.reduce(frame)
+        reduced = buffered.pop(index, None)
+        return None if reduced is None else prep.features(reduced)
+
+    try:
+        return track_rois(features_at, prep, rois, each, first, last, config)
+    except _Stopped:
+        return None
+
+
+def rect_on(track: RoiTrack, frame: int, frame_w: int, frame_h: int) -> ROI:
+    """The rectangle a tracked ROI is read from on an absolute frame: where
+    the track puts it, kept on the picture. The one expression the app's
+    extraction (core/extractor.py), its live read-out and the reference
+    library's extraction (scripts/reference_extract.py) all use."""
+    return track.rect(frame).clipped(frame_w, frame_h)
+
+
+# A step between two consecutive located frames larger than this is reported
+# for the clip (`clip_messages`). It is the frame-to-frame search radius at
+# 1920 x 1080 (12 reduced pixels, 3 picture pixels each): a larger step came
+# from a whole-frame search, which is where a track lands on the wrong object.
+JUMP_PX = 36.0
+
+
+def untextured(track: RoiTrack) -> bool:
+    """Whether the ROI had nothing around it to follow on its drawing frame.
+    Such a track is lost on every frame."""
+    at = track.anchor - track.first_frame
+    return bool(track.lost[at]) and float(track.confidence[at]) == 0.0
+
+
+def lost_frames(track: RoiTrack, first: int, last: int) -> list[int]:
+    """The absolute frames within first..last on which the track is lost."""
+    lo = max(first, track.first_frame)
+    hi = min(last, track.first_frame + len(track) - 1)
+    if hi < lo:
+        return []
+    flags = track.lost[lo - track.first_frame : hi - track.first_frame + 1]
+    return [int(lo + i) for i in np.flatnonzero(flags)]
+
+
+def clip_messages(
+    named: Sequence[tuple[str, RoiTrack]], first: int, last: int,
+    frame_w: int, frame_h: int,
+) -> tuple[list[str], str]:
+    """What tracking did over the analysed frames first..last, for the
+    message line: (warnings, information sentence). `named` pairs each track
+    with what the user calls its ROI ("Original", "Display").
+
+    Warnings, per ROI:
+    - nothing to follow on the drawing frame (every frame is then lost);
+    - otherwise, how many frames were lost, the first of them, and how many
+      of them had the rectangle partly outside the picture (the other cause
+      of a loss is that the surround could not be matched);
+    - the largest step between two consecutive located frames, when over
+      JUMP_PX.
+
+    The information sentence says how far each rectangle moved from where it
+    was drawn, over the frames it was located on."""
+    warnings: list[str] = []
+    moved: list[str] = []
+    for name, track in named:
+        lo = max(first, track.first_frame)
+        hi = min(last, track.first_frame + len(track) - 1)
+        rows = slice(lo - track.first_frame, hi - track.first_frame + 1)
+        dx = track.dx[rows].astype(np.float64)
+        dy = track.dy[rows].astype(np.float64)
+        lost = track.lost[rows]
+        frames = len(lost)
+        located = ~lost
+        reach = float(np.hypot(dx[located], dy[located]).max()) if located.any() else 0.0
+        moved.append(f"{name} {'moved ' if not moved else ''}up to {round(reach)} px")
+        if untextured(track):
+            warnings.append(
+                f"the {name} ROI could not be tracked: nothing around it to "
+                f"follow on frame {track.anchor} (dark or plain surround). Draw "
+                "it on a frame where its surroundings are visible, or turn "
+                "Track ROIs off"
+            )
+            continue
+        if lost.any():
+            x = track.roi.x + dx
+            y = track.roi.y + dy
+            outside = (x < 0) | (y < 0) | (x + track.roi.width > frame_w) | (
+                y + track.roi.height > frame_h)
+            warnings.append(
+                f"tracking lost the {name} ROI on {int(lost.sum())} of {frames} "
+                f"frames (first at frame {lo + int(np.argmax(lost))}; "
+                f"{int((lost & outside).sum())} with the ROI partly outside the "
+                "picture)"
+            )
+        if frames > 1:
+            steps = np.hypot(np.diff(dx), np.diff(dy))
+            steps[lost[1:] | lost[:-1]] = 0.0
+            biggest = int(np.argmax(steps))
+            if steps[biggest] > JUMP_PX:
+                warnings.append(
+                    f"the {name} ROI jumped {round(float(steps[biggest]))} px at "
+                    f"frame {lo + biggest + 1}; check the box on the video"
+                )
+    return warnings, f"Tracked: {', '.join(moved)}." if moved else ""
 
 
 def _flag_coasts_before_loss(points: list[TrackPoint]) -> list[TrackPoint]:
