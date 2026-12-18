@@ -1215,13 +1215,15 @@ class TestQualityBanner:
         assert tip.splitlines()[1] == "not-a-known-slug"
 
     def test_every_warning_slug_has_human_text(self):
-        """A slug with no entry falls through to the UI raw. These three are
+        """A slug with no entry falls through to the UI raw. These four are
         every slug a Measurement can carry; `tracking-lost` only with Track
-        ROIs on."""
-        from core.analysis import W_TRACKING_LOST
+        ROIs on, `placed-by-hand` only once the user has placed a Display
+        point."""
+        from core.analysis import W_PLACED, W_TRACKING_LOST
         from core.timing import W_DROPPED_FRAME
 
-        assert set(WARNING_TEXT) == {W_NO_READING, W_DROPPED_FRAME, W_TRACKING_LOST}
+        assert set(WARNING_TEXT) == {
+            W_NO_READING, W_PLACED, W_DROPPED_FRAME, W_TRACKING_LOST}
 
 
 class TestNoReadingRows:
@@ -3272,3 +3274,644 @@ class TestTrackingSettings:
         assert not window.track_checkbox.isChecked()
         assert window.frame_view.get_roi("original") == ROI(2, 2, 28, 44)
         assert window.frame_view.roi_frame("original") is None
+
+
+# ------------------------------------------------ placing a Display point
+#
+# A flash the detector gave no reading for can be given a Display point by
+# hand: select the flash, put the playhead on the frame, press P or the Place
+# Display point button.
+#
+# _no_reading_arrays: rising 5 -> 7 and falling 10 -> 12 are read; rising 15
+# and falling 20 have no reading. The traces are 25 frames long (0 to 24), so
+# rising 15 can take a point on 16 to 19 and falling 20 on 21 to 24.
+
+from core.analysis import W_PLACED  # noqa: E402
+from core.detect_v1 import NO_RESPONSE  # noqa: E402
+from core.manual import EditTarget  # noqa: E402
+from ui.edit_controller import (DISPLAY_DELETE_MESSAGE,  # noqa: E402
+                                NOTHING_TO_PLACE_MESSAGE)
+
+PLACED_15_AT_18 = ManualEdit(
+    "display", "rising", 15, first_frame=18, full_frame=18, placed=True)
+ORIGINAL_15 = EditTarget("original", "rising", 15, "first")
+PLACED_15 = EditTarget("display", "rising", 15, "first", placed=True)
+
+
+def unread(win, arrays=None):
+    """_no_reading_arrays (or `arrays`) delivered as a finished analysis with
+    Direction on Both."""
+    win._pending_results_polarity = "both"
+    finish(win, *(arrays or _no_reading_arrays()), 0)
+    return win
+
+
+def place_at(win, qtbot, flash_frame, frame):
+    """What the user does: click the flash's row, move the playhead, press P."""
+    win._goto_results_frame(flash_frame)
+    win.show_frame(frame)
+    qtbot.keyClick(win, Qt.Key.Key_P)
+
+
+def rising_frames(win):
+    return [(p.orig_first_frame(), p.disp_first_frame())
+            for p in win.brightness_graph.get_pairs_for("rising")]
+
+
+class TestPlaceDisplayPointButton:
+    def test_it_sits_beside_set_to_playhead_and_says_what_it_does(self, window):
+        panel = window.edit_panel
+        buttons = list(panel._all_buttons())
+        assert buttons.index(panel.place_btn) == buttons.index(panel.set_btn) + 1
+        layout = panel.set_btn.parentWidget().layout().itemAt(2).layout()
+        assert layout.indexOf(panel.place_btn) == layout.indexOf(panel.set_btn) + 1
+        assert panel.place_btn.text() == "Place Display point"
+        assert panel.place_btn.toolTip() == (
+            "Place this flash's Display point at the current frame (P)")
+
+    def test_it_is_enabled_only_for_a_selected_flash_with_no_reading(self, loaded, qtbot):
+        unread(loaded)
+        button = loaded.edit_panel.place_btn
+        graph = loaded.brightness_graph
+        assert not button.isEnabled()                 # nothing selected
+        graph.select_frame(5)                         # Original, flash has a reading
+        assert not button.isEnabled()
+        graph.select_frame(7)                         # a Display marker
+        assert not button.isEnabled()
+        graph.select_frame(15)                        # Original, no reading
+        assert graph.selection() == ORIGINAL_15
+        assert button.isEnabled()
+        graph.select_frame(20)                        # the falling one
+        assert button.isEnabled()
+        graph.clear_selection()
+        assert not button.isEnabled()
+
+    def test_it_is_disabled_once_the_point_is_placed_and_back_after_reset(self, loaded, qtbot):
+        unread(loaded)
+        place_at(loaded, qtbot, 15, 18)
+        assert not loaded.edit_panel.place_btn.isEnabled()
+        loaded._reset_selected()
+        assert loaded.edit_panel.place_btn.isEnabled()
+
+    def test_it_is_disabled_for_a_deleted_flash(self, loaded, qtbot):
+        unread(loaded)
+        loaded.brightness_graph.select_frame(15)
+        qtbot.keyClick(loaded, Qt.Key.Key_Delete)
+        assert loaded.brightness_graph.selection() == ORIGINAL_15
+        assert not loaded.edit_panel.place_btn.isEnabled()
+
+    def test_clicking_it_places_the_point_at_the_playhead(self, loaded, qtbot):
+        unread(loaded)
+        loaded._goto_results_frame(15)
+        loaded.show_frame(17)
+        qtbot.mouseClick(loaded.edit_panel.place_btn, Qt.MouseButton.LeftButton)
+        assert rising_frames(loaded) == [(5, 7), (15, 17)]
+        assert loaded.focusWidget() is None
+
+
+class TestPlaceDisplayPoint:
+    def test_p_places_it_and_the_flash_becomes_a_reading(self, loaded, qtbot):
+        unread(loaded)
+        fps = loaded.reader.fps_effective
+        assert _row(loaded._rise_results_model, 1)["First (ms)"] == "no reading"
+        place_at(loaded, qtbot, 15, 18)
+
+        assert loaded._manual_edits == [PLACED_15_AT_18]
+        assert rising_frames(loaded) == [(5, 7), (15, 18)]
+        row = _row(loaded._rise_results_model, 1)
+        assert row[COL_ORIG_FIRST] == "15" and row[COL_DISP_FIRST] == "18"
+        assert row["First (ms)"] == f"{3 / fps * 1000:.1f}"
+        assert row["✎"] == "✎" and row["⚠"] == "⚠"
+        assert loaded._rise_results_model.item(1, loaded._exclude_col).isCheckable()
+        # It joins the statistics: the mean of 2 and 3 frames.
+        assert loaded._rise_summary_model.item(0, 1).text() == f"{2.5 / fps * 1000:.1f} ms"
+        assert loaded.pairs_label.text() == "3 pairs  |  1 no confident reading"
+        assert "Placed the Display dark→light point at frame 18" in loaded.message_label.text()
+
+    def test_the_placed_marker_is_selected_and_the_playhead_stays(self, loaded, qtbot):
+        unread(loaded)
+        place_at(loaded, qtbot, 15, 18)
+        assert loaded.brightness_graph.selection() == PLACED_15
+        assert loaded.timeline.current_frame == 18
+        panel = loaded.edit_panel
+        assert panel.title_label.text().startswith("Display · dark→light")
+        assert panel.first_label.text() == "▸ first-light  18  (placed by hand)"
+        assert panel.reset_btn.isEnabled() and panel.nudge_fwd_btn.isEnabled()
+        assert panel.count_label.text() == "1 manual edit"
+
+    def test_the_falling_flash_takes_one_up_to_the_end_of_the_range(self, loaded, qtbot):
+        unread(loaded)
+        place_at(loaded, qtbot, 20, 24)
+        assert loaded._manual_edits == [ManualEdit(
+            "display", "falling", 20, first_frame=24, full_frame=24, placed=True)]
+        row = _row(loaded._fall_results_model, 1)
+        assert (row[COL_ORIG_FIRST], row[COL_DISP_FIRST]) == ("20", "24")
+        assert "Placed the Display light→dark point at frame 24" in loaded.message_label.text()
+
+    def test_selecting_the_flash_by_its_original_marker_works_too(self, loaded, qtbot):
+        unread(loaded)
+        loaded.brightness_graph.select_frame(15)
+        loaded.show_frame(16)
+        qtbot.keyClick(loaded, Qt.Key.Key_P)
+        assert rising_frames(loaded) == [(5, 7), (15, 16)]
+
+    @pytest.mark.parametrize("frame, reason", [
+        (15, "has to be after its flash's Original frame (15); frame 15 is not"),
+        (12, "has to be after its flash's Original frame (15); frame 12 is not"),
+        (20, "has to be before the source's next transition (frame 20); frame 20 is not"),
+        (23, "has to be before the source's next transition (frame 20); frame 23 is not"),
+    ])
+    def test_outside_the_limits_nothing_is_placed_and_the_message_says_why(
+            self, loaded, qtbot, frame, reason):
+        unread(loaded)
+        place_at(loaded, qtbot, 15, frame)
+        assert loaded._manual_edits == []
+        assert rising_frames(loaded) == [(5, 7), (15, None)]
+        assert reason in loaded.message_label.text()
+        assert loaded.brightness_graph.selection() == ORIGINAL_15
+
+    def test_the_last_flash_is_limited_by_the_end_of_the_analysed_range(self, loaded, qtbot):
+        unread(loaded)
+        place_at(loaded, qtbot, 20, 25)
+        assert loaded._manual_edits == []
+        assert ("has to be inside the analysed range, which ends at frame 24; "
+                "frame 25 is not") in loaded.message_label.text()
+
+    def test_the_limit_follows_a_moved_original_marker(self, loaded, qtbot):
+        """After the flash's Original frame as reported."""
+        unread(loaded)
+        loaded.brightness_graph.select_frame(15)
+        qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)      # Original 15 -> 16
+        loaded.show_frame(16)
+        qtbot.keyClick(loaded, Qt.Key.Key_P)
+        assert "Original frame (16)" in loaded.message_label.text()
+        assert len(loaded._manual_edits) == 1
+        loaded.show_frame(17)
+        qtbot.keyClick(loaded, Qt.Key.Key_P)
+        assert rising_frames(loaded) == [(5, 7), (16, 17)]
+
+    def test_p_with_nothing_selected_only_says_so(self, loaded, qtbot):
+        unread(loaded)
+        loaded.show_frame(18)
+        qtbot.keyClick(loaded, Qt.Key.Key_P)
+        assert loaded._manual_edits == []
+        assert NOTHING_TO_PLACE_MESSAGE in loaded.message_label.text()
+
+    @pytest.mark.parametrize("marker", [5, 7])
+    def test_p_on_a_flash_that_has_a_reading_only_says_so(self, loaded, qtbot, marker):
+        unread(loaded)
+        loaded.brightness_graph.select_frame(marker)
+        loaded.show_frame(8)
+        qtbot.keyClick(loaded, Qt.Key.Key_P)
+        assert loaded._manual_edits == []
+        assert rising_frames(loaded) == [(5, 7), (15, None)]
+        assert NOTHING_TO_PLACE_MESSAGE in loaded.message_label.text()
+
+    def test_p_before_any_analysis_does_nothing_harmful(self, loaded, qtbot):
+        qtbot.keyClick(loaded, Qt.Key.Key_P)
+        assert loaded._manual_edits == []
+
+    def test_shift_p_and_ctrl_p_do_nothing(self, loaded, qtbot):
+        unread(loaded)
+        loaded._goto_results_frame(15)
+        loaded.show_frame(18)
+        qtbot.keyClick(loaded, Qt.Key.Key_P, SHIFT)
+        qtbot.keyClick(loaded, Qt.Key.Key_P, Qt.KeyboardModifier.ControlModifier)
+        assert loaded._manual_edits == []
+
+    def test_a_focused_spinbox_keeps_the_key(self, loaded, qtbot):
+        unread(loaded)
+        loaded._goto_results_frame(15)
+        loaded.show_frame(18)
+        loaded.fps_spin.setFocus()
+        qtbot.keyClick(loaded.fps_spin, Qt.Key.Key_P)
+        assert loaded._manual_edits == []
+
+    def test_it_works_with_the_direction_filter_on_one_polarity(self, loaded, qtbot):
+        """The next transition is the source's, of either polarity, whatever
+        the Direction filter shows."""
+        unread(loaded)
+        loaded.brightness_graph.set_polarity("rising")
+        loaded.brightness_graph.select_frame(15)
+        loaded.show_frame(21)
+        qtbot.keyClick(loaded, Qt.Key.Key_P)
+        assert loaded._manual_edits == []
+        assert "next transition (frame 20)" in loaded.message_label.text()
+        loaded.show_frame(19)
+        qtbot.keyClick(loaded, Qt.Key.Key_P)
+        assert rising_frames(loaded) == [(5, 7), (15, 19)]
+
+
+class TestMovingAPlacedPoint:
+    def test_the_nudge_keys_move_it_within_the_limits(self, loaded, qtbot):
+        unread(loaded)
+        place_at(loaded, qtbot, 15, 18)
+        qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)
+        assert rising_frames(loaded)[1] == (15, 19)
+        assert loaded.timeline.current_frame == 19
+        assert "Display dark→light first-light 18 → 19" in loaded.message_label.text()
+        # Frame 20 is the source's next transition.
+        qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)
+        assert rising_frames(loaded)[1] == (15, 19)
+        assert "next transition (frame 20); frame 20 is not" in loaded.message_label.text()
+        for _ in range(3):
+            qtbot.keyClick(loaded, Qt.Key.Key_Left, SHIFT)
+        assert rising_frames(loaded)[1] == (15, 16)
+        qtbot.keyClick(loaded, Qt.Key.Key_Left, SHIFT)
+        assert rising_frames(loaded)[1] == (15, 16)
+        assert "Original frame (15); frame 15 is not" in loaded.message_label.text()
+        assert loaded._manual_edits == [ManualEdit(
+            "display", "rising", 15, first_frame=16, full_frame=16, placed=True)]
+        assert loaded.brightness_graph.selection() == PLACED_15
+
+    def test_the_panel_buttons_move_it_too(self, loaded, qtbot):
+        unread(loaded)
+        place_at(loaded, qtbot, 15, 17)
+        loaded.edit_panel.nudge_fwd_btn.click()
+        assert rising_frames(loaded)[1] == (15, 18)
+        loaded.edit_panel.nudge_back_btn.click()
+        assert rising_frames(loaded)[1] == (15, 17)
+
+    def test_m_moves_it_to_the_playhead_within_the_limits(self, loaded, qtbot):
+        unread(loaded)
+        place_at(loaded, qtbot, 15, 18)
+        loaded.show_frame(16)
+        qtbot.keyClick(loaded, Qt.Key.Key_M)
+        assert rising_frames(loaded)[1] == (15, 16)
+        loaded.show_frame(22)
+        qtbot.keyClick(loaded, Qt.Key.Key_M)
+        assert rising_frames(loaded)[1] == (15, 16)
+        assert "next transition (frame 20); frame 22 is not" in loaded.message_label.text()
+        loaded.show_frame(19)
+        loaded.edit_panel.set_btn.click()
+        assert rising_frames(loaded)[1] == (15, 19)
+
+    def test_placing_and_nudging_keep_the_exclude_ticks(self, loaded, qtbot):
+        unread(loaded)
+        model = loaded._rise_results_model
+        model.item(0, loaded._exclude_col).setCheckState(Qt.CheckState.Checked)
+        loaded._fall_results_model.item(0, loaded._exclude_col).setCheckState(
+            Qt.CheckState.Checked)
+        place_at(loaded, qtbot, 15, 17)
+        assert loaded._rise_excluded == {0} and loaded._fall_excluded == {0}
+        # The placed row is excluded like any pair, and a nudge keeps that.
+        loaded._rise_results_model.item(1, loaded._exclude_col).setCheckState(
+            Qt.CheckState.Checked)
+        assert loaded._rise_excluded == {0, 1}
+        assert [loaded._rise_summary_model.item(0, c).text() for c in range(1, 5)] == ["--.- ms"] * 4
+        qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)
+        assert rising_frames(loaded)[1] == (15, 18)
+        assert loaded._rise_excluded == {0, 1} and loaded._fall_excluded == {0}
+        item = loaded._rise_results_model.item(1, loaded._exclude_col)
+        assert item.checkState() == Qt.CheckState.Checked
+
+    def test_delete_on_it_deletes_nothing(self, loaded, qtbot):
+        unread(loaded)
+        place_at(loaded, qtbot, 15, 18)
+        qtbot.keyClick(loaded, Qt.Key.Key_Delete)
+        assert DISPLAY_DELETE_MESSAGE in loaded.message_label.text()
+        assert loaded._manual_edits == [PLACED_15_AT_18]
+        assert rising_frames(loaded) == [(5, 7), (15, 18)]
+        assert loaded.edit_panel.delete_btn.text() == "Delete"
+
+
+class TestResettingAPlacedPoint:
+    def test_reset_removes_it_and_the_flash_has_no_reading_again(self, loaded, qtbot):
+        unread(loaded)
+        place_at(loaded, qtbot, 15, 18)
+        loaded.edit_panel.reset_btn.click()
+        assert loaded._manual_edits == []
+        assert rising_frames(loaded) == [(5, 7), (15, None)]
+        row = _row(loaded._rise_results_model, 1)
+        assert row[COL_DISP_FIRST] == "—" and row["First (ms)"] == "no reading"
+        assert row["✎"] == ""
+        assert not loaded._rise_results_model.item(1, loaded._exclude_col).isCheckable()
+        assert "Removed the placed Display point" in loaded.message_label.text()
+        # The flash stays selected, by its Original marker, and the playhead
+        # stays where the user was looking.
+        assert loaded.brightness_graph.selection() == ORIGINAL_15
+        assert loaded.timeline.current_frame == 18
+        assert list(loaded.brightness_graph._sc_unmatched_rise.data["x"]) == [15.0]
+
+    def test_it_can_be_placed_again_straight_away(self, loaded, qtbot):
+        unread(loaded)
+        place_at(loaded, qtbot, 15, 18)
+        loaded._reset_selected()
+        loaded.show_frame(17)
+        qtbot.keyClick(loaded, Qt.Key.Key_P)
+        assert rising_frames(loaded) == [(5, 7), (15, 17)]
+
+    def test_reset_drops_its_exclude_tick_and_keeps_the_others(self, loaded, qtbot):
+        unread(loaded)
+        place_at(loaded, qtbot, 15, 18)
+        for row in (0, 1):
+            loaded._rise_results_model.item(row, loaded._exclude_col).setCheckState(
+                Qt.CheckState.Checked)
+        loaded._reset_selected()
+        assert loaded._rise_excluded == {0}
+        loaded.show_frame(18)
+        qtbot.keyClick(loaded, Qt.Key.Key_P)
+        assert loaded._rise_excluded == {0}
+        item = loaded._rise_results_model.item(1, loaded._exclude_col)
+        assert item.checkState() == Qt.CheckState.Unchecked
+
+    def test_reset_all_removes_it(self, loaded, qtbot):
+        unread(loaded)
+        place_at(loaded, qtbot, 15, 18)
+        place_at(loaded, qtbot, 20, 22)
+        assert len(loaded._manual_edits) == 2
+        loaded._reset_all_edits()
+        assert loaded._manual_edits == []
+        assert rising_frames(loaded) == [(5, 7), (15, None)]
+        assert loaded.brightness_graph.get_reading_counts() == (2, 2)
+        assert loaded.brightness_graph.selection() is None
+
+    def test_nothing_else_is_disturbed(self, loaded, qtbot):
+        """Placing, moving and removing a point leaves the other edits, the
+        other measurements and the ROI undo as they were."""
+        unread(loaded)
+        graph = loaded.brightness_graph
+        graph.select_frame(7)
+        qtbot.keyClick(loaded, Qt.Key.Key_Left, SHIFT)       # Display 7 -> 6
+        graph.select_frame(10)
+        qtbot.keyClick(loaded, Qt.Key.Key_Delete)            # falling 10 deleted
+        others = list(loaded._manual_edits)
+        assert len(others) == 2
+        measurements = list(graph.analysis().measurements)
+        roi_undo = loaded.frame_view._undo
+        assert roi_undo is not None
+
+        place_at(loaded, qtbot, 15, 18)
+        assert loaded._manual_edits == others + [PLACED_15_AT_18]
+        assert [m for m in graph.analysis().measurements if m.original.frame != 15] == [
+            m for m in measurements if m.original.frame != 15]
+        qtbot.keyClick(loaded, Qt.Key.Key_Left, SHIFT)
+        loaded._reset_selected()
+
+        assert loaded._manual_edits == others
+        assert list(graph.analysis().measurements) == measurements
+        assert loaded.frame_view._undo is roi_undo
+        assert loaded.frame_view.get_roi("original") == ROI_ORIG
+
+    def test_placing_moving_and_resetting_never_detect_again(self, loaded, qtbot, monkeypatch):
+        import ui.brightness_graph as module
+
+        unread(loaded)
+        calls = []
+        monkeypatch.setattr(module, "detect", lambda *a: calls.append(a) or [])
+        place_at(loaded, qtbot, 15, 18)
+        qtbot.keyClick(loaded, Qt.Key.Key_Left, SHIFT)
+        loaded.show_frame(19)
+        qtbot.keyClick(loaded, Qt.Key.Key_M)
+        loaded._reset_selected()
+        place_at(loaded, qtbot, 20, 22)
+        loaded._reset_all_edits()
+        assert calls == []
+        assert loaded._extractor is None
+
+
+class TestPlacedPointWarning:
+    def test_the_row_says_it_was_placed_by_hand(self, loaded, qtbot):
+        unread(loaded)
+        place_at(loaded, qtbot, 15, 18)
+        tip = loaded._rise_results_model.item(1, loaded._warn_col).toolTip()
+        assert tip.startswith("Placed by hand — ")
+        assert "Display point placed by hand; the detector gave no reading" in tip
+        assert WARNING_TEXT[W_PLACED][1] in tip
+        assert WARNING_TEXT[W_NO_READING][0] not in tip
+        manual_tip = loaded._rise_results_model.item(1, loaded._manual_col).toolTip()
+        assert manual_tip.startswith("Placed by hand: display.")
+
+    def test_the_banner_counts_it_as_a_flagged_pair(self, loaded, qtbot):
+        unread(loaded)
+        place_at(loaded, qtbot, 15, 18)
+        assert loaded.quality_label.text() == (
+            "⚠ 1 of 3 pairs flagged: placed by hand. "
+            "1 of 4 flashes have no confident reading and are left out of "
+            "the statistics.")
+        loaded._reset_selected()
+        assert loaded.quality_label.text().startswith("2 of 4 flashes have no")
+
+    def test_exclude_flagged_ticks_it(self, loaded, qtbot):
+        unread(loaded)
+        assert not loaded.rise_exclude_flagged_btn.isEnabled()
+        place_at(loaded, qtbot, 15, 18)
+        assert loaded.rise_exclude_flagged_btn.isEnabled()
+        loaded.rise_exclude_flagged_btn.click()
+        assert loaded._rise_excluded == {1}
+        assert not loaded.rise_exclude_flagged_btn.isEnabled()
+
+
+class TestPlacedPointInTheCsv:
+    @staticmethod
+    def export(win, tmp_path, monkeypatch, name="export.csv") -> bytes:
+        out_path = tmp_path / name
+        monkeypatch.setattr(
+            "ui.main_window.QFileDialog.getSaveFileName", lambda *a, **k: (str(out_path), ""))
+        win._on_export_csv()
+        return out_path.read_bytes()
+
+    def test_the_row_is_filled_and_carries_placed_by_hand(self, loaded, qtbot, tmp_path, monkeypatch):
+        unread(loaded)
+        before = self.export(loaded, tmp_path, monkeypatch).decode("utf-8").splitlines()
+        place_at(loaded, qtbot, 15, 18)
+        after = self.export(loaded, tmp_path, monkeypatch).decode("utf-8").splitlines()
+        fps = loaded.reader.fps_effective
+        assert before[3] == "3,15,,Dark→Light,,,no-reading,N,v1"
+        assert after[3] == f"3,15,18,Dark→Light,3.0,{round(3 / fps * 1000, 2)},placed-by-hand,N,v1"
+        assert after[:3] + after[4:] == before[:3] + before[4:]
+        assert "Exported 3 pairs and 1 flash with no reading" in loaded.message_label.text()
+
+    def test_its_exclusion_is_exported(self, loaded, qtbot, tmp_path, monkeypatch):
+        unread(loaded)
+        place_at(loaded, qtbot, 15, 18)
+        loaded._rise_results_model.item(1, loaded._exclude_col).setCheckState(
+            Qt.CheckState.Checked)
+        lines = self.export(loaded, tmp_path, monkeypatch).decode("utf-8").splitlines()
+        assert lines[3].endswith(",placed-by-hand,Y,v1")
+
+    def test_with_no_placed_point_the_file_is_byte_identical(
+            self, loaded, qtbot, tmp_path, monkeypatch):
+        """Before any point is placed, and again after one was placed and
+        removed, the export is the same bytes."""
+        unread(loaded)
+        before = self.export(loaded, tmp_path, monkeypatch, "before.csv")
+        assert before == (
+            "#,Original 1st Pixel,Display 1st Pixel,Direction,"
+            "First (frames),First (ms),Warnings,Excluded,Detector\n"
+            "1,5,7,Dark→Light,2.0,66.67,,N,v1\n"
+            "2,10,12,Light→Dark,2.0,66.67,,N,v1\n"
+            "3,15,,Dark→Light,,,no-reading,N,v1\n"
+            "4,20,,Light→Dark,,,no-reading,N,v1\n"
+        ).encode("utf-8")
+        place_at(loaded, qtbot, 15, 18)
+        assert self.export(loaded, tmp_path, monkeypatch, "placed.csv") != before
+        loaded._reset_selected()
+        assert self.export(loaded, tmp_path, monkeypatch, "after.csv") == before
+
+
+class TestPlacedPointInTheSidecar:
+    def test_it_is_written_with_the_other_edits_in_a_version_2_file(self, loaded, qtbot):
+        unread(loaded)
+        loaded.brightness_graph.select_frame(7)
+        qtbot.keyClick(loaded, Qt.Key.Key_Left, SHIFT)
+        place_at(loaded, qtbot, 15, 18)
+        loaded._save_sidecar()
+        path = sidecar_path_for(loaded.reader.metadata.path)
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        assert raw["version"] == SIDECAR_VERSION == 2
+        assert raw["manual_edits"] == [
+            {"roi": "display", "polarity": "rising", "anchor_frame": 7,
+             "first_frame": 6, "full_frame": 6, "deleted": False},
+            {"roi": "display", "polarity": "rising", "anchor_frame": 15,
+             "first_frame": 18, "full_frame": 18, "deleted": False, "placed": True},
+        ]
+        assert load_session(loaded.reader.metadata.path).manual_edits == loaded._manual_edits
+
+    def test_placing_schedules_a_save(self, loaded, qtbot):
+        unread(loaded)
+        loaded._flush_sidecar()
+        assert not _pending(loaded)
+        place_at(loaded, qtbot, 15, 18)
+        assert _pending(loaded)
+
+    def test_reopening_restores_it_and_the_next_analysis_shows_it(
+            self, loaded, qtbot, synth_video):
+        unread(loaded)
+        place_at(loaded, qtbot, 15, 18)
+        loaded._save_sidecar()
+
+        loaded.open_file(synth_video)
+        assert loaded._manual_edits == [PLACED_15_AT_18]
+        assert loaded.brightness_graph.get_pairs() == []
+        assert "(1 manual edits)" in loaded.message_label.text()
+        unread(loaded)
+        assert rising_frames(loaded) == [(5, 7), (15, 18)]
+        assert _row(loaded._rise_results_model, 1)[COL_DISP_FIRST] == "18"
+        assert loaded._manual_edits == [PLACED_15_AT_18]
+
+    def test_a_file_without_placed_points_has_no_such_field(self, loaded, qtbot):
+        unread(loaded)
+        loaded.brightness_graph.select_frame(7)
+        qtbot.keyClick(loaded, Qt.Key.Key_Left, SHIFT)
+        place_at(loaded, qtbot, 15, 18)
+        loaded._reset_selected()
+        loaded._save_sidecar()
+        text = sidecar_path_for(loaded.reader.metadata.path).read_text(encoding="utf-8")
+        assert "placed" not in text
+        assert len(json.loads(text)["manual_edits"]) == 1
+
+
+def _second_cycle(source_at, display_at=None):
+    """_no_reading_arrays with the second rising transition of the source at
+    `source_at` instead of 15, and the display answering it at `display_at`
+    (not at all with None). 30 frames; the source falls again at 24."""
+    orig = np.full(30, 20.0)
+    orig[5:10] = 220.0
+    orig[source_at:24] = 220.0
+    disp = np.full(30, 20.0)
+    disp[7:12] = 220.0
+    if display_at is not None:
+        disp[display_at:26] = 220.0
+    return orig, disp
+
+
+class TestPlacedPointAcrossAnalyses:
+    def test_it_is_kept_when_the_clip_is_analysed_again(self, loaded, qtbot):
+        unread(loaded)
+        place_at(loaded, qtbot, 15, 18)
+        unread(loaded)
+        assert loaded._manual_edits == [PLACED_15_AT_18]
+        assert rising_frames(loaded) == [(5, 7), (15, 18)]
+
+    def test_it_follows_its_flash_when_the_flash_moves_a_little(self, loaded, qtbot):
+        unread(loaded)
+        place_at(loaded, qtbot, 15, 18)
+        unread(loaded, _second_cycle(17))
+        assert loaded._manual_edits == [ManualEdit(
+            "display", "rising", 17, first_frame=18, full_frame=18, placed=True)]
+        assert loaded._manual_edits == loaded.brightness_graph.get_manual_edits()
+        assert rising_frames(loaded) == [(5, 7), (17, 18)]
+
+    def test_it_stays_dormant_when_its_flash_is_gone(self, loaded, qtbot):
+        unread(loaded)
+        place_at(loaded, qtbot, 15, 18)
+        orig, disp = _no_reading_arrays()
+        orig[15:20] = 20.0
+        unread(loaded, (orig, disp))
+        assert rising_frames(loaded) == [(5, 7)]
+        assert loaded._manual_edits == [PLACED_15_AT_18]
+        assert loaded.edit_panel.count_label.text() == "1 manual edit"
+        unread(loaded)
+        assert rising_frames(loaded) == [(5, 7), (15, 18)]
+
+    def test_when_the_detector_finds_a_reading_it_stays_as_the_users_edit(self, loaded, qtbot):
+        unread(loaded)
+        place_at(loaded, qtbot, 15, 18)
+        unread(loaded, _second_cycle(15, display_at=17))
+        graph = loaded.brightness_graph
+        pair = graph.get_pairs_for("rising")[1]
+        assert pair.display == Point(17, 18, manual=True)
+        assert pair.quality_warnings() == ()
+        assert loaded._manual_edits == [PLACED_15_AT_18]
+        assert _row(loaded._rise_results_model, 1)["⚠"] == ""
+        assert _row(loaded._rise_results_model, 1)["✎"] == "✎"
+
+        # The marker is an ordinary Display marker now, carrying the edit.
+        assert graph.select_frame(18)
+        assert graph.selection() == EditTarget("display", "rising", 17, "first")
+        panel = loaded.edit_panel
+        assert panel.first_label.text() == "▸ first-light  18  (auto 17)"
+        assert panel.reset_btn.isEnabled() and not panel.place_btn.isEnabled()
+        qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)
+        assert rising_frames(loaded)[1] == (15, 19)
+        assert len(loaded._manual_edits) == 1 and loaded._manual_edits[0].placed
+
+        # Reset shows the detector's frame.
+        panel.reset_btn.click()
+        assert loaded._manual_edits == []
+        assert graph.get_pairs_for("rising")[1].display == Point(17, 17)
+        assert "Restored the measured transition" in loaded.message_label.text()
+        assert not panel.reset_btn.isEnabled()
+
+
+class TestPlacedPointWithTrackedRois:
+    FLASHES = (
+        Flash("rising", 5, 7), Flash("falling", 10, 12),
+        Flash("rising", 15, None, NO_RESPONSE), Flash("falling", 20, None, NO_RESPONSE),
+    )
+
+    def tracked(self, win, lost_display=()):
+        orig, disp = _no_reading_arrays()
+        lost = np.zeros(len(orig), bool)
+        lost[list(lost_display)] = True
+        finish_tracked(
+            win, orig, disp,
+            (made_track(np.zeros(len(orig))), made_track(np.zeros(len(orig)), lost)),
+            flashes=self.FLASHES)
+        assert win._analysis_tracked
+        return win
+
+    def test_it_is_placed_moved_and_reset_the_same_way(self, loaded, qtbot):
+        self.tracked(loaded)
+        place_at(loaded, qtbot, 15, 18)
+        assert loaded._manual_edits == [PLACED_15_AT_18]
+        assert rising_frames(loaded) == [(5, 7), (15, 18)]
+        qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)
+        qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)
+        assert rising_frames(loaded)[1] == (15, 19)
+        loaded._reset_selected()
+        assert rising_frames(loaded) == [(5, 7), (15, None)]
+        place_at(loaded, qtbot, 20, 23)
+        row = _row(loaded._fall_results_model, 1)
+        assert (row[COL_ORIG_FIRST], row[COL_DISP_FIRST]) == ("20", "23")
+
+    def test_a_loss_inside_the_placed_measurement_is_flagged_beside_it(
+            self, loaded, qtbot, tmp_path, monkeypatch):
+        self.tracked(loaded, lost_display=[17])
+        place_at(loaded, qtbot, 15, 18)
+        pair = loaded.brightness_graph.get_pairs_for("rising")[1]
+        assert pair.quality_warnings() == (W_PLACED, W_TRACKING_LOST)
+        lines = export_csv(loaded, tmp_path, monkeypatch)
+        assert lines[3].startswith("3,15,18,Dark→Light,3.0,")
+        assert lines[3].endswith(",placed-by-hand;tracking-lost,N,v1+tracking")

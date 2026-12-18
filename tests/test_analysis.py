@@ -7,10 +7,11 @@ from pathlib import Path
 import pytest
 
 from core import detect_v1 as v1
-from core.analysis import (W_NO_READING, Analysis, Measurement, Point, build,
-                           detection_warnings)
+from core.analysis import (W_NO_READING, W_PLACED, Analysis, Measurement,
+                           Point, build, detection_warnings, display_edit,
+                           placement_range)
 from core.detect_v1 import Flash
-from core.manual import ManualEdit, place
+from core.manual import ManualEdit, place, placed_edit
 from core.reference import load_library
 from core.reference_synth import synthetic_clips
 from core.timing import W_DROPPED_FRAME
@@ -415,3 +416,209 @@ class TestNoTransitionsWithTheSourceLost:
         analysis = build(flashes, IN, COUNT)
         assert detection_warnings(analysis, ("rising",), source_lost=True) == \
             detection_warnings(analysis, ("rising",))
+
+
+# A Display point placed by hand on a flash the detector gave no reading for.
+# FLASHES' last flash (falling, Original 1070) is the one without a reading;
+# UNREAD_RISING has a rising one in the middle.
+PLACED = placed_edit("falling", 1070, 1076)
+UNREAD_RISING = [
+    Flash("rising", 10, 14),
+    Flash("falling", 30, 33),
+    Flash("rising", 50, None, v1.NO_RESPONSE),
+    Flash("falling", 70, 74),
+]
+
+
+class TestPlacedDisplayPoint:
+    def test_the_flash_gets_a_display_frame_and_a_latency(self):
+        m = build(FLASHES, IN, COUNT, edits=[PLACED]).measurements[3]
+        assert m.display == Point(None, 1076, manual=True)
+        assert m.has_reading and m.placed_by_hand
+        assert m.disp_first_frame() == 1076
+        assert m.first_delta_frames() == 6.0
+        assert m.first_delta_ms(240.0) == pytest.approx(25.0)
+        assert m.manual_ends() == ("display",)
+
+    def test_a_rising_flash_takes_one_the_same_way(self):
+        analysis = build(UNREAD_RISING, IN, COUNT, edits=[placed_edit("rising", 1050, 1058)])
+        assert frames(analysis) == [
+            ("rising", 1010, 1014), ("falling", 1030, 1033),
+            ("rising", 1050, 1058), ("falling", 1070, 1074),
+        ]
+        assert analysis.measurements[2].quality_warnings() == (W_PLACED,)
+
+    def test_it_carries_placed_by_hand_in_place_of_no_reading(self):
+        m = build(FLASHES, IN, COUNT, edits=[PLACED]).measurements[3]
+        assert m.quality_warnings() == (W_PLACED,) == ("placed-by-hand",)
+        assert not m.is_clean()
+        assert W_NO_READING not in m.warning_details()
+
+    def test_the_other_flashes_are_as_they_were(self):
+        plain = build(FLASHES, IN, COUNT)
+        placed = build(FLASHES, IN, COUNT, edits=[PLACED])
+        assert placed.measurements[:3] == plain.measurements[:3]
+        assert placed.detected == plain.detected
+
+    def test_the_key_of_the_flash_does_not_change(self):
+        plain = build(FLASHES, IN, COUNT)
+        placed = build(FLASHES, IN, COUNT, edits=[PLACED])
+        moved = build(FLASHES, IN, COUNT, edits=[place(PLACED, 1078, IN, IN + COUNT - 1)])
+        keys = [m.key for m in plain.measurements]
+        assert [m.key for m in placed.measurements] == keys
+        assert [m.key for m in moved.measurements] == keys
+        assert moved.measurements[3].display == Point(None, 1078, manual=True)
+
+    def test_without_the_edit_the_flash_has_no_reading_again(self):
+        first = build(FLASHES, IN, COUNT, edits=[PLACED])
+        again = build(FLASHES, IN, COUNT, edits=[], prev_detected=first.detected)
+        assert again.measurements == build(FLASHES, IN, COUNT).measurements
+
+    def test_an_ordinary_display_edit_with_the_same_numbers_places_nothing(self):
+        ordinary = ManualEdit("display", "falling", 1070, 1076, 1076)
+        m = build(FLASHES, IN, COUNT, edits=[ordinary]).measurements[3]
+        assert m.display == Point(None, None)
+
+    def test_a_frame_outside_the_range_is_limited_to_it(self):
+        edits = [placed_edit("falling", 1070, 5000)]
+        m = build(FLASHES, IN, COUNT, edits=edits).measurements[3]
+        assert m.display == Point(None, 1099, manual=True)
+
+    def test_a_deleted_flash_keeps_its_placed_point_for_when_it_is_restored(self):
+        deletion = ManualEdit("original", "falling", 1070, deleted=True)
+        analysis = build(FLASHES, IN, COUNT, edits=[PLACED, deletion])
+        assert len(analysis.measurements) == 3
+        assert analysis.edits == (PLACED, deletion)
+        restored = build(FLASHES, IN, COUNT, edits=[PLACED], prev_detected=analysis.detected)
+        assert restored.measurements[3].display == Point(None, 1076, manual=True)
+
+    def test_a_moved_original_marker_does_not_detach_it(self):
+        """The edit is bound to the Original frame as detected, which a nudge
+        of the Original marker does not change."""
+        moved = ManualEdit("original", "falling", 1070, 1069, 1069)
+        m = build(FLASHES, IN, COUNT, edits=[PLACED, moved]).measurements[3]
+        assert m.original == Point(1070, 1069, manual=True)
+        assert m.display == Point(None, 1076, manual=True)
+        assert m.manual_ends() == ("original", "display")
+
+    def test_a_span_over_a_dropped_frame_is_flagged(self):
+        m = build(FLASHES, IN, COUNT, edits=[PLACED], dropped_gaps=[1072]).measurements[3]
+        assert m.quality_warnings() == (W_PLACED, W_DROPPED_FRAME)
+
+    def test_with_tracked_rois_it_is_flagged_like_any_reading(self):
+        """Tracking on: a loss between the Original and the placed frame is a
+        loss inside the measurement; one elsewhere is not."""
+        inside = build(FLASHES, IN, COUNT, edits=[PLACED], lost_display=[1074])
+        assert inside.measurements[3].quality_warnings() == (W_PLACED, "tracking-lost")
+        assert inside.measurements[3].display == Point(None, 1076, manual=True)
+        outside = build(FLASHES, IN, COUNT, edits=[PLACED], lost_display=[1090])
+        assert outside.measurements[3].quality_warnings() == (W_PLACED,)
+
+
+class TestPlacedPointAcrossAnalyses:
+    def shifted(self, by, last_display=None):
+        """FLASHES with the last flash `by` frames later."""
+        note = v1.NO_RESPONSE if last_display is None else ""
+        return FLASHES[:3] + [Flash("falling", 70 + by, last_display, note)]
+
+    def test_it_follows_its_flash_to_a_nearby_frame(self):
+        first = build(FLASHES, IN, COUNT, edits=[PLACED])
+        again = build(self.shifted(3), IN, COUNT, edits=first.edits,
+                      prev_detected=first.detected)
+        assert again.edits == (placed_edit("falling", 1073, 1076),)
+        assert again.measurements[3].display == Point(None, 1076, manual=True)
+
+    def test_the_first_analysis_after_a_load_binds_it_by_proximity(self):
+        analysis = build(self.shifted(2), IN, COUNT, edits=[PLACED])
+        assert analysis.edits == (placed_edit("falling", 1072, 1076),)
+        assert analysis.measurements[3].has_reading
+
+    def test_out_of_reach_it_stays_dormant_and_comes_back(self):
+        first = build(FLASHES, IN, COUNT, edits=[PLACED])
+        far = build(self.shifted(6), IN, COUNT, edits=first.edits,
+                    prev_detected=first.detected)
+        assert far.edits == (PLACED,)
+        assert far.measurements[3].display == Point(None, None)
+        back = build(FLASHES, IN, COUNT, edits=far.edits, prev_detected=far.detected)
+        assert back.measurements[3].display == Point(None, 1076, manual=True)
+
+    def test_it_does_not_move_to_a_flash_of_the_other_polarity(self):
+        flashes = FLASHES[:3] + [Flash("rising", 71, None, v1.NO_RESPONSE)]
+        analysis = build(flashes, IN, COUNT, edits=[PLACED])
+        assert analysis.edits == (PLACED,)
+        assert analysis.measurements[3].display == Point(None, None)
+
+    def test_when_the_detector_finds_a_reading_it_stays_as_the_users_edit(self):
+        first = build(FLASHES, IN, COUNT, edits=[PLACED])
+        again = build(self.shifted(0, last_display=74), IN, COUNT, edits=first.edits,
+                      prev_detected=first.detected)
+        m = again.measurements[3]
+        assert again.edits == (PLACED,)
+        assert m.display == Point(1074, 1076, manual=True)
+        # The detector has a frame now, so the flash is an ordinary pair with
+        # a moved marker.
+        assert not m.placed_by_hand and m.quality_warnings() == ()
+        assert display_edit(again.edits, m) == PLACED
+        # Reset (the edit removed) shows the detector's frame.
+        reset = build(self.shifted(0, last_display=74), IN, COUNT, edits=[],
+                      prev_detected=again.detected)
+        assert reset.measurements[3].display == Point(1074, 1074)
+
+    def test_it_goes_ahead_of_an_ordinary_edit_on_the_same_display_point(self):
+        ordinary = ManualEdit("display", "falling", 1074, 1075, 1075)
+        analysis = build(self.shifted(0, last_display=74), IN, COUNT,
+                         edits=[ordinary, PLACED])
+        m = analysis.measurements[3]
+        assert m.display == Point(1074, 1076, manual=True)
+        assert display_edit(analysis.edits, m) == PLACED
+        assert display_edit([ordinary], m) == ordinary
+
+
+class TestDisplayEdit:
+    def test_none_without_an_edit(self):
+        analysis = build(FLASHES, IN, COUNT)
+        assert [display_edit(analysis.edits, m) for m in analysis.measurements] == [None] * 4
+
+    def test_the_ordinary_edit_of_a_detected_display_frame(self):
+        edit = ManualEdit("display", "rising", 1014, 1016, 1016)
+        analysis = build(FLASHES, IN, COUNT, edits=[edit, PLACED])
+        assert display_edit(analysis.edits, analysis.measurements[0]) == edit
+        assert display_edit(analysis.edits, analysis.measurements[1]) is None
+        assert display_edit(analysis.edits, analysis.measurements[3]) == PLACED
+
+
+class TestPlacementRange:
+    LAST = IN + COUNT - 1
+
+    def test_between_the_flash_and_the_next_one_of_either_polarity(self):
+        analysis = build(UNREAD_RISING, IN, COUNT)
+        unread = analysis.measurements[2]
+        assert placement_range(analysis.measurements, unread, self.LAST) == (1051, 1069)
+
+    def test_the_last_flash_runs_to_the_end_of_the_range(self):
+        analysis = build(FLASHES, IN, COUNT)
+        assert placement_range(
+            analysis.measurements, analysis.measurements[3], self.LAST) == (1071, 1099)
+
+    def test_the_reported_original_frames_set_it(self):
+        edits = [
+            ManualEdit("original", "rising", 1050, 1052, 1052),
+            ManualEdit("original", "falling", 1070, 1068, 1068),
+        ]
+        analysis = build(UNREAD_RISING, IN, COUNT, edits=edits)
+        assert placement_range(
+            analysis.measurements, analysis.measurements[2], self.LAST) == (1053, 1067)
+
+    def test_a_deleted_flash_does_not_limit_it(self):
+        edits = [ManualEdit("original", "falling", 1070, deleted=True)]
+        analysis = build(UNREAD_RISING, IN, COUNT, edits=edits)
+        assert placement_range(
+            analysis.measurements, analysis.measurements[2], self.LAST) == (1051, 1099)
+
+    def test_it_is_empty_when_the_next_flash_follows_at_once(self):
+        flashes = [Flash("rising", 50, None, v1.NO_RESPONSE),
+                   Flash("falling", 51, None, v1.NO_RESPONSE)]
+        analysis = build(flashes, IN, COUNT)
+        first, last = placement_range(
+            analysis.measurements, analysis.measurements[0], self.LAST)
+        assert first > last

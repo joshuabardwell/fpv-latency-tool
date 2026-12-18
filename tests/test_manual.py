@@ -5,7 +5,9 @@ from core.manual import (
     EditTarget,
     ManualEdit,
     find_edit,
+    find_placed,
     place,
+    placed_edit,
     rebind,
     upsert,
 )
@@ -218,3 +220,80 @@ def test_find_edit_matches_on_roi_polarity_and_anchor():
     edits = [ManualEdit("display", "rising", 100), ManualEdit("original", "rising", 100)]
     assert find_edit(edits, "original", "rising", 100) is edits[1]
     assert find_edit(edits, "display", "falling", 100) is None
+
+
+# ------------------------------------------------- placed Display points
+#
+# A Display point on a flash the detector gave no reading for. Its edit is a
+# Display edit whose anchor is the flash's Original frame, marked `placed`.
+
+
+def test_a_placed_edit_is_a_display_edit_on_the_flashs_original_frame():
+    edit = placed_edit("falling", 250, 257)
+    assert edit == ManualEdit(
+        "display", "falling", 250, first_frame=257, full_frame=257, placed=True)
+    assert edit.moves_frames and not edit.is_noop and not edit.deleted
+
+
+def test_edits_and_targets_are_not_placed_unless_they_say_so():
+    assert not ManualEdit("display", "rising", 100).placed
+    assert not EditTarget("display", "rising", 100).placed
+    placed = EditTarget("display", "rising", 100, placed=True)
+    assert placed != EditTarget("display", "rising", 100)
+    assert placed.transition == ("display", "rising", 100)
+
+
+def test_find_edit_does_not_return_a_placed_edit():
+    """Its anchor is an Original frame, which can equal the detected frame of
+    some Display transition without being an edit on it."""
+    edits = [placed_edit("rising", 100, 104)]
+    assert find_edit(edits, "display", "rising", 100) is None
+    assert find_placed(edits, "rising", 100) is edits[0]
+
+
+def test_find_placed_matches_on_polarity_and_original_frame():
+    edits = [
+        ManualEdit("display", "rising", 100, first_frame=102),
+        placed_edit("rising", 100, 104),
+    ]
+    assert find_placed(edits, "rising", 100) is edits[1]
+    assert find_placed(edits, "falling", 100) is None
+    assert find_placed(edits, "rising", 101) is None
+    assert find_placed(edits[:1], "rising", 100) is None
+
+
+def test_upsert_keeps_a_placed_edit_and_an_ordinary_one_apart():
+    ordinary = ManualEdit("display", "rising", 100, first_frame=102)
+    out = upsert([ordinary], placed_edit("rising", 100, 104))
+    assert out == [ordinary, placed_edit("rising", 100, 104)]
+    out = upsert(out, placed_edit("rising", 100, 106))
+    assert out == [ordinary, placed_edit("rising", 100, 106)]
+
+
+def test_place_moves_a_placed_edit_and_keeps_it_placed():
+    moved = place(placed_edit("rising", 100, 104), 105, 0, 999)
+    assert moved == placed_edit("rising", 100, 105)
+
+
+def test_rebind_resolves_placed_edits_only_when_asked_for_them():
+    edits = [
+        ManualEdit("display", "rising", 100, first_frame=103),
+        placed_edit("rising", 100, 104),
+    ]
+    # The ordinary Display pass moves the ordinary edit and leaves the placed
+    # one alone.
+    out = rebind(edits, [102], [], "display", prev_rise_anchors=[100])
+    assert [e.anchor_frame for e in out] == [102, 100]
+    # The placed pass, given the Original anchors, does the reverse.
+    out = rebind(edits, [103], [], "display", prev_rise_anchors=[100], placed=True)
+    assert [e.anchor_frame for e in out] == [100, 103]
+    assert out[1] == placed_edit("rising", 103, 104)
+
+
+def test_a_placed_edit_whose_flash_is_gone_stays_dormant():
+    edits = [placed_edit("rising", 100, 104)]
+    out = rebind(edits, [100 + REBIND_WINDOW_FRAMES + 1], [], "display",
+                 prev_rise_anchors=[100], placed=True)
+    assert out == edits
+    back = rebind(out, [101], [], "display", prev_rise_anchors=[], placed=True)
+    assert back == [placed_edit("rising", 101, 104)]

@@ -536,3 +536,121 @@ def test_a_malformed_tracking_field_reads_as_absent(tmp_path, key):
         state = load_session(path)
         assert state is not None and state.fps == 60.0
         assert getattr(state, key) is None, value
+
+
+# ------------------------------------------------- placed Display points
+
+PLACED_EDIT = ManualEdit(
+    "display", "falling", 400, first_frame=407, full_frame=407, placed=True)
+ORDINARY_EDITS = [
+    ManualEdit("display", "rising", 1162, first_frame=1160, full_frame=1160),
+    ManualEdit("original", "falling", 400, deleted=True),
+]
+
+
+def test_a_placed_point_round_trips_with_the_other_edits(tmp_path):
+    path = video(tmp_path)
+    state = SessionState(fps=240.0, manual_edits=ORDINARY_EDITS + [PLACED_EDIT])
+    save_session(path, state)
+    loaded = load_session(path)
+    assert loaded == state
+    assert loaded.manual_edits[2].placed and not loaded.manual_edits[0].placed
+    assert loaded.version == SIDECAR_VERSION == 2
+
+
+def test_a_placed_point_is_a_display_edit_with_one_more_field(tmp_path):
+    path = video(tmp_path)
+    save_session(path, SessionState(manual_edits=[PLACED_EDIT]))
+    raw = json.loads(sidecar_path_for(path).read_text(encoding="utf-8"))
+    assert raw["version"] == 2
+    assert raw["manual_edits"] == [{
+        "roi": "display", "polarity": "falling", "anchor_frame": 400,
+        "first_frame": 407, "full_frame": 407, "deleted": False, "placed": True,
+    }]
+
+
+def test_without_placed_points_the_file_is_what_it_was(tmp_path):
+    """The text written for a clip with only ordinary edits, spelled out here
+    as the build before placed points wrote it."""
+    path = video(tmp_path)
+    save_session(path, SessionState(fps=240.0, in_point=5, manual_edits=ORDINARY_EDITS))
+    before = {
+        "version": 2,
+        "detector": "v1",
+        "fps": 240.0,
+        "roi_original": None,
+        "roi_display": None,
+        "direction": None,
+        "in_point": 5,
+        "out_point": None,
+        "manual_edits": [
+            {"roi": "display", "polarity": "rising", "anchor_frame": 1162,
+             "first_frame": 1160, "full_frame": 1160, "deleted": False},
+            {"roi": "original", "polarity": "falling", "anchor_frame": 400,
+             "first_frame": None, "full_frame": None, "deleted": True},
+        ],
+    }
+    text = sidecar_path_for(path).read_text(encoding="utf-8")
+    assert text == json.dumps(before, indent=2)
+    assert "placed" not in text
+
+
+def test_a_version_2_file_from_before_placed_points_still_loads(tmp_path):
+    path = video(tmp_path)
+    sidecar_path_for(path).write_text(
+        json.dumps({
+            "version": 2,
+            "detector": "v1",
+            "fps": 240.0,
+            "manual_edits": [
+                {"roi": "display", "polarity": "rising", "anchor_frame": 1162,
+                 "first_frame": 1160, "full_frame": 1160, "deleted": False},
+                {"roi": "original", "polarity": "falling", "anchor_frame": 400,
+                 "first_frame": None, "full_frame": None, "deleted": True},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    state = load_session(path)
+    assert state.manual_edits == ORDINARY_EDITS
+    assert not any(e.placed for e in state.manual_edits)
+
+
+def test_a_0_2_file_has_no_placed_points(tmp_path):
+    path = video(tmp_path)
+    sidecar_path_for(path).write_text(sidecar_0_2_text(), encoding="utf-8")
+    assert not any(e.placed for e in load_session(path).manual_edits)
+
+
+@pytest.mark.parametrize("record", [
+    # Not a JSON true.
+    {"roi": "display", "polarity": "rising", "anchor_frame": 100,
+     "first_frame": 104, "placed": 1},
+    {"roi": "display", "polarity": "rising", "anchor_frame": 100,
+     "first_frame": 104, "placed": "yes"},
+    {"roi": "display", "polarity": "rising", "anchor_frame": 100,
+     "first_frame": 104, "placed": None},
+    {"roi": "display", "polarity": "rising", "anchor_frame": 100,
+     "first_frame": 104, "placed": []},
+    # A placed point is a Display edit with a frame.
+    {"roi": "original", "polarity": "rising", "anchor_frame": 100,
+     "first_frame": 104, "placed": True},
+    {"roi": "display", "polarity": "rising", "anchor_frame": 100, "placed": True},
+])
+def test_a_malformed_placed_point_is_dropped_and_costs_only_itself(tmp_path, record):
+    path = video(tmp_path)
+    sidecar_path_for(path).write_text(
+        json.dumps({"version": 2, "manual_edits": [GOOD_EDIT, record, GOOD_EDIT]}),
+        encoding="utf-8",
+    )
+    assert load_session(path).manual_edits == [ManualEdit("display", "rising", 100)] * 2
+
+
+def test_placed_false_reads_as_an_ordinary_edit(tmp_path):
+    path = video(tmp_path)
+    record = {"roi": "display", "polarity": "rising", "anchor_frame": 100,
+              "first_frame": 104, "full_frame": 104, "placed": False}
+    sidecar_path_for(path).write_text(
+        json.dumps({"version": 2, "manual_edits": [record]}), encoding="utf-8")
+    assert load_session(path).manual_edits == [
+        ManualEdit("display", "rising", 100, first_frame=104, full_frame=104)]

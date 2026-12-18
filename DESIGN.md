@@ -40,9 +40,10 @@ core/
   timing.py               frame-timing report from per-frame timestamps:
                           usual interval, dropped-frame gaps, container-rate
                           mismatch, low rate; warnings only
-  manual.py               ManualEdit: the user's own placement of a marker, or
-                          deletion of a flash; bound to a transition, not a
-                          list position, so it survives a new analysis
+  manual.py               ManualEdit: the user's own placement of a marker,
+                          deletion of a flash, or Display point on a flash
+                          with no reading; bound to a transition, not a list
+                          position, so it survives a new analysis
   session.py              <video>.latency.json sidecar: the settings plus
                           every manual edit, read/written per clip
   export.py               CSV export of the measurements (stdlib csv)
@@ -156,10 +157,11 @@ first, `_hit_test_any_marker` the second.
    `Measurement` objects: frames made absolute, the manual edits applied
    (see "Manual transition editing"), and `dropped-frame` set on a measurement
    that spans a dropped-frame gap. It runs after detection and again each time
-   the edits change, always on the same flashes; a nudge, delete or reset
-   never runs the detector. A flash with no display frame is kept as a
-   measurement with no reading: it has a row and a red Original marker, and
-   no latency. `set_data` emits `pairs_updated` once.
+   the edits change, always on the same flashes; a nudge, delete, reset or
+   placed Display point never runs the detector. A flash with no display
+   frame is kept as a measurement with no reading: it has a row and a red
+   Original marker, and no latency, until the user places a Display point on
+   it. `set_data` emits `pairs_updated` once.
 6. **Results** — pairs feed the rise/fall results tables, the mean/min/max
    summary, CSV export, and the FPS verification row (measured
    original-pattern period vs. user-entered known period → computed true
@@ -337,11 +339,14 @@ detector's reason (`Flash.note`). The app keeps it visible rather than
 dropping it: slug `no-reading` in the ⚠ column and the CSV, the reason as the
 tooltip, a red Original marker the Unmatched buttons walk, and a banner line
 "N of M flashes have no confident reading and are left out of the
-statistics". It is never in Mean/Min/Max/Median.
+statistics". It is never in Mean/Min/Max/Median, unless the user places its
+Display point by hand (see "A Display point placed on a flash with no
+reading"); the slug is then `placed-by-hand`.
 
-**Warnings.** Per measurement: `no-reading`, `dropped-frame` (see
-"Frame-accuracy caveats"), and `tracking-lost`, which only an analysis with
-Track ROIs on can carry (see "Tracking in the app"). Per clip, on the completion notice only
+**Warnings.** Per measurement: `no-reading` or, in its place,
+`placed-by-hand`; `dropped-frame` (see "Frame-accuracy caveats"); and
+`tracking-lost`, which only an analysis with Track ROIs on can carry (see
+"Tracking in the app"). Per clip, on the completion notice only
 (`core.analysis.detection_warnings` after the three timing warnings): no
 transitions of the source were found; or more than half of one direction's
 flashes, and at least two, have no reading. The second names the usual cause:
@@ -969,7 +974,8 @@ keeps the fields it had in 0.2.x (`roi, polarity, anchor_frame, first_frame,
 full_frame, deleted`) so a sidecar of either version reads the same way.
 `first_frame` is the point; `core.manual.place` writes `full_frame` equal to
 it and nothing reads `full_frame`. `anchor_frame` is the frame the detector
-reported for that transition.
+reported for that transition. One more field, `placed`, marks a Display point
+placed on a flash with no reading (below).
 
 `core.analysis.build(flashes, in_point, frame_count, edits=..., prev_detected=...,
 dropped_gaps=...)` applies the edits to the flashes the graph kept from
@@ -986,13 +992,81 @@ detection:
   posts a message saying to move the marker or tick Exclude on its row. A
   Display edit that carries `deleted` (none is written by this version) is
   ignored by `build`.
-- **A flash with no reading cannot be given a Display point.** It has no
-  Display marker to select. Its Original marker can still be moved or deleted.
+- **A flash with no reading has no Display marker** until the user places
+  one (next section). An ordinary Display edit cannot give it a frame. Its
+  Original marker can be moved or deleted.
 
 Edits are applied after detection and never feed back into it, so an edit
 changes the reported frames and milliseconds of its own flash and nothing
 else. `BrightnessGraphWidget.set_manual_edits` calls `_rebuild`, which calls
 `build`; `detect` is called from `set_data` only.
+
+### A Display point placed on a flash with no reading
+
+Where the detector gives no reading and the user can see the display change,
+the user selects the flash (its row or its Original marker), puts the
+playhead on the first frame that shows the change and presses P or "Place
+Display point" in the Transition Editing panel. The button is enabled only
+while the selected marker's flash has no reading
+(`SelectionInfo.can_place`). `ManualEditController.place_display` makes the
+edit; nothing is detected again.
+
+**The record.** `ManualEdit(roi="display", polarity, anchor_frame=<the
+flash's Original frame as detected>, first_frame=<the placed frame>,
+full_frame=<the same>, placed=True)`, made by `core.manual.placed_edit`. A
+flash with no reading has no detected Display frame to be known by, so the
+edit is known by its flash. `find_edit` and `upsert` keep placed and ordinary
+edits apart, so a placed edit never passes for an edit on a Display
+transition that happens to have the same frame number.
+
+**Limits.** The frame must be after the flash's Original frame as reported
+and before the source's next transition: the Original frame, as reported, of
+the next flash of either polarity that is in the results, whatever the
+Direction filter shows, or the end of the analysed range for the last flash
+(`core.analysis.placement_range`). A deleted flash limits nothing. Outside
+the limits nothing is placed and the message line says which limit and
+frame. The controller checks this when the point is placed and each time it
+is moved; `build` does not, so a stored frame is applied as it is, clamped
+to the analysed range like any moved marker.
+
+**What it becomes.** `build` gives the flash `display = Point(auto=None,
+frame=<placed>, manual=True)`. The flash then has a reading: a latency, an
+Exclude checkbox, a place in the statistics, a Display marker with the
+hand-placed outline, a connector and the ✎ mark. Its Original marker is no
+longer red. It carries `placed-by-hand` where it carried `no-reading`
+(`Measurement.placed_by_hand`), in the ⚠ column and tooltip ("Placed by
+hand"), in the banner's count of flagged pairs, and in the CSV's Warnings
+column, where its Display and latency cells are filled. Exclude Flagged
+ticks it, because the number is the user's reading of the video and not a
+measurement. `dropped-frame` and `tracking-lost` apply to it as to any
+reading. `Measurement.key` stays `(original.auto, None)`, so placing or
+moving the point keeps every Exclude tick.
+
+**Selecting and moving it.** The placed marker is addressed by
+`EditTarget("display", polarity, <Original frame as detected>, placed=True)`
+and is selected as soon as it is placed, so Shift+Left/Right move it at
+once. Nudge and M work on it as on any Display marker, inside the limits
+above. Delete on it gives the Display-marker message and deletes nothing.
+
+**Reset** removes the edit: the flash has no reading again, the selection
+moves to its Original marker (from which it can be placed again), and the
+playhead stays where it is. Reset All removes it with the rest. When a
+placed point is removed its row loses its Exclude checkbox, and
+`_on_pairs_rebuilt` drops that row's tick with it, so placing a point there
+later does not bring an old exclusion back.
+
+**A new analysis.** `build` re-binds placed edits in their own `rebind` call
+against the Original frames (`rebind(..., placed=True)`), with the same
+continuity rule and window as every other edit, so the point follows its
+flash and stays dormant while the flash is not detected. If the detector now
+finds a reading for the flash, the placed edit still decides the Display
+frame: the point is `Point(auto=<detector's>, frame=<placed>, manual=True)`,
+an ordinary moved marker, with no `placed-by-hand`. Its target is then the
+ordinary `EditTarget("display", polarity, <detector's frame>)`;
+`core.analysis.display_edit` finds the edit behind a Display point for the
+controller (the placed edit first, then the ordinary one), and Reset removes
+it and shows the detector's frame. The edit is not converted to an ordinary
+one, so it keeps applying if a later analysis loses the reading again.
 
 ### Identity: an edit is bound to a transition, not to a position
 
@@ -1046,7 +1120,8 @@ the same non-reentrancy rule that governs `set_excluded_pairs`.
 `Measurement.key`, which is `(original.auto, display.auto)`, per flash, per
 direction — and clears both exclusion sets only when that changed.
 
-The key is built from the detector's frames, which a nudge never touches. A
+The key is built from the detector's frames, which a nudge never touches,
+and neither does placing a Display point on a flash with no reading. A
 nudge rebuilds the measurements and fires `pairs_updated`, and keying the
 signature on the reported frames instead would wipe the user's Exclude ticks
 on every keypress. A deletion changes the list and clears them. A fresh
@@ -1061,10 +1136,12 @@ The playhead is where the user is *looking*; the selection is what they are
 either side of a marker to judge it must not cost the user their hold on it, so
 plain Left/Right stay pure playhead stepping and are the verification keys.
 
-An `EditTarget` is `(roi, polarity, anchor_frame, which)`. It addresses the
-transition by the detector's frame rather than by the frame its marker sits
-on, because nudging moves the marker and a selection that lost track of its
-transition the moment it moved would be useless. `which` is always `"first"`.
+An `EditTarget` is `(roi, polarity, anchor_frame, which, placed)`. It
+addresses the transition by the detector's frame rather than by the frame its
+marker sits on, because nudging moves the marker and a selection that lost
+track of its transition the moment it moved would be useless. `which` is
+always `"first"`. `placed` is set for a Display point placed on a flash with
+no reading, whose `anchor_frame` is the flash's Original frame.
 
 Up/Down select the marker they land on. Without that, every transition would need
 a mouse trip to the graph before it could be nudged, which breaks the one flow
@@ -1150,6 +1227,18 @@ frame is written only when it is known. A file without `track` opens with
 tracking off. Opening any clip unticks the checkbox first; the file or the
 command line then turns it on. A build from before these fields ignores
 them.
+
+A manual edit has one optional field, also added without a new version:
+`placed`, written as `true` only on a Display point placed on a flash with
+no reading (see "A Display point placed on a flash with no reading"). Its
+`roi` is `"display"` and its `anchor_frame` is the flash's Original frame as
+detected. An edit without the field is an ordinary one, so a file with no
+placed points is written as it was before, and files from before the field
+load unchanged. A record with `placed` that is not `true`/`false`, or that
+is not a Display edit with a `first_frame`, is dropped like any malformed
+edit. A build from before the field reads a placed record as an ordinary
+Display edit on that frame number, which normally matches no Display
+transition and stays dormant there.
 
 Version 1 is what 0.2.x wrote. It has no `detector` and carries four detection
 settings this version has no use for: `min_delta`, `min_spacing`,

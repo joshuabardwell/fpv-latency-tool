@@ -12,13 +12,17 @@ detection (`rebind`).
 A user decision is authoritative. It outranks any automatic value, because an
 edit is bound to a TRANSITION rather than to a position in a list.
 
-An edit does one of two things, and core.analysis.build applies both to the
+An edit does one of three things, and core.analysis.build applies them to the
 detector's flashes without running the detector again:
 
 - it moves a point: the frame an Original or Display marker is reported at
   (`place`);
 - it deletes a flash, through its Original transition, which removes the
-  flash from the results.
+  flash from the results;
+- it places a Display point on a flash the detector gave no reading for
+  (`placed_edit`). There is no Display frame of the detector's to bind such
+  an edit to, so it is bound to the flash: its `anchor_frame` is the flash's
+  Original frame as detected, and `placed` says so.
 
 The frame the detector found (the edit's `anchor_frame`) never changes when a
 point is moved, so moving a marker changes the reported milliseconds and
@@ -56,10 +60,16 @@ class EditTarget:
     polarity: str     # "rising" | "falling"
     anchor_frame: int
     which: str = "first"
+    # A Display point the user placed on a flash the detector gave no reading
+    # for. The detector has no Display frame for it, so `anchor_frame` is the
+    # flash's Original frame as detected (as in ManualEdit).
+    placed: bool = False
 
     @property
     def transition(self) -> tuple[str, str, int]:
-        """Identity of the transition, ignoring which end is selected."""
+        """Identity of the transition, ignoring which end is selected. A
+        placed Display point shares its numbers with nothing else only
+        together with `placed`; compare whole targets to tell one apart."""
         return (self.roi, self.polarity, self.anchor_frame)
 
 
@@ -75,6 +85,14 @@ class ManualEdit:
     `full_frame` is written equal to it (see `place`) and not read: the 0.2.x
     detector had a second point per transition, and the record keeps its shape
     so a sidecar from either version reads the same way.
+
+    `placed` marks a Display point put on a flash the detector gave no reading
+    for. Its `roi` is "display", its `first_frame` is the placed frame, and
+    its `anchor_frame` is the flash's ORIGINAL frame as detected, because the
+    flash has no detected Display frame to be known by. It is re-resolved
+    against the Original anchors, so it follows its flash the way an Original
+    edit does, and it keeps governing the flash's Display point if a later
+    detection finds a reading there.
     """
 
     roi: str                          # "original" | "display"
@@ -83,6 +101,7 @@ class ManualEdit:
     first_frame: int | None = None
     full_frame: int | None = None
     deleted: bool = False
+    placed: bool = False
 
     @property
     def is_noop(self) -> bool:
@@ -106,8 +125,16 @@ def rebind(
     window: int = REBIND_WINDOW_FRAMES,
     prev_rise_anchors: Iterable[int] | None = None,
     prev_fall_anchors: Iterable[int] | None = None,
+    *,
+    placed: bool = False,
 ) -> list[ManualEdit]:
     """Re-resolve one ROI's edits against a fresh set of anchors.
+
+    `placed` chooses which of the ROI's edits are meant: the ordinary ones
+    (False), or the placed Display points (True, with `roi` "display"). A
+    placed point is known by its flash's Original frame, so the anchors passed
+    with it, new and previous, are the Original ones. The two kinds are
+    resolved in separate calls and never compete for an anchor.
 
     An anchor is the frame the detector reports for a transition.
     `prev_*_anchors` are the anchors the PREVIOUS detection pass found for this
@@ -149,7 +176,8 @@ def rebind(
         ("falling", fall_anchors, prev_fall_anchors),
     ):
         indices = [
-            i for i, e in enumerate(edits) if e.roi == roi and e.polarity == polarity
+            i for i, e in enumerate(edits)
+            if e.roi == roi and e.polarity == polarity and e.placed == placed
         ]
         if not indices:
             continue
@@ -202,14 +230,45 @@ def place(edit: ManualEdit, value: int, lo: int, hi: int) -> ManualEdit:
     return replace(edit, first_frame=frame, full_frame=frame, deleted=False)
 
 
+def placed_edit(polarity: str, source_anchor: int, frame: int) -> ManualEdit:
+    """The edit that places a Display point at `frame` on the flash whose
+    Original transition the detector found at `source_anchor`. The caller
+    checks the frame against the flash's limits
+    (core.analysis.placement_range)."""
+    return ManualEdit(
+        "display", polarity, source_anchor,
+        first_frame=frame, full_frame=frame, placed=True,
+    )
+
+
 def find_edit(
     edits: list[ManualEdit], roi: str, polarity: str, anchor_frame: int
 ) -> ManualEdit | None:
+    """The ordinary edit on the transition the detector found at
+    `anchor_frame`. A placed Display point is not one (see `find_placed`): its
+    anchor is an Original frame."""
     for edit in edits:
         if (
             edit.roi == roi
             and edit.polarity == polarity
             and edit.anchor_frame == anchor_frame
+            and not edit.placed
+        ):
+            return edit
+    return None
+
+
+def find_placed(
+    edits: list[ManualEdit], polarity: str, source_anchor: int
+) -> ManualEdit | None:
+    """The placed Display point of the flash whose Original transition the
+    detector found at `source_anchor`."""
+    for edit in edits:
+        if (
+            edit.placed
+            and edit.roi == "display"
+            and edit.polarity == polarity
+            and edit.anchor_frame == source_anchor
         ):
             return edit
     return None
@@ -226,6 +285,7 @@ def upsert(edits: list[ManualEdit], edit: ManualEdit) -> list[ManualEdit]:
             e.roi == edit.roi
             and e.polarity == edit.polarity
             and e.anchor_frame == edit.anchor_frame
+            and e.placed == edit.placed
         )
     ]
     if not edit.is_noop:

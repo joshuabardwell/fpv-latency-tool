@@ -9,7 +9,10 @@ parameter plus every manual edit, written beside the footage.
 Two versions are read. Version 2 is what this build writes; it names the
 detector the manual edits were made against, and has three optional fields
 for ROI tracking (`track`, `roi_original_frame`, `roi_display_frame`) that
-are present only while Track ROIs is on. Version 1 was written by 0.2.x,
+are present only while Track ROIs is on. A manual edit has one optional field,
+`placed`, written (as true) only on a Display point the user placed on a flash
+the detector gave no reading for; that edit's `anchor_frame` is the flash's
+Original frame (see core.manual.ManualEdit). Version 1 was written by 0.2.x,
 whose detector had four settings this one does not and whose deletions meant
 something else (see `load_session`).
 
@@ -241,6 +244,15 @@ def _as_edit(value) -> ManualEdit | None:
     # dropped rather than restored as a different edit from the one saved.
     if (first is not None and first_frame is None) or (full is not None and full_frame is None):
         return None
+    # Optional, and absent from every file written before placed points
+    # existed. Only a JSON true counts; a record that claims to be a placed
+    # point without being a Display edit with a frame is not one, and is
+    # dropped rather than restored as an ordinary edit on a frame it was
+    # never bound to.
+    placed = value.get("placed", False)
+    if placed is not False:
+        if placed is not True or roi != "display" or first_frame is None:
+            return None
     return ManualEdit(
         roi=roi,
         polarity=polarity,
@@ -248,7 +260,17 @@ def _as_edit(value) -> ManualEdit | None:
         first_frame=first_frame,
         full_frame=full_frame,
         deleted=bool(value.get("deleted", False)),
+        placed=placed,
     )
+
+
+def _edit_record(edit: ManualEdit) -> dict:
+    """One edit as written. `placed` is written only on a placed Display
+    point, so a file without one is what it was before they existed."""
+    record = asdict(edit)
+    if not edit.placed:
+        del record["placed"]
+    return record
 
 
 def load_session(video_path: str | Path) -> SessionState | None:
@@ -338,7 +360,7 @@ def save_session(video_path: str | Path, state: SessionState) -> Path:
         "direction": state.direction,
         "in_point": state.in_point,
         "out_point": state.out_point,
-        "manual_edits": [asdict(e) for e in state.manual_edits],
+        "manual_edits": [_edit_record(e) for e in state.manual_edits],
     }
     if state.track:
         # Written only while tracking is on, so a clip analysed without it
