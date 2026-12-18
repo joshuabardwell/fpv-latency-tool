@@ -24,7 +24,7 @@
     }
   },
   "truth": {
-    "status": "Rising edges only (the source ROI going dark to bright). Labelled by software: the display frame is the start of the run of rising change that leads into the main jump of the 8 x 8 thumbnail. Three flashes checked on enlarged frames, the rest on contact sheets at reduced size. Not yet confirmed by a second person. Where the first changed frame holds only a narrow band of the picture, `accept` also allows the next frame.",
+    "status": "Rising edges only (the source ROI going dark to bright). Labelled by eye on enlarged frames of all 36 flashes, to a standard the owner of the footage set on six of them: the display frame is the first frame with a band or streak of picture across part of the eyepiece, however narrow or dim. A faint haze over the whole eyepiece and a glow around a lens reflection do not count as the first change, but they recur one or two frames before the picture on several flashes, so `accept` runs from the first such frame to the labelled one and a detector reporting inside it is not marked wrong. `accept` also covers the flashes where the first streak is too thin to be sure of.",
     "polarities": [
       "rising"
     ],
@@ -34,12 +34,6 @@
         "original": 33,
         "displays": {
           "a": 39
-        },
-        "accept": {
-          "a": [
-            39,
-            40
-          ]
         }
       },
       {
@@ -47,12 +41,6 @@
         "original": 63,
         "displays": {
           "a": 69
-        },
-        "accept": {
-          "a": [
-            69,
-            70
-          ]
         }
       },
       {
@@ -60,26 +48,26 @@
         "original": 93,
         "displays": {
           "a": 99
-        },
-        "accept": {
-          "a": [
-            99,
-            100
-          ]
         }
       },
       {
         "polarity": "rising",
         "original": 123,
         "displays": {
-          "a": 130
+          "a": 129
         }
       },
       {
         "polarity": "rising",
         "original": 154,
         "displays": {
-          "a": 160
+          "a": 161
+        },
+        "accept": {
+          "a": [
+            160,
+            161
+          ]
         }
       },
       {
@@ -93,12 +81,12 @@
         "polarity": "rising",
         "original": 213,
         "displays": {
-          "a": 218
+          "a": 219
         },
         "accept": {
           "a": [
             218,
-            219
+            220
           ]
         }
       },
@@ -107,12 +95,6 @@
         "original": 243,
         "displays": {
           "a": 249
-        },
-        "accept": {
-          "a": [
-            249,
-            250
-          ]
         }
       },
       {
@@ -140,11 +122,11 @@
         "polarity": "rising",
         "original": 363,
         "displays": {
-          "a": 371
+          "a": 372
         },
         "accept": {
           "a": [
-            371,
+            370,
             372
           ]
         }
@@ -167,12 +149,12 @@
         "polarity": "rising",
         "original": 453,
         "displays": {
-          "a": 460
+          "a": 462
         },
         "accept": {
           "a": [
             460,
-            461
+            462
           ]
         }
       },
@@ -229,7 +211,7 @@
         "polarity": "rising",
         "original": 694,
         "displays": {
-          "a": 700
+          "a": 701
         },
         "accept": {
           "a": [
@@ -271,6 +253,12 @@
         "original": 843,
         "displays": {
           "a": 850
+        },
+        "accept": {
+          "a": [
+            849,
+            850
+          ]
         }
       },
       {
@@ -278,6 +266,12 @@
         "original": 873,
         "displays": {
           "a": 880
+        },
+        "accept": {
+          "a": [
+            879,
+            880
+          ]
         }
       },
       {
@@ -285,6 +279,12 @@
         "original": 903,
         "displays": {
           "a": 910
+        },
+        "accept": {
+          "a": [
+            910,
+            911
+          ]
         }
       },
       {
@@ -292,6 +292,12 @@
         "original": 933,
         "displays": {
           "a": 941
+        },
+        "accept": {
+          "a": [
+            939,
+            941
+          ]
         }
       },
       {
@@ -299,6 +305,12 @@
         "original": 963,
         "displays": {
           "a": 971
+        },
+        "accept": {
+          "a": [
+            969,
+            971
+          ]
         }
       },
       {
@@ -306,13 +318,19 @@
         "original": 993,
         "displays": {
           "a": 1001
+        },
+        "accept": {
+          "a": [
+            999,
+            1001
+          ]
         }
       },
       {
         "polarity": "rising",
         "original": 1023,
         "displays": {
-          "a": 1029
+          "a": 1030
         },
         "accept": {
           "a": [
@@ -326,13 +344,19 @@
         "original": 1053,
         "displays": {
           "a": 1061
+        },
+        "accept": {
+          "a": [
+            1059,
+            1061
+          ]
         }
       },
       {
         "polarity": "rising",
         "original": 1083,
         "displays": {
-          "a": 1089
+          "a": 1090
         },
         "accept": {
           "a": [

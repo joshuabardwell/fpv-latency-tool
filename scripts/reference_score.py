@@ -12,7 +12,11 @@ to a flash. Exit status is 0 only when every display that was scored passes.
 
 A detector is a function taking the analysed slice of the original trace and of
 one display trace and returning (detections, stray_count), with frames counted
-from the start of the slice. Add one to DETECTORS to compare it.
+from the start of the slice. One that needs more than the two traces sets
+`reads_series = True` on itself and is given instead, for the source and for
+the display, a core.detect_v1.RoiSeries of the same slice: the trace, the
+colour means, the 8 x 8 thumbnails and the lost flags. Add a detector to
+DETECTORS to compare it.
 """
 
 import argparse
@@ -23,6 +27,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from core import detect_v1 as v1  # noqa: E402
 from core.detection import apply_min_spacing, find_falling, find_rising  # noqa: E402
 from core.edges import characterize_signal  # noqa: E402
 from core.latency import default_max_latency_frames, pair_transitions  # noqa: E402
@@ -63,7 +68,17 @@ def detect_v0(orig: np.ndarray, disp: np.ndarray, polarity: str):
     return detections, len(unmatched_disp)
 
 
-DETECTORS = {"v0": detect_v0}
+def detect_v1(original: v1.RoiSeries, display: v1.RoiSeries, polarity: str):
+    """core/detect_v1.py: source-triggered, local baseline, reads the grid.
+    It reports a display frame only for a source transition, so it never
+    leaves a display transition unattached."""
+    flashes = v1.detect(original, display)
+    return [Detection(f.source, f.display) for f in flashes if f.polarity == polarity], 0
+
+
+detect_v1.reads_series = True
+
+DETECTORS = {"v0": detect_v0, "v1": detect_v1}
 
 
 def clips_to_score(which: str) -> list[ReferenceClip]:
@@ -77,12 +92,27 @@ def clips_to_score(which: str) -> list[ReferenceClip]:
     return clips
 
 
+def roi_series(clip: ReferenceClip, key: str) -> v1.RoiSeries:
+    """The analysed slice of everything a clip stores for one ROI; `key` is
+    "original" or "display_<name>"."""
+    return v1.RoiSeries(
+        mean=clip.analysed(clip.arrays[f"{key}_mean"]),
+        bgr=clip.analysed(clip.arrays[f"{key}_bgr"]),
+        grid=clip.analysed(clip.arrays[f"{key}_grid"]),
+        lost=clip.analysed(clip.lost(key)),
+    )
+
+
 def score_clip(clip: ReferenceClip, detect) -> list[tuple[str, Score]]:
     """Run a detector over each display of a clip and score it."""
-    orig = clip.analysed(clip.original_mean())
+    reads_series = getattr(detect, "reads_series", False)
+    orig = roi_series(clip, "original") if reads_series else clip.analysed(clip.original_mean())
     scores = []
     for display in clip.display_names:
-        disp = clip.analysed(clip.display_mean(display))
+        if reads_series:
+            disp = roi_series(clip, f"display_{display}")
+        else:
+            disp = clip.analysed(clip.display_mean(display))
         detections: list[Detection] = []
         stray = 0
         for polarity in clip.truth_polarities:

@@ -38,9 +38,9 @@ brightness traces.
 | `*_bgr` | float32 x 3 | Mean of each colour channel (blue, green, red) |
 | `*_grid` | uint8 8 x 8 x 3 | The ROI averaged down to an 8 x 8 colour thumbnail |
 
-`*_mean` is what today's detector reads. The colour means and the thumbnail are
-there so a detector that uses colour or position inside the ROI can be
-developed without the video. A method needing more detail than an 8 x 8
+`*_mean` is what the detector in the app reads. The colour means and the
+thumbnail are there so a detector that uses colour or position inside the ROI
+can be developed without the video; detector v1 reads all three. A method needing more detail than an 8 x 8
 thumbnail needs the footage again.
 
 `<id>.json` holds:
@@ -112,7 +112,8 @@ A flash is correct when the detector reports it with both frames inside what
 the truth accepts. The run passes only when every flash of every display is
 correct, with no flash reported that isn't labelled and no display transition
 left unattached. The detector shipped through 0.2.x (`v0`) fails; that is the
-starting point this library exists to improve on.
+starting point this library exists to improve on. `--detector v1` scores
+`core/detect_v1.py`; its results are under "Results: detector v1 beside 0.2.x".
 
 The synthetic clips below are scored after the recorded ones. `--clips recorded`
 or `--clips synthetic` scores one kind only; the exit status covers what was
@@ -197,6 +198,76 @@ On two glare flashes it reports the frame before the response.
 
 These clips test the detector's rules, not its tuning for real cameras: a
 detector that passes all of them still has to pass the recorded clips.
+
+## Results: detector v1 beside 0.2.x
+
+`uv run python scripts/reference_score.py --detector v1 --verbose`.
+`core/detect_v1.py` is not used by the app; `DESIGN.md` describes its rules.
+Each cell is correct / wrong / missed, then the stray display markers; v1
+reports a display frame only for a source transition, so it has no strays.
+
+| Clip | Display | Flashes | 0.2.x (`v0`) | Stray | v1 | Stray | v1 result |
+|---|---|---|---|---|---|---|---|
+| `batch-001/49279648` | a | 49 | 26 / 23 / 0 | 53 | 49 / 0 / 0 | 0 | pass |
+| `batch-001/49279648` | b | 49 | 48 / 1 / 0 | 8 | 49 / 0 / 0 | 0 | pass |
+| `batch-002/524fef50` | a | 32 | 0 / 0 / 32 | 39 | 32 / 0 / 0 | 0 | pass |
+| `batch-003/5955484c` | a | 36 | 35 / 1 / 0 | 4 | 36 / 0 / 0 | 0 | pass |
+| `batch-003/a5a7c598` | a | 16 | 0 / 16 / 0 | 16 | 16 / 0 / 0 | 0 | pass |
+| `single-step` | a | 30 | 30 / 0 / 0 | 0 | 30 / 0 / 0 | 0 | pass |
+| `scanline-ramp` | a | 32 | 32 / 0 / 0 | 0 | 32 / 0 / 0 | 0 | pass |
+| `staircase-dip` | a | 34 | 0 / 34 / 0 | 59 | 34 / 0 / 0 | 0 | pass |
+| `strobing` | a | 30 | 30 / 0 / 0 | 430 | 30 / 0 / 0 | 0 | pass |
+| `creeping-dark-level` | a | 30 | 0 / 30 / 0 | 0 | 30 / 0 / 0 | 0 | pass |
+| `slow-fade` | a | 28 | 0 / 28 / 0 | 1 | 28 / 0 / 0 | 0 | pass |
+| `glare` | a | 30 | 28 / 2 / 0 | 0 | 30 / 0 / 0 | 0 | pass |
+| `stripe-swap` | a | 30 | 0 / 30 / 0 | 0 | 30 / 0 / 0 | 0 | pass |
+| `soft-source` | a | 30 | 0 / 0 / 30 | 30 | 30 / 0 / 0 | 0 | pass |
+| `moving-camera` | a | 36 | 36 / 0 / 0 | 0 | 36 / 0 / 0 | 0 | pass |
+| `no-response` | a | 24 | 24 / 0 / 0 | 0 | 24 / 0 / 0 | 0 | pass |
+
+The scorer counts a flash as wrong both when the detector reports a frame
+outside what the truth accepts and when it reports no display frame for a
+flash that has one. v1 reads every flash of every clip inside what the truth
+accepts. It reports no display frame only on the `no-response` clip, where
+that is the truth.
+
+Where a flash has an `accept` window, v1 does not always report the labelled
+frame. On the recorded clips it reports another accepted frame on 25 of the
+182 flashes:
+
+- `batch-001/49279648`: 5 flashes (2 on display a, 3 on b), one frame after
+  the label on four of them and two frames after on one. The labelled
+  frame's change is 0.7 to 1.2 levels in the colour channel that moves most,
+  which the 1-level floor and the reflection allowance do not let through.
+- `batch-002/524fef50`: 3 flashes, each one frame after the label. On source
+  1360 and 3718 the cells of the first band were already brightening in the
+  frames before it, so v1 does not take them for a band and reports the
+  larger band in the next frame. On source 3947 the labelled frame's change
+  is under what counts.
+- `batch-003/5955484c`: 11 flashes, each at the first frame of the `accept`
+  window, one or two frames before the label: sources 154, 213, 453, 694,
+  873, 933, 963, 993, 1023, 1053 and 1083. The label is the first frame with
+  a band the person labelling was sure of; v1 finds a band in the frame the
+  window opens on.
+- `batch-003/a5a7c598`: 6 flashes. Sources 169 and 199 are read one frame
+  before the label. Source 19 is read one frame after it, the labelled
+  frame's change being under half a level. Source 140 is read one frame
+  after the label and sources 229 and 259 two frames after: the corner that
+  lightens first is on a stripe edge that the hand-held camera keeps moving,
+  so v1 does not take it for a band and reports the larger band that follows.
+
+On `batch-003/5955484c` the ROI holds two bright reflections on the lens. On
+7 flashes (sources 154, 213, 363, 393, 453, 513 and 633) the ROI mean rises
+by 2 to 5 levels two or three frames before the band v1 reports: the whole
+eyepiece lifting, or the edge of a reflection brightening. v1 passes those
+frames over for the band (`DESIGN.md`, rule 7). The 0.2.x detector gets one
+flash of this clip wrong, source 633, which it reads at frame 638 against a
+label of 640, and it leaves 4 display transitions attached to no flash.
+
+On `slow-fade` the pass depends on the noise drawn. Generated with 20 other
+random seeds, 1 fade in 560 is read one frame after the last accepted frame:
+that frame is defined as 6 noise standard deviations above dark before noise
+is added, and v1 needs 4.5 after. The other ten scenarios pass with all 20.
 
 ## Adding a clip
 
