@@ -1,3 +1,9 @@
+"""Pairing of the two ROIs' transitions into latency measurements.
+
+This is part of the 0.2.x detector. The app no longer uses it; it is kept for
+`scripts/reference_score.py --detector v0` only.
+"""
+
 from dataclasses import dataclass
 
 from core.edges import TransitionEdge, W_DROPPED_FRAME

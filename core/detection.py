@@ -1,6 +1,9 @@
 """
 Derivative-based transition detection on a brightness trace.
 
+This is part of the 0.2.x detector. The app no longer uses it; it is kept for
+`scripts/reference_score.py --detector v0` only.
+
 Pure NumPy, no Qt — usable from the GUI and from tests alike.
 
 A transition exists where a single frame-to-frame brightness step exceeds

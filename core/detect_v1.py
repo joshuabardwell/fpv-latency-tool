@@ -2,10 +2,11 @@
 Detector v1: finds each transition of the source, then the first frame in
 which the display shows any change caused by it.
 
-Pure NumPy, no Qt. Not used by the app: the analysis still runs
-core/detection.py, core/edges.py and core/latency.py. This module is scored
-against the reference library by `scripts/reference_score.py --detector v1`
-and is described in DESIGN.md ("Detector v1").
+Pure NumPy, no Qt. This is the detector the app's Analyze runs: the graph
+calls `detect` once per analysis and core/analysis.py turns its flashes into
+the measurements shown. The same function is scored against the reference
+library by `scripts/reference_score.py --detector v1`, and is described in
+DESIGN.md ("Detector v1").
 
 What it reads, per ROI and per frame (the arrays a reference clip stores):
 the ROI's mean gray brightness, its mean colour, its 8 x 8 colour thumbnail,
@@ -49,6 +50,9 @@ A display change that follows no source transition is never reported.
 from dataclasses import dataclass
 
 import numpy as np
+
+# The detector's name, as written to the sidecar and the CSV.
+VERSION = "v1"
 
 # ── Constants ────────────────────────────────────────────────────────────────
 #

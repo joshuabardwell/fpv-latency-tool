@@ -1,47 +1,26 @@
 """
-Human-readable rendering of core.edges' warning slugs: a short label for the
-quality banner, and a sentence saying what was actually seen and why it matters
-for trusting the number. The slugs themselves name the *check*, which tells a
-reader of the code what fired but tells a user of the app nothing.
+Human-readable rendering of the per-measurement warning slugs: a short label
+for the quality banner, and a sentence saying what was actually seen and why it
+matters for trusting the number. The slugs themselves name the *check*, which
+tells a reader of the code what fired but tells a user of the app nothing.
 
 Only the UI translates: the CSV keeps the slugs, which are greppable and stable
 in a way a sentence is not.
 """
 
-from core.edges import (
-    W_AMBIGUOUS_EDGE,
-    W_DROPPED_FRAME,
-    W_LOW_SNR,
-    W_SLOW_RAMP,
-    W_UNSTEADY_LEVEL,
-)
+from core.analysis import W_NO_READING
+from core.timing import W_DROPPED_FRAME
 
 # Keyed by the imported constants so renaming a slug breaks loudly here instead
 # of silently falling back to raw text.
 WARNING_TEXT = {
-    W_UNSTEADY_LEVEL: (
-        "Drifting levels",
-        "the brightness either side of this transition was still drifting "
-        "rather than holding steady, so the levels this measurement is "
-        "compared against are approximate. Common when the device under test "
-        "has auto-exposure.",
-    ),
-    W_LOW_SNR: (
-        "Low contrast",
-        "the brightness step is small next to the image noise, so the exact "
-        "first-lit and fully-lit frames are uncertain. Often means the ROI "
-        "holds too little of its screen.",
-    ),
-    W_AMBIGUOUS_EDGE: (
-        "Ambiguous start",
-        "brightness crossed the first-light threshold more than once, so "
-        "there is more than one candidate for the frame light first appeared. "
-        "Usually movement during the transition.",
-    ),
-    W_SLOW_RAMP: (
-        "Never settles",
-        "the brightness is still changing when the next transition arrives, "
-        "so the fully-lit frame is approximate rather than measured.",
+    W_NO_READING: (
+        "No reading",
+        # The detector's own reason replaces this where there is one (see
+        # warning_tooltip): it says which of its two cases applied.
+        "the detector found no change of the display it could attribute to "
+        "this flash, so the flash has no latency and is left out of the "
+        "statistics.",
     ),
     W_DROPPED_FRAME: (
         "Dropped frame",
@@ -61,10 +40,16 @@ def warning_label(slug: str) -> str:
     return entry[0] if entry else slug
 
 
-def warning_tooltip(warnings) -> str:
-    """One line per flag: label, then what was seen and why it matters."""
+def warning_tooltip(warnings, details=None) -> str:
+    """One line per flag: label, then what was seen and why it matters.
+    `details` maps a slug to text specific to the measurement, which is shown
+    in place of the general sentence (Measurement.warning_details)."""
+    details = details or {}
     lines = []
     for slug in warnings:
         entry = WARNING_TEXT.get(slug)
-        lines.append(f"{entry[0]} — {entry[1]}" if entry else slug)
+        if entry is None:
+            lines.append(slug)
+        else:
+            lines.append(f"{entry[0]} — {details.get(slug, entry[1])}")
     return "\n".join(lines)

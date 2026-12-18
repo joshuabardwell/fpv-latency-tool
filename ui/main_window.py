@@ -1,13 +1,12 @@
 """
 Main window: builds the layout, wires the parts together and runs the
 top-level flow — opening a clip, scrubbing with in/out points, ROI selection
-with live brightness readout, threaded brightness extraction, the detection
-parameters, the per-clip settings sidecar, the message line and CSV export.
+with live brightness readout, threaded brightness extraction, the per-clip
+settings sidecar, the message line and CSV export.
 
 The parts with their own module: the two results panels (ui/results_panel.py),
-manual transition editing (ui/edit_controller.py), the auto / user-set /
-one-shot rule for Min ΔBrightness and Max Latency (ui/overridable_setting.py),
-and the command line (ui/cli.py; `main` below is its entry point).
+manual transition editing (ui/edit_controller.py) and the command line
+(ui/cli.py; `main` below is its entry point).
 
 Keyboard shortcuts are listed in README.md and in the in-app help (F1 / ?).
 Architecture and data flow are described in DESIGN.md.
@@ -15,7 +14,6 @@ Architecture and data flow are described in DESIGN.md.
 
 import os
 import time
-from types import SimpleNamespace
 
 import numpy as np
 from PyQt6.QtCore import Qt, QTimer
@@ -43,20 +41,20 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
-    QSpinBox,
     QSplitter,
     QVBoxLayout,
     QWidget,
 )
 
-from core.edges import DEFAULT_SIGMA_K, W_LOW_SNR
+from core.analysis import detection_warnings
+from core.detect_v1 import RoiSeries
 from core.export import write_pairs_csv
 from core.extractor import BrightnessExtractor
 from core.timing import UNKNOWN_TIMING, analyze_timestamps, clip_warnings
-from core.latency import default_max_latency_frames
 from core.roi import ROI
 from core.session import (
     BACKUP_SUFFIX,
+    SIDECAR_VERSION,
     ClipFingerprint,
     SessionState,
     belongs_to,
@@ -68,11 +66,10 @@ from core.session import (
 )
 from core.video_io import VideoReader
 from ui import cli, crash_handler, focus, palette
-from ui.brightness_graph import AUTO_MAX_LATENCY, BrightnessGraphWidget
+from ui.brightness_graph import BrightnessGraphWidget
 from ui.edit_controller import ManualEditController
 from ui.edit_panel import TransitionEditPanel
 from ui.frame_image import bgr_to_qpixmap
-from ui.overridable_setting import OverridableSetting, clamp_to_spin
 from ui.results_panel import (
     EXCLUDE_COL,
     MANUAL_COL,
@@ -95,6 +92,15 @@ from ui.warning_text import WARNING_TEXT  # noqa: F401
 # Message line (MainWindow._post_message). How long any message protects itself
 # from being replaced by a routine or progress message, in seconds.
 MESSAGE_HOLD_S = 6.0
+
+# What the 0.2.x window called the detection settings a version-1 sidecar
+# carries (core.session.LEGACY_SETTINGS), for the notice that they were ignored.
+LEGACY_SETTING_LABELS = {
+    "min_delta": "Min ΔBrightness",
+    "min_spacing": "Min Spacing",
+    "edge_sigma": "Edge Sensitivity",
+    "max_latency": "Max Latency",
+}
 # Information and warning match the quality banner; red is for failures.
 _INFO_COLOR = "#9a9a9a"
 MESSAGE_COLORS = {
@@ -102,6 +108,12 @@ MESSAGE_COLORS = {
     "warning": palette.css(palette.WARNING),
     "error": "#ff5a5a",
 }
+
+
+def clamp_to_spin(spin, value):
+    """`value` limited to the range `spin` can show. A setting the control
+    cannot display must never be the one in effect."""
+    return min(max(value, spin.minimum()), spin.maximum())
 
 
 class MainWindow(QMainWindow):
@@ -152,11 +164,11 @@ class MainWindow(QMainWindow):
         self._pending_results_polarity: str | None = None
 
         # Signature of the pair list the panels' exclusion sets were built
-        # against: (orig_frame, disp_frame) per pair, per direction. Exclusions
-        # are positional, so they are cleared when — and only when — this
-        # actually changes. A nudge cannot change it (pairing keys on anchors,
-        # which nudging never touches), so a review pass no longer throws away
-        # the Exclude ticks it has already made.
+        # against: Measurement.key per flash, per direction. Exclusions are
+        # positional, so they are cleared when — and only when — this actually
+        # changes. A nudge cannot change it (the key is built from the
+        # detector's frames, which nudging never touches), so a review pass
+        # does not throw away the Exclude ticks it has already made.
         self._pair_signature: tuple | None = None
 
         self._sidecar_enabled: bool = True
@@ -167,6 +179,9 @@ class MainWindow(QMainWindow):
         # footage: it was not restored, and is moved to .bak before this
         # session's first save replaces it.
         self._sidecar_is_foreign: bool = False
+        # The sidecar that was restored is a 0.2.x one: it is moved to its
+        # .bak name before this session's first save.
+        self._sidecar_is_old: bool = False
         self._sidecar_timer = QTimer(self)
         self._sidecar_timer.setSingleShot(True)
         self._sidecar_timer.setInterval(500)
@@ -186,10 +201,6 @@ class MainWindow(QMainWindow):
         self._current_playhead_pair = None
 
         self._build_ui()
-        # Min ΔBrightness and Max Latency each have an automatic value, a
-        # user-set value and a one-shot command-line value.
-        self._delta_override = OverridableSetting(self.delta_spin)
-        self._max_latency_override = OverridableSetting(self.max_latency_spin)
         # Owns the manual edits (core.manual), which the sidecar persists.
         self._edits = ManualEditController(
             self.brightness_graph, self.edit_panel, parent=self)
@@ -344,68 +355,6 @@ class MainWindow(QMainWindow):
         self.frame_view = RoiFrameView()
         layout.addWidget(self.frame_view, stretch=1)
 
-        # ── Detection parameters ──────────────────────────────────────────
-        detection_group = QGroupBox("Detection Parameters")
-        detection_group_layout = QHBoxLayout(detection_group)
-
-        self.delta_label = QLabel("Min ΔBrightness:")
-        self.delta_spin = QSpinBox()
-        self.delta_spin.setRange(1, 255)
-        self.delta_spin.setValue(10)
-        self.delta_spin.setToolTip("Minimum per-frame brightness change to count as a transition")
-        self.delta_spin.setEnabled(False)
-
-        self.spacing_label = QLabel("Min Spacing:")
-        self.spacing_spin = QSpinBox()
-        self.spacing_spin.setRange(1, 9999)
-        self.spacing_spin.setValue(1)
-        self.spacing_spin.setSuffix(" fr")
-        self.spacing_spin.setToolTip("Minimum frames between two transitions of the same type on the same signal")
-        self.spacing_spin.setEnabled(False)
-
-        self.max_latency_label = QLabel("Max Latency:")
-        self.max_latency_spin = QSpinBox()
-        self.max_latency_spin.setRange(0, 9999)
-        self.max_latency_spin.setValue(0)
-        self.max_latency_spin.setSuffix(" fr")
-        self.max_latency_spin.setSpecialValueText("unlimited")
-        self.max_latency_spin.setToolTip(
-            "Maximum frames between Original and Display transition to form a pair (0 = no limit)"
-        )
-        self.max_latency_spin.setEnabled(False)
-
-        self.edge_sigma_label = QLabel("Edge Sensitivity:")
-        self.edge_sigma_spin = QDoubleSpinBox()
-        self.edge_sigma_spin.setRange(0.0, 20.0)
-        self.edge_sigma_spin.setSingleStep(0.5)
-        self.edge_sigma_spin.setDecimals(1)
-        self.edge_sigma_spin.setValue(DEFAULT_SIGMA_K)
-        self.edge_sigma_spin.setSuffix(" σ")
-        self.edge_sigma_spin.setToolTip(
-            "How far above the noise a signal must move to count as changing.\n"
-            "Higher = first-light later and fully-lit earlier (a narrower\n"
-            "measured transition). Has no effect on noise-free footage."
-        )
-        self.edge_sigma_spin.setEnabled(False)
-
-        self.max_latency_auto_btn = QPushButton("Auto")
-        self.max_latency_auto_btn.setToolTip(
-            "Sets Max Latency to 1/2 the measured period of the test signal."
-        )
-        self.max_latency_auto_btn.setEnabled(False)
-
-        detection_group_layout.addWidget(self.delta_label)
-        detection_group_layout.addWidget(self.delta_spin)
-        detection_group_layout.addWidget(self.spacing_label)
-        detection_group_layout.addWidget(self.spacing_spin)
-        detection_group_layout.addWidget(self.max_latency_label)
-        detection_group_layout.addWidget(self.max_latency_spin)
-        detection_group_layout.addWidget(self.max_latency_auto_btn)
-        detection_group_layout.addWidget(self.edge_sigma_label)
-        detection_group_layout.addWidget(self.edge_sigma_spin)
-        detection_group_layout.addStretch()
-        layout.addWidget(detection_group)
-
         # ── Brightness graph ──────────────────────────────────────────────
         self.brightness_graph = BrightnessGraphWidget()
         layout.addWidget(self.brightness_graph)
@@ -444,7 +393,8 @@ class MainWindow(QMainWindow):
         self.prev_trans_button.setToolTip("Jump to previous transition (Up)")
         self.prev_trans_button.setEnabled(False)
         self.prev_unmatched_button = QPushButton("<< Unmatched")
-        self.prev_unmatched_button.setToolTip("Jump to previous unmatched transition")
+        self.prev_unmatched_button.setToolTip(
+            "Jump to the previous flash with no confident reading")
         self.prev_unmatched_button.setEnabled(False)
         self.prev_button = QPushButton("<< Frame")
         # Top to bottom: Transition (nearest the graph above), Unmatched,
@@ -467,7 +417,8 @@ class MainWindow(QMainWindow):
         self.next_trans_button.setToolTip("Jump to next transition (Down)")
         self.next_trans_button.setEnabled(False)
         self.next_unmatched_button = QPushButton("Unmatched >>")
-        self.next_unmatched_button.setToolTip("Jump to next unmatched transition")
+        self.next_unmatched_button.setToolTip(
+            "Jump to the next flash with no confident reading")
         self.next_unmatched_button.setEnabled(False)
         self.next_button = QPushButton("Frame >>")
         right_col = QVBoxLayout()
@@ -588,12 +539,6 @@ class MainWindow(QMainWindow):
         self.analyze_btn.clicked.connect(self._on_analyze_clicked)
         self.cancel_btn.clicked.connect(self._on_cancel_clicked)
         self.polarity_combo.currentIndexChanged.connect(self._on_polarity_changed)
-        self.delta_spin.valueChanged.connect(self._on_delta_spin_changed)
-        self.spacing_spin.valueChanged.connect(lambda v: self.brightness_graph.set_min_spacing(v))
-        # No auto-computed default, so this needs no OverridableSetting.
-        self.edge_sigma_spin.valueChanged.connect(lambda v: self.brightness_graph.set_sigma_k(v))
-        self.max_latency_spin.valueChanged.connect(self._on_max_latency_spin_changed)
-        self.max_latency_auto_btn.clicked.connect(self._on_max_latency_auto_clicked)
         self.brightness_graph.pairs_updated.connect(self._update_pairs_label)
         self.brightness_graph.pairs_updated.connect(self._update_export_csv_enabled)
         self.brightness_graph.pairs_updated.connect(self._update_fps_verify_row)
@@ -608,9 +553,9 @@ class MainWindow(QMainWindow):
         self._edits.message.connect(self._post_message)
         self._edits.frame_requested.connect(self.show_frame)
 
-        # Sidecar persistence. The detection spinboxes need no entry here: they
-        # all drive a redetect, and _on_pairs_rebuilt schedules a save at the
-        # end of one. These are the settings that change without one.
+        # Sidecar persistence. A manual edit re-runs the pipeline, and
+        # _on_pairs_rebuilt schedules a save at the end of that. These are the
+        # settings that change without one.
         self._sidecar_timer.timeout.connect(self._save_sidecar)
         self.fps_spin.valueChanged.connect(lambda _: self._schedule_sidecar_save())
         self.polarity_combo.currentIndexChanged.connect(lambda _: self._schedule_sidecar_save())
@@ -679,8 +624,6 @@ class MainWindow(QMainWindow):
         self._playback_timer.stop()
         self._stop_extractor()
         self._clear_brightness()
-        self._delta_override.reset()
-        self._max_latency_override.reset()
         if self.reader is not None:
             self.reader.release()
         self.reader = new_reader
@@ -780,6 +723,7 @@ class MainWindow(QMainWindow):
         self._analyzed_once = False
         self._sidecar_timer.stop()
         self._sidecar_is_foreign = False
+        self._sidecar_is_old = False
         if not self._sidecar_enabled or self.reader is None:
             return
         state = load_session(self.reader.metadata.path)
@@ -800,18 +744,24 @@ class MainWindow(QMainWindow):
             ))
             return
         warnings = self._apply_settings(state, source="sidecar")
-        # A restored threshold is a decision, not a default: without these the
-        # auto-compute in _on_extract_finished would overwrite it on Analyze.
-        if state.min_delta is not None:
-            self._delta_override.user_set = True
-        if state.max_latency is not None:
-            self._max_latency_override.user_set = True
         self._edits.load(state.manual_edits)
         edit_count = len(self._edits.edits)
+        name = sidecar_path_for(self.reader.metadata.path).name
         notice = (
-            f"Restored settings from {sidecar_path_for(self.reader.metadata.path).name}"
+            f"Restored settings from {name}"
             + (f" ({edit_count} manual edits)" if edit_count else "")
         )
+        if state.version != SIDECAR_VERSION:
+            # Written by 0.2.x. What it held for that detector is said once,
+            # here; the file is kept under its .bak name when this session
+            # first saves (see _save_sidecar), since the new one cannot carry
+            # it.
+            self._sidecar_is_old = True
+            warnings = warnings + self._old_sidecar_warnings(state)
+            notice += (
+                f". It was saved by an earlier version and will be kept as "
+                f"{name}{BACKUP_SUFFIX} when new settings are saved"
+            )
         if warnings:
             # One message carrying both, warnings first: the notice alone used
             # to replace them, and an off-frame ROI has to be seen before the
@@ -819,6 +769,23 @@ class MainWindow(QMainWindow):
             self._post_open_warning(warnings, notice)
         else:
             self._post_message(notice)
+
+    @staticmethod
+    def _old_sidecar_warnings(state: SessionState) -> list[str]:
+        """What a 0.2.x sidecar held that this version does not use."""
+        out: list[str] = []
+        names = [LEGACY_SETTING_LABELS[key] for key in state.ignored_settings]
+        if names:
+            verb = "is no longer used and was" if len(names) == 1 else "are no longer used and were"
+            out.append(f"{', '.join(names)} {verb} ignored")
+        dropped = state.dropped_deletions
+        if dropped:
+            out.append(
+                f"{dropped} deleted transition{'' if dropped == 1 else 's'} "
+                f"{'was' if dropped == 1 else 'were'} dropped (a deletion now "
+                "removes a whole flash)"
+            )
+        return out
 
     def _post_open_warning(self, warnings: list[str], notice: str) -> None:
         """The warning-level message a sidecar read ends open_file with. Kept
@@ -848,14 +815,6 @@ class MainWindow(QMainWindow):
             roi_original=as_tuple(roi_orig),
             roi_display=as_tuple(roi_disp),
             direction=self.polarity_combo.currentData(),
-            # An auto-computed threshold is saved as None. A number would come
-            # back through _load_sidecar as a user decision and pin it, so the
-            # reopened clip would stop recomputing what the original session
-            # computed.
-            min_delta=self._delta_override.saved_value(),
-            min_spacing=self.spacing_spin.value(),
-            edge_sigma=self.edge_sigma_spin.value(),
-            max_latency=self._max_latency_override.saved_value(),
             in_point=self.timeline.in_point,
             out_point=self.timeline.out_point,
             manual_edits=list(self._edits.edits),
@@ -880,13 +839,16 @@ class MainWindow(QMainWindow):
         if not self._sidecar_enabled or not self._analyzed_once or self.reader is None:
             return
         try:
-            if self._sidecar_is_foreign:
+            if self._sidecar_is_foreign or self._sidecar_is_old:
                 # The file beside this clip was written for different footage
-                # and was not restored. Keep that review recoverable instead of
-                # overwriting it. If the move fails nothing is written, and the
-                # flag stays set so the next save tries again.
+                # and was not restored, or was written by 0.2.x and holds
+                # settings and deletions the new file cannot. Keep it
+                # recoverable instead of overwriting it. If the move fails
+                # nothing is written, and the flag stays set so the next save
+                # tries again.
                 set_aside_session(self.reader.metadata.path)
                 self._sidecar_is_foreign = False
+                self._sidecar_is_old = False
             path = save_session(self.reader.metadata.path, self._current_session_state())
         except OSError as e:
             # Read-only media, a full disk, a network share that went away. The
@@ -1018,19 +980,21 @@ class MainWindow(QMainWindow):
         """Navigation and editing keys, reached only when no focused widget
         consumed them (a focused spinbox keeps its own arrow/Home/End handling).
 
-        The editing layer sits on Shift+arrows plus M and Delete, all of which
-        were free: this method has only ever dispatched on unmodified keys.
-        Vertically the keys choose WHICH point (first-light / fully-lit),
-        horizontally they MOVE it. Plain arrows stay pure playhead stepping —
-        they are how the user checks a marker against the footage, and taking
-        them would cost the loop the whole feature exists for."""
+        The editing layer sits on Shift+Left/Right plus M and Delete. Plain
+        arrows stay pure playhead stepping — they are how the user checks a
+        marker against the footage, and taking them would cost the loop the
+        whole feature exists for."""
         mods = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
         if mods == Qt.KeyboardModifier.ShiftModifier:
             shift_handler = {
                 Qt.Key.Key_Left:  lambda: self._edits.nudge_selected(-1),
                 Qt.Key.Key_Right: lambda: self._edits.nudge_selected(1),
-                Qt.Key.Key_Up:    lambda: self._edits.select_end("first"),
-                Qt.Key.Key_Down:  lambda: self._edits.select_end("full"),
+                # These chose between a transition's two points when it had
+                # two. They are kept inert rather than left to fall through
+                # to the plain Up/Down below, which would move the playhead
+                # and the selection under a habitual key press.
+                Qt.Key.Key_Up:    lambda: None,
+                Qt.Key.Key_Down:  lambda: None,
             }.get(event.key())
             if shift_handler is not None:
                 shift_handler()
@@ -1160,15 +1124,22 @@ class MainWindow(QMainWindow):
             "\n"
             "CORRECTING A TRANSITION\n"
             "Shift+Left / Right   Move the selected marker one frame\n"
-            "Shift+Up / Down      Select first-light / fully-lit\n"
             "M                    Move the selected marker to the playhead\n"
-            "Delete               Delete the selected transition / restore it\n"
+            "Delete               Delete the selected Original transition and\n"
+            "                     its flash / restore it\n"
             "Esc                  Clear the selection\n"
             "\n"
-            "Walk the transitions with Up/Down, step either side of a marker\n"
-            "with Left/Right to check it against the video, and correct it with\n"
-            "the keys above. Corrections survive every parameter change and are\n"
-            "saved beside the clip.\n"
+            "Each marker is the first frame that shows the change. Walk the\n"
+            "transitions with Up/Down, step either side of a marker with\n"
+            "Left/Right to check it against the video, and correct it with the\n"
+            "keys above. A Display marker cannot be deleted: move it, or tick\n"
+            "Exclude on its row. Corrections are saved beside the clip and kept\n"
+            "when the clip is analyzed again.\n"
+            "\n"
+            "A flash marked red has no confident reading: the display showed no\n"
+            "change the detector could tie to it. The Unmatched buttons jump\n"
+            "between these. The source's on time and off time must each be\n"
+            "longer than the latency.\n"
             "\n"
             "OTHER\n"
             "Ctrl+Z               Undo last ROI change\n"
@@ -1282,7 +1253,7 @@ class MainWindow(QMainWindow):
             f"Analyzing… {done} / {total} frames ({pct}%)", progress=True)
 
     def _on_extract_finished(
-        self, orig: np.ndarray, disp: np.ndarray, first_frame: int,
+        self, original: RoiSeries, display: RoiSeries, first_frame: int,
         session: int | None = None,
         timestamps: np.ndarray | None = None,
     ) -> None:
@@ -1291,6 +1262,7 @@ class MainWindow(QMainWindow):
         # that belong to state which no longer exists.
         if session is not None and session != self._extraction_session:
             return
+        orig, disp = original.mean, display.mean
         self._brightness_original = orig
         self._brightness_display = disp
         self._extraction_in_point = first_frame
@@ -1307,31 +1279,13 @@ class MainWindow(QMainWindow):
             # produces byte-identical pairs, which the signature comparison in
             # _on_pairs_rebuilt would otherwise treat as nothing having changed.
             self._pair_signature = None
-        # Both parameters are settled before the graph sees the data, so the
-        # pipeline runs once with its final settings. Detecting at the auto
-        # delta first and the user's delta second would rebind manual edits
-        # against a set of anchors the user never asked for.
+        # The detector's settings are fixed; there is nothing to settle here.
+        # This call is where detection runs (on this thread).
         graph = self.brightness_graph
-        # Round the auto value so the integer shown in the spinbox is exactly
-        # the threshold in effect.
-        effective_delta = float(self._delta_override.resolve(
-            lambda: int(round(graph.auto_delta(orig, disp)))))
-        # Auto is half the original period, which only exists once the anchors
-        # have been detected at effective_delta: the graph derives it mid-pass.
-        max_latency_arg = self._max_latency_override.resolve(lambda: AUTO_MAX_LATENCY)
-
         graph.set_data(
-            orig, disp, first_frame, delta=effective_delta, max_latency=max_latency_arg,
+            original, display, first_frame,
             dropped_gaps=self._timing_report.dropped_gaps)
 
-        self._delta_override.show(int(effective_delta))
-        self.delta_spin.setEnabled(True)
-        self._max_latency_override.show(graph.get_max_latency())
-
-        self.spacing_spin.setEnabled(True)
-        self.edge_sigma_spin.setEnabled(True)
-        self.max_latency_spin.setEnabled(True)
-        self.max_latency_auto_btn.setEnabled(True)
         self.prev_trans_button.setEnabled(True)
         self.next_trans_button.setEnabled(True)
         self.prev_unmatched_button.setEnabled(True)
@@ -1346,9 +1300,15 @@ class MainWindow(QMainWindow):
         # completion notice, ahead of it, the way a sidecar's warnings share a
         # message with its restore notice: posted separately, one would
         # replace the other. They are posted here only, once per Analyze, so
-        # a parameter change that re-runs detection never brings them back
-        # over a newer message.
+        # an edit that rebuilds the measurements never brings them back over
+        # a newer message. What the detector could not read comes after them:
+        # no source transitions at all, or most flashes of one direction
+        # without a reading.
+        pinned = self._results_polarity or "both"
         timing_warnings = clip_warnings(self._timing_report, self.fps_spin.value())
+        timing_warnings += detection_warnings(
+            graph.analysis(),
+            ("rising", "falling") if pinned == "both" else (pinned,))
         if count < self._extraction_requested:
             notice = (
                 f"Analysis stopped early — file ended: {count} of "
@@ -1421,26 +1381,26 @@ class MainWindow(QMainWindow):
         return (rise_pairs if direction == "rising" else fall_pairs), fps
 
     def _pairs_signature(self) -> tuple:
-        """What the positional exclusion indices actually depend on: which pairs
-        exist, in which order, per direction."""
+        """What the positional exclusion indices actually depend on: which
+        flashes exist, in which order, per direction. Measurement.key is the
+        detector's frames, so moving a marker does not change it."""
         rise_pairs, fall_pairs, _ = self._current_direction_pairs()
         return tuple(
-            tuple((p.orig_frame, p.disp_frame) for p in pairs)
+            tuple(p.key for p in pairs)
             for pairs in (rise_pairs, fall_pairs)
         )
 
     def _on_pairs_rebuilt(self) -> None:
-        """pairs_updated fired because the pipeline ran again. Exclusions are
-        positions in the pairs list, so they are dropped when the list of pairs
-        itself changed — and only then.
+        """pairs_updated fired because the measurements were rebuilt.
+        Exclusions are positions in the pairs list, so they are dropped when
+        the list of flashes itself changed — and only then.
 
-        Comparing the pair list rather than reacting to the signal matters now
-        that a marker can be nudged mid-review: a nudge re-runs the pipeline but
-        provably cannot re-pair anything (pairing keys on anchors, which nudging
-        never touches), so wiping the user's Exclude ticks on every keypress
-        would make the two features unusable together. A deletion, a threshold
-        change that moves anchors, or a fresh Analyze all do change the list and
-        still clear, which is what the rule was protecting against."""
+        Comparing the list rather than reacting to the signal matters because
+        a marker can be nudged mid-review: a nudge rebuilds the measurements
+        but cannot change which flashes exist, so wiping the user's Exclude
+        ticks on every keypress would make the two features unusable together.
+        A deletion or a fresh Analyze do change the list and still clear,
+        which is what the rule was protecting against."""
         signature = self._pairs_signature()
         if signature != self._pair_signature:
             self._pair_signature = signature
@@ -1479,8 +1439,8 @@ class MainWindow(QMainWindow):
         self._apply_playhead_highlight()
 
     def _apply_playhead_highlight(self) -> None:
-        """Tints the results-table row for the playhead's current matched
-        pair (see BrightnessGraphWidget.playhead_pair_changed) and scrolls it
+        """Tints the results-table row for the flash whose marker the playhead
+        is on (see BrightnessGraphWidget.playhead_pair_changed) and scrolls it
         into view unless playback is running. Idempotent and safe to call
         after any table repopulate — always clears first, then re-resolves
         self._current_playhead_pair fresh against the current table, so it
@@ -1502,7 +1462,7 @@ class MainWindow(QMainWindow):
         combined = sorted(
             [(p, i in self.rise_panel.excluded) for i, p in enumerate(rise_pairs)]
             + [(p, i in self.fall_panel.excluded) for i, p in enumerate(fall_pairs)],
-            key=lambda t: t[0].orig_frame,
+            key=lambda t: t[0].orig_first_frame(),
         )
         if not combined:
             return
@@ -1517,7 +1477,9 @@ class MainWindow(QMainWindow):
             path += ".csv"
         name = os.path.basename(path)
         try:
-            write_pairs_csv(path, pairs, fps, excluded_flags=flags)
+            write_pairs_csv(
+                path, pairs, fps, excluded_flags=flags,
+                detector=self.brightness_graph.analysis().detector)
         except OSError as e:
             # Most often the CSV from the previous export is still open in
             # Excel, which holds it locked. Nothing about the session depends
@@ -1534,42 +1496,26 @@ class MainWindow(QMainWindow):
                 f"Could not write {name}:\n{reason}{hint}",
             )
             return
-        self._post_message(
-            f"Exported {len(pairs)} pair{'' if len(pairs) == 1 else 's'} to {name}")
+        read = sum(1 for p in pairs if p.has_reading)
+        unread = len(pairs) - read
+        text = f"Exported {read} pair{'' if read == 1 else 's'}"
+        if unread:
+            text += f" and {unread} flash{'' if unread == 1 else 'es'} with no reading"
+        self._post_message(f"{text} to {name}")
 
     def _update_quality_label(self) -> None:
-        """Report signal shape and measurement trust in two distinct registers,
-        and never assert a cause.
-
-        The per-ROI checks answer "what shape is this signal?", not "is anything
-        wrong". A baseline that moves across the clip is normal when the device
-        under test has auto-exposure — the Display ROI shows that camera's
-        image, so its AE opens up through every dark stretch. Framing, changing
-        light and a nudged camera produce the identical signature, so the tool
-        cannot tell them apart and must not pretend to. It reports what it
-        measured and leaves the cause to the person who set the shot up.
-
-        Whether that reads as information or as a warning is decided by the
-        per-transition flags, which DO answer "is this number trustworthy". On
-        the reference clip every pair measured correctly while the per-ROI check
-        fired, and warning there taught nothing except to ignore the banner.
-        """
+        """The banner under the graph: how many measurements carry a warning,
+        and how many flashes have no reading at all. Hidden when neither."""
         # Pinned polarity, matching the results tables and the CSV — counting
         # over the live pulldown instead would let the banner report pairs the
         # tables aren't showing.
         rise_pairs, fall_pairs, _ = self._current_direction_pairs()
-        pairs = rise_pairs + fall_pairs
-        orig_quality, disp_quality = self.brightness_graph.get_signal_quality()
+        flashes = rise_pairs + fall_pairs
+        pairs = [p for p in flashes if p.has_reading]
         flagged = [p for p in pairs if not p.is_clean()]
+        unread = len(flashes) - len(pairs)
 
-        observations: list[str] = []
-        for name, quality in (("Original", orig_quality), ("Display", disp_quality)):
-            if quality.unstable_baseline:
-                observations.append(f"{name} baseline varies across the clip")
-            if quality.inconsistent_amplitude:
-                observations.append(f"{name} contrast varies between transitions")
-
-        if not observations and not flagged:
+        if not flagged and not unread:
             self.quality_label.setVisible(False)
             self.quality_label.setText("")
             return
@@ -1585,44 +1531,25 @@ class MainWindow(QMainWindow):
                 f"⚠ {len(flagged)} of {len(pairs)} pairs flagged: "
                 + ", ".join(checks) + "."
             )
-        if observations:
-            # The explanation belongs to the observation, not to the register —
-            # an em-dash ties it to "contrast varies" rather than letting it
-            # read as dismissing the ⚠ above, which is about something else.
-            # Offered as the common explanation, never as a diagnosis.
-            sentence = "; ".join(observations)
+        if unread:
             bits.append(
-                sentence[:1].upper() + sentence[1:]
-                + " — normal when the device under test has auto-exposure, "
-                "and compensated for."
-            )
-        # The only flag where ROI framing genuinely is implicated: too little of
-        # the screen inside the box leaves the step buried in the noise.
-        if any(W_LOW_SNR in p.quality_warnings() for p in flagged):
-            bits.append(
-                "Low contrast can mean an ROI holds too little of its screen."
+                f"{unread} of {len(flashes)} flashes have no confident reading "
+                "and are left out of the statistics."
             )
 
         self.quality_label.setText(" ".join(bits))
         self.quality_label.setStyleSheet(
-            "color: %s; font-size: 11px;" % (MESSAGE_COLORS["warning"] if flagged else MESSAGE_COLORS["info"])
-        )
+            f"color: {MESSAGE_COLORS['warning']}; font-size: 11px;")
         self.quality_label.setVisible(True)
 
     def _update_pairs_label(self) -> None:
-        pairs = self.brightness_graph.get_pairs()
-        unmatched_orig, unmatched_disp = self.brightness_graph.get_unmatched_counts()
-        if not pairs and unmatched_orig == 0 and unmatched_disp == 0:
+        pairs, unread = self.brightness_graph.get_reading_counts()
+        if not pairs and not unread:
             self.pairs_label.setText("")
             return
-        text = f"{len(pairs)} pairs"
-        parts = []
-        if unmatched_orig:
-            parts.append(f"{unmatched_orig} unmatched orig")
-        if unmatched_disp:
-            parts.append(f"{unmatched_disp} unmatched disp")
-        if parts:
-            text += "  |  " + ", ".join(parts)
+        text = f"{pairs} pairs"
+        if unread:
+            text += f"  |  {unread} no confident reading"
         self.pairs_label.setText(text)
 
     def _update_fps_verify_row(self) -> None:
@@ -1646,10 +1573,6 @@ class MainWindow(QMainWindow):
         a flag the user actually typed wins and every flag they omitted comes
         from the sidecar. main() relies on that ordering: open_file first, this
         second."""
-        # Each applies to the first analysis only. The namespace itself is
-        # left as main() built it.
-        self._delta_override.one_shot = args.min_delta
-        self._max_latency_override.one_shot = args.max_latency
         if getattr(args, "no_sidecar", False):
             self._sidecar_enabled = False
         # main() calls this straight after open_file. If the sidecar read left
@@ -1658,13 +1581,17 @@ class MainWindow(QMainWindow):
         # line's first, instead of letting the second replace the first.
         pending = self._open_warning
         still_shown = pending is not None and self.message_label.text() == pending[2]
-        warnings = self._apply_settings(args)
+        # Flags of the 0.2.x detector are accepted and do nothing; say so once.
+        legacy = cli.legacy_flags_message(args)
+        warnings = self._apply_settings(args, extra_warnings=[legacy] if legacy else [])
         if warnings and still_shown:
             self._post_message(
                 self._warning_text(warnings + pending[0], pending[1]), "warning")
         self._open_warning = None
 
-    def _apply_settings(self, args, source: str = "cli") -> list[str]:
+    def _apply_settings(
+        self, args, source: str = "cli", extra_warnings: list[str] | None = None,
+    ) -> list[str]:
         """Apply a settings bundle — a CLI namespace or a restored
         SessionState, which carry the same field names precisely so this is the
         only place that knows what any of them mean. A None field means "says
@@ -1672,13 +1599,15 @@ class MainWindow(QMainWindow):
 
         `source` only names things in the warnings: a clamped value restored
         from a settings file must not be reported as a bad command line.
+        `extra_warnings` are the caller's own, posted first in the same
+        message.
 
         Any warnings are posted to the message line and also returned, so
         _load_sidecar can repost them together with its restore notice."""
         def opt(name: str) -> str:
             return f"--{name}" if source == "cli" else f"the saved {name}"
 
-        warnings: list[str] = []
+        warnings: list[str] = list(extra_warnings or [])
 
         def set_spin(spin, value, name: str) -> None:
             # The spinbox clamps to its own range anyway. Doing it here makes
@@ -1720,14 +1649,6 @@ class MainWindow(QMainWindow):
                 f"video frame ({meta.width}x{meta.height}) and will be clipped — "
                 f"check the ROI overlay before trusting results"
             )
-        if args.min_delta is not None:
-            set_spin(self.delta_spin, args.min_delta, "min-delta")
-        if args.min_spacing is not None:
-            set_spin(self.spacing_spin, args.min_spacing, "min-spacing")
-        if args.edge_sigma is not None:
-            set_spin(self.edge_sigma_spin, args.edge_sigma, "edge-sigma")
-        if args.max_latency is not None:
-            set_spin(self.max_latency_spin, args.max_latency, "max-latency")
         if args.in_point is not None:
             self.timeline.set_in_point(args.in_point)
             if self.timeline.in_point != args.in_point:
@@ -1750,21 +1671,12 @@ class MainWindow(QMainWindow):
         return warnings
 
     def _build_cli_command(self) -> str:
-        # Before the first analysis the spinbox holds its widget default,
-        # which was never an effective threshold — printing it would force a
-        # threshold the current session never used. Only a value that has
-        # actually applied (post-analysis, or user-set) reproduces the run.
-        delta_in_effect = self.delta_spin.isEnabled() or self._delta_override.user_set
         return cli.format_command(
             path=self.reader.metadata.path if self.reader is not None else None,
             fps=self.fps_spin.value(),
             roi_original=self.frame_view.get_roi("original"),
             roi_display=self.frame_view.get_roi("display"),
             direction=self.polarity_combo.currentData(),
-            min_delta=self.delta_spin.value() if delta_in_effect else None,
-            min_spacing=self.spacing_spin.value(),
-            edge_sigma=self.edge_sigma_spin.value(),
-            max_latency=self.max_latency_spin.value(),
             in_point=self.timeline.in_point,
             out_point=self.timeline.out_point,
             sidecar=self._sidecar_enabled,
@@ -1793,29 +1705,6 @@ class MainWindow(QMainWindow):
         self.brightness_graph.set_polarity(mode)
         self._update_analyze_button()
 
-    def _on_delta_spin_changed(self, value: int) -> None:
-        # A user-chosen threshold survives re-analysis; only an untouched
-        # spinbox gets the auto-computed value (programmatic updates go
-        # through blockSignals and don't land here).
-        self._delta_override.user_edited()
-        self.brightness_graph.set_delta(float(value))
-
-    def _on_max_latency_spin_changed(self, value: int) -> None:
-        # Same pattern as _on_delta_spin_changed: a user-chosen cap survives
-        # re-analysis; only an untouched spinbox gets the auto-computed value.
-        self._max_latency_override.user_edited()
-        self.brightness_graph.set_max_latency(value)
-
-    def _on_max_latency_auto_clicked(self) -> None:
-        period_fr = self.brightness_graph.get_orig_period_frames("both")
-        value = default_max_latency_frames(period_fr)
-        # Always mark as a deliberate override, even if the computed value
-        # happens to match what's already shown (setValue alone wouldn't
-        # emit valueChanged, and user_set must still flip).
-        self._max_latency_override.user_edited()
-        self._max_latency_override.show(value)
-        self.brightness_graph.set_max_latency(value)
-
     def _on_extract_error(self, msg: str, session: int | None = None) -> None:
         if session is not None and session != self._extraction_session:
             return  # stale error from an invalidated session
@@ -1832,10 +1721,6 @@ class MainWindow(QMainWindow):
         self.next_trans_button.setEnabled(False)
         self.prev_unmatched_button.setEnabled(False)
         self.next_unmatched_button.setEnabled(False)
-        self.delta_spin.setEnabled(False)
-        self.spacing_spin.setEnabled(False)
-        self.max_latency_spin.setEnabled(False)
-        self.max_latency_auto_btn.setEnabled(False)
         self.pairs_label.setText("")
         self.fps_verify_widget.hide()
         self._results_polarity = None
@@ -1887,44 +1772,13 @@ class MainWindow(QMainWindow):
         if frame is not None:
             self._goto_results_frame(frame)
 
-    # Likewise the manual edits and the two overridable settings, which were
-    # plain attributes and methods here before they became objects.
+    # Likewise the manual edits, which were plain attributes and methods here
+    # before they became an object.
     _manual_edits = property(lambda self: self._edits.edits)
     _selection_info = property(lambda self: self._edits.selection_info)
     _delete_selected = property(lambda self: self._edits.delete_selected)
     _reset_selected = property(lambda self: self._edits.reset_selected)
     _reset_all_edits = property(lambda self: self._edits.reset_all)
-
-    @property
-    def _delta_user_set(self) -> bool:
-        return self._delta_override.user_set
-
-    @_delta_user_set.setter
-    def _delta_user_set(self, value: bool) -> None:
-        self._delta_override.user_set = value
-
-    @property
-    def _max_latency_user_set(self) -> bool:
-        return self._max_latency_override.user_set
-
-    @_max_latency_user_set.setter
-    def _max_latency_user_set(self, value: bool) -> None:
-        self._max_latency_override.user_set = value
-
-    @property
-    def _cli_args(self) -> SimpleNamespace:
-        """The one-shot command-line values still waiting for an analysis,
-        under their argparse names; None once consumed. A fresh object on
-        every read: assigning to its fields changes nothing."""
-        return SimpleNamespace(
-            min_delta=self._delta_override.one_shot,
-            max_latency=self._max_latency_override.one_shot,
-        )
-
-    @_cli_args.setter
-    def _cli_args(self, args) -> None:
-        self._delta_override.one_shot = args.min_delta
-        self._max_latency_override.one_shot = args.max_latency
 
     # ----------------------------------------------------------------- close
 

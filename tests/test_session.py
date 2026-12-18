@@ -4,8 +4,12 @@ import random
 
 import pytest
 
+from conftest import sidecar_0_2_text
+from core.detect_v1 import VERSION as DETECTOR_VERSION
 from core.manual import ManualEdit
 from core.session import (
+    LEGACY_SETTINGS,
+    READABLE_VERSIONS,
     SIDECAR_VERSION,
     ClipFingerprint,
     SessionState,
@@ -38,10 +42,6 @@ def test_round_trip(tmp_path):
         roi_original=(10, 20, 30, 40),
         roi_display=(50, 60, 70, 80),
         direction="rising",
-        min_delta=22,
-        min_spacing=6,
-        edge_sigma=2.5,
-        max_latency=120,
         in_point=5,
         out_point=1799,
         manual_edits=[
@@ -74,7 +74,16 @@ def test_a_future_version_reads_as_none(tmp_path):
     recognises — their meaning may have changed underneath it."""
     path = video(tmp_path)
     sidecar_path_for(path).write_text(
-        json.dumps({"version": SIDECAR_VERSION + 1, "min_delta": 20}), encoding="utf-8"
+        json.dumps({"version": SIDECAR_VERSION + 1, "in_point": 20}), encoding="utf-8"
+    )
+    assert load_session(path) is None
+
+
+@pytest.mark.parametrize("version", [0, True, 2.0, "2", None, [2]])
+def test_a_version_that_is_not_one_this_build_reads_is_none(tmp_path, version):
+    path = video(tmp_path)
+    sidecar_path_for(path).write_text(
+        json.dumps({"version": version, "in_point": 20}), encoding="utf-8"
     )
     assert load_session(path) is None
 
@@ -90,11 +99,11 @@ def test_absent_keys_come_back_as_none_not_defaults(tmp_path):
     CLI flag and a restored value be told apart."""
     path = video(tmp_path)
     sidecar_path_for(path).write_text(
-        json.dumps({"version": SIDECAR_VERSION, "min_delta": 20}), encoding="utf-8"
+        json.dumps({"version": SIDECAR_VERSION, "in_point": 20}), encoding="utf-8"
     )
     state = load_session(path)
-    assert state.min_delta == 20
-    assert state.min_spacing is None and state.roi_original is None
+    assert state.in_point == 20
+    assert state.out_point is None and state.roi_original is None
     assert state.manual_edits == []
 
 
@@ -123,25 +132,25 @@ def test_a_bad_scalar_is_dropped_rather_than_failing_the_read(tmp_path):
     sidecar_path_for(path).write_text(
         json.dumps({
             "version": SIDECAR_VERSION,
-            "min_delta": "twenty",
+            "in_point": "twenty",
             "direction": "sideways",
             "roi_display": [1, 2, 3],
-            "min_spacing": 7,
+            "out_point": 7,
         }),
         encoding="utf-8",
     )
     state = load_session(path)
-    assert state.min_spacing == 7
-    assert state.min_delta is None
+    assert state.out_point == 7
+    assert state.in_point is None
     assert state.direction is None
     assert state.roi_display is None
 
 
 def test_save_replaces_an_existing_sidecar(tmp_path):
     path = video(tmp_path)
-    save_session(path, SessionState(min_delta=10))
-    save_session(path, SessionState(min_delta=20))
-    assert load_session(path).min_delta == 20
+    save_session(path, SessionState(in_point=10))
+    save_session(path, SessionState(in_point=20))
+    assert load_session(path).in_point == 20
     assert not sidecar_path_for(path).with_suffix(".json.tmp").exists()
 
 
@@ -161,22 +170,21 @@ MALFORMED = [
     '"manual_edits": "abc"',
     '"manual_edits": {"roi": "display"}',
     '"manual_edits": [5, null, [], "x", 1e999]',
-    '"min_delta": 1e999',
-    '"min_delta": -1e999',
-    '"min_delta": NaN',
-    '"min_delta": [1]',
-    '"min_delta": {"a": 1}',
-    '"min_delta": 1' + "0" * 400,
-    '"max_latency": Infinity',
-    '"min_spacing": 1e999',
+    '"in_point": 1e999',
+    '"in_point": -1e999',
+    '"in_point": NaN',
+    '"in_point": [1]',
+    '"in_point": {"a": 1}',
+    '"in_point": 1' + "0" * 400,
+    '"out_point": Infinity',
+    '"detector": 5',
+    '"detector": ["v1"]',
     '"in_point": 1e999, "out_point": NaN',
     '"fps": NaN',
     '"fps": Infinity',
     '"fps": 1e999',
     '"fps": "fast"',
     '"fps": 1' + "0" * 400,
-    '"edge_sigma": NaN',
-    '"edge_sigma": [3.0]',
     '"direction": ["both"]',
     '"direction": {"both": 1}',
     '"direction": 7',
@@ -204,12 +212,14 @@ MALFORMED = [
 def _assert_clean(state):
     """Whatever came back is safe to hand to the app: right types, finite."""
     assert state is not None
-    for name in ("min_delta", "min_spacing", "max_latency", "in_point", "out_point"):
+    for name in ("in_point", "out_point"):
         value = getattr(state, name)
         assert value is None or (type(value) is int and abs(value) < 2**31), name
-    for name in ("fps", "edge_sigma"):
-        value = getattr(state, name)
-        assert value is None or (type(value) is float and math.isfinite(value)), name
+    assert state.fps is None or (type(state.fps) is float and math.isfinite(state.fps))
+    assert state.version in READABLE_VERSIONS
+    assert state.detector is None or type(state.detector) is str
+    assert set(state.ignored_settings) <= set(LEGACY_SETTINGS)
+    assert type(state.dropped_deletions) is int and state.dropped_deletions >= 0
     for name in ("roi_original", "roi_display"):
         value = getattr(state, name)
         assert value is None or (
@@ -235,14 +245,14 @@ def test_a_malformed_field_never_raises_and_costs_only_itself(tmp_path, fragment
     # The fragment comes last, so where it names one of the good neighbours it
     # replaces it (json keeps the last duplicate key).
     sidecar_path_for(path).write_text(
-        '{"version": %d, "min_spacing": 7, "roi_display": [5, 6, 7, 8], %s}'
+        '{"version": %d, "out_point": 7, "roi_display": [5, 6, 7, 8], %s}'
         % (SIDECAR_VERSION, fragment),
         encoding="utf-8",
     )
     state = load_session(path)
     _assert_clean(state)
-    if '"min_spacing"' not in fragment:
-        assert state.min_spacing == 7
+    if '"out_point"' not in fragment:
+        assert state.out_point == 7
     if '"roi_display"' not in fragment:
         assert state.roi_display == (5, 6, 7, 8)
 
@@ -250,11 +260,12 @@ def test_a_malformed_field_never_raises_and_costs_only_itself(tmp_path, fragment
 def test_non_finite_numbers_never_reach_the_app(tmp_path):
     path = video(tmp_path)
     sidecar_path_for(path).write_text(
-        '{"version": %d, "fps": NaN, "edge_sigma": Infinity, "min_delta": 1e999, '
-        '"max_latency": -Infinity, "in_point": NaN, "out_point": 1e999}' % SIDECAR_VERSION,
+        '{"version": %d, "fps": NaN, "in_point": -Infinity, "out_point": 1e999}'
+        % SIDECAR_VERSION,
         encoding="utf-8",
     )
-    assert load_session(path) == SessionState()
+    # The file names no detector, so that field reads as "not said".
+    assert load_session(path) == SessionState(detector=None)
 
 
 def test_a_bad_roi_costs_only_that_roi(tmp_path):
@@ -297,27 +308,31 @@ WRONG_VALUES = [
     [{"roi": "display", "polarity": "rising", "anchor_frame": {}, "deleted": []}],
 ]
 
+# The four detection settings of a version-1 file are in the list as well:
+# they are not restored, but reading past them must be as total as the rest.
 ALL_KEYS = [
     "fps", "roi_original", "roi_display", "direction", "min_delta", "min_spacing",
     "edge_sigma", "max_latency", "in_point", "out_point", "manual_edits", "clip",
+    "detector",
 ]
 
 
+@pytest.mark.parametrize("version", READABLE_VERSIONS)
 @pytest.mark.parametrize("key", ALL_KEYS)
-def test_every_key_survives_every_wrong_type(tmp_path, key):
+def test_every_key_survives_every_wrong_type(tmp_path, key, version):
     """Each key in turn gets every value in WRONG_VALUES; then all keys get a
     seeded shuffle of them at once. json.dumps writes NaN/Infinity literals,
     which json.loads reads back as the non-finite floats."""
     path = video(tmp_path)
     for value in WRONG_VALUES:
         sidecar_path_for(path).write_text(
-            json.dumps({"version": SIDECAR_VERSION, key: value}), encoding="utf-8"
+            json.dumps({"version": version, key: value}), encoding="utf-8"
         )
         _assert_clean(load_session(path))
 
     rng = random.Random(ALL_KEYS.index(key))
     for _ in range(50):
-        payload = {"version": SIDECAR_VERSION}
+        payload = {"version": version}
         payload.update({k: rng.choice(WRONG_VALUES) for k in ALL_KEYS})
         sidecar_path_for(path).write_text(json.dumps(payload), encoding="utf-8")
         _assert_clean(load_session(path))
@@ -335,7 +350,7 @@ def test_the_fingerprint_round_trips(tmp_path):
     path = video(tmp_path)
     clip = clip_fingerprint(path, frame_count=1800, width=1920, height=1080)
     assert clip == ClipFingerprint(1800, 1920, 1080, len(b"not really a video"))
-    save_session(path, SessionState(min_spacing=3, clip=clip))
+    save_session(path, SessionState(out_point=3, clip=clip))
     assert load_session(path).clip == clip
 
 
@@ -343,7 +358,7 @@ def test_a_sidecar_without_a_fingerprint_is_trusted(tmp_path):
     """Written by a build that did not record one: restored as it always was."""
     path = video(tmp_path)
     sidecar_path_for(path).write_text(
-        json.dumps({"version": SIDECAR_VERSION, "min_delta": 20}), encoding="utf-8"
+        json.dumps({"version": SIDECAR_VERSION, "in_point": 20}), encoding="utf-8"
     )
     state = load_session(path)
     assert state.clip is None
@@ -374,10 +389,85 @@ def test_setting_a_sidecar_aside_keeps_it_and_replaces_an_older_backup(tmp_path)
     assert set_aside_session(path) is None  # nothing to move
 
     backup_path_for(path).write_text("an older backup", encoding="utf-8")
-    save_session(path, SessionState(min_spacing=77))
+    save_session(path, SessionState(out_point=77))
     original = sidecar_path_for(path).read_text(encoding="utf-8")
 
     assert set_aside_session(path) == backup_path_for(path)
     assert backup_path_for(path).name == "clip.mp4.latency.json.bak"
     assert backup_path_for(path).read_text(encoding="utf-8") == original
     assert not sidecar_path_for(path).exists()
+
+
+# ------------------------------------------------ version 2, and reading 0.2.x
+
+def test_the_written_file_is_version_2_and_names_the_detector(tmp_path):
+    path = video(tmp_path)
+    save_session(path, SessionState(fps=240.0, in_point=5))
+    raw = json.loads(sidecar_path_for(path).read_text(encoding="utf-8"))
+    assert raw["version"] == SIDECAR_VERSION == 2
+    assert raw["detector"] == DETECTOR_VERSION == "v1"
+    assert not set(LEGACY_SETTINGS) & set(raw)
+    assert list(raw) == [
+        "version", "detector", "fps", "roi_original", "roi_display",
+        "direction", "in_point", "out_point", "manual_edits",
+    ]
+
+
+def test_a_version_2_file_reads_back_its_detector(tmp_path):
+    path = video(tmp_path)
+    save_session(path, SessionState())
+    state = load_session(path)
+    assert (state.version, state.detector) == (2, "v1")
+    assert state.ignored_settings == () and state.dropped_deletions == 0
+
+
+def test_a_version_2_file_keeps_its_deletions(tmp_path):
+    path = video(tmp_path)
+    edits = [ManualEdit("original", "rising", 400, deleted=True)]
+    save_session(path, SessionState(manual_edits=edits))
+    state = load_session(path)
+    assert state.manual_edits == edits and state.dropped_deletions == 0
+
+
+def test_a_0_2_sidecar_restores_what_still_applies(tmp_path):
+    path = video(tmp_path)
+    sidecar_path_for(path).write_text(sidecar_0_2_text(), encoding="utf-8")
+    state = load_session(path)
+    assert state.version == 1 and state.detector is None
+    assert state.fps == 239.76
+    assert state.roi_original == (10, 20, 30, 40)
+    assert state.roi_display == (50, 60, 70, 80)
+    assert state.direction == "rising"
+    assert (state.in_point, state.out_point) == (5, 1799)
+    assert state.clip == ClipFingerprint(1800, 1920, 1080, 123456)
+
+
+def test_a_0_2_sidecar_names_the_settings_it_held(tmp_path):
+    """min_delta was null in the file (0.2.x computed it), so it is not
+    reported as something the user had set."""
+    path = video(tmp_path)
+    sidecar_path_for(path).write_text(sidecar_0_2_text(), encoding="utf-8")
+    state = load_session(path)
+    assert state.ignored_settings == ("min_spacing", "edge_sigma", "max_latency")
+    for name in LEGACY_SETTINGS:
+        assert not hasattr(state, name)
+
+
+def test_a_0_2_sidecar_keeps_moved_markers_and_drops_deletions(tmp_path):
+    path = video(tmp_path)
+    sidecar_path_for(path).write_text(sidecar_0_2_text(), encoding="utf-8")
+    state = load_session(path)
+    assert state.manual_edits == [
+        ManualEdit("display", "rising", 1162, first_frame=1160, full_frame=1166),
+    ]
+    assert state.dropped_deletions == 2
+
+
+def test_saving_over_a_0_2_sidecar_writes_version_2(tmp_path):
+    path = video(tmp_path)
+    sidecar_path_for(path).write_text(sidecar_0_2_text(), encoding="utf-8")
+    save_session(path, load_session(path))
+    raw = json.loads(sidecar_path_for(path).read_text(encoding="utf-8"))
+    assert raw["version"] == 2 and raw["detector"] == "v1"
+    assert not set(LEGACY_SETTINGS) & set(raw)
+    assert load_session(path).dropped_deletions == 0

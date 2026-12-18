@@ -1,7 +1,7 @@
 import cv2
 import numpy as np
 
-from core.roi import ROI
+from core.roi import GRID, ROI
 
 
 def gradient_frame():
@@ -113,3 +113,47 @@ class TestMeanBrightnessMatchesWholeFrameConversion:
                 x, y = int(rng.integers(0, w)), int(rng.integers(0, h))
                 roi = ROI(x, y, int(rng.integers(1, w - x + 1)), int(rng.integers(1, h - y + 1)))
                 assert roi.mean_brightness(frame) == self.whole_frame_then_slice(roi, frame)
+
+
+class TestStats:
+    """ROI.stats is the one extraction behind the app and the reference
+    library. The expressions below are the ones scripts/reference_extract.py
+    used when the stored clips were made; the stored arrays are float32 (mean,
+    bgr) and uint8 (grid), so that is what is compared."""
+
+    @staticmethod
+    def _as_stored(roi, frame):
+        mean, bgr, grid = roi.stats(frame)
+        return np.float32(mean), np.asarray(bgr, np.float32), np.asarray(grid, np.uint8)
+
+    @staticmethod
+    def _reference(roi, frame):
+        region = frame[roi.y : roi.y + roi.height, roi.x : roi.x + roi.width]
+        return (
+            np.float32(roi.mean_brightness(frame)),
+            region.reshape(-1, 3).mean(axis=0).astype(np.float32),
+            cv2.resize(region, (GRID, GRID), interpolation=cv2.INTER_AREA),
+        )
+
+    def test_bit_identical_to_the_reference_extraction(self):
+        rng = np.random.default_rng(7)
+        for _ in range(40):
+            h, w = int(rng.integers(20, 200)), int(rng.integers(20, 300))
+            frame = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+            rw, rh = int(rng.integers(1, w)), int(rng.integers(1, h))
+            roi = ROI(int(rng.integers(0, w - rw + 1)), int(rng.integers(0, h - rh + 1)), rw, rh)
+            got, want = self._as_stored(roi, frame), self._reference(roi, frame)
+            assert got[0].tobytes() == want[0].tobytes()
+            assert got[1].tobytes() == want[1].tobytes()
+            assert got[2].dtype == np.uint8 and got[2].shape == (GRID, GRID, 3)
+            assert np.array_equal(got[2], want[2])
+
+    def test_mean_is_mean_brightness(self):
+        frame = gradient_frame()
+        roi = ROI(50, 0, 100, 100)
+        assert roi.stats(frame)[0] == roi.mean_brightness(frame)
+
+    def test_empty_region_is_zeros(self):
+        mean, bgr, grid = ROI(500, 500, 10, 10).stats(gradient_frame())
+        assert mean == 0.0 and not bgr.any() and not grid.any()
+        assert grid.shape == (GRID, GRID, 3)

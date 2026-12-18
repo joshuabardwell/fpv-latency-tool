@@ -6,11 +6,13 @@ test is the extraction loop, not Qt's thread machinery, and direct-connected
 signals deliver synchronously without an event loop.
 """
 
+import cv2
 import numpy as np
 
 from core.detection import find_falling, find_rising
 from core.extractor import BrightnessExtractor
-from core.roi import ROI
+from core.detect_v1 import RoiSeries
+from core.roi import GRID, ROI
 from tests.conftest import (
     SYNTH_FRAME_COUNT,
     SYNTH_H,
@@ -35,7 +37,8 @@ def run_extractor(path, in_point, out_point, qapp):
         frame_h=SYNTH_H,
     )
     results, errors, progress = [], [], []
-    ex.extraction_done.connect(lambda o, d, f: results.append((o, d, f)))
+    # The brightness traces; TestSeries below reads the whole series.
+    ex.extraction_done.connect(lambda o, d, f: results.append((o.mean, d.mean, f)))
     ex.error.connect(errors.append)
     ex.progress.connect(lambda done, total: progress.append((done, total)))
     ex.run()
@@ -100,7 +103,7 @@ class TestExtraction:
             frame_h=SYNTH_H * 2,
         )
         results, errors = [], []
-        ex.extraction_done.connect(lambda o, d, f: results.append((o, d)))
+        ex.extraction_done.connect(lambda o, d, f: results.append((o.mean, d.mean)))
         ex.error.connect(errors.append)
         ex.run()
         assert errors == []
@@ -144,7 +147,7 @@ class TestFrameTimestamps:
         ex.run()
         orig, _, _, times = results[0]
         assert times.dtype == np.float64
-        assert len(times) == len(orig) == SYNTH_FRAME_COUNT
+        assert len(times) == len(orig.mean) == SYNTH_FRAME_COUNT
 
     def test_truncated_file_trims_timestamps_with_the_data(self, synth_video, qapp):
         ex = BrightnessExtractor(
@@ -156,4 +159,67 @@ class TestFrameTimestamps:
         ex.extraction_done.connect(lambda *a: results.append(a))
         ex.run()
         orig, _, _, times = results[0]
-        assert len(times) == len(orig) == SYNTH_FRAME_COUNT
+        assert len(times) == len(orig.mean) == SYNTH_FRAME_COUNT
+
+
+def run_for_series(path, in_point, out_point):
+    ex = BrightnessExtractor(
+        path=str(path), in_point=in_point, out_point=out_point,
+        roi_original=ROI_ORIG, roi_display=ROI_DISP,
+        frame_w=SYNTH_W, frame_h=SYNTH_H,
+    )
+    results = []
+    ex.extraction_done.connect(lambda *a: results.append(a))
+    ex.run()
+    return results[0]
+
+
+class TestSeries:
+    """The extractor delivers what detector v1 reads, and the values are the
+    ones the reference library's extraction stores for the same frames."""
+
+    def test_delivers_one_series_per_roi(self, synth_video, qapp):
+        orig, disp, first, _ = run_for_series(synth_video, 0, SYNTH_FRAME_COUNT - 1)
+        for series in (orig, disp):
+            assert isinstance(series, RoiSeries)
+            assert series.mean.shape == (SYNTH_FRAME_COUNT,)
+            assert series.mean.dtype == np.float32
+            assert series.bgr.shape == (SYNTH_FRAME_COUNT, 3)
+            assert series.bgr.dtype == np.float32
+            assert series.grid.shape == (SYNTH_FRAME_COUNT, GRID, GRID, 3)
+            assert series.grid.dtype == np.uint8
+            assert series.lost is None
+
+    def test_bit_identical_to_the_reference_extraction(self, synth_video, qapp):
+        """Read the file again with the expressions
+        scripts/reference_extract.py used when the stored clips were made,
+        into arrays of the stored types."""
+        in_point, out_point = 3, SYNTH_FRAME_COUNT - 2
+        orig, disp, _, _ = run_for_series(synth_video, in_point, out_point)
+        count = out_point - in_point + 1
+        cap = cv2.VideoCapture(str(synth_video))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, in_point)
+        for series, roi in ((orig, ROI_ORIG), (disp, ROI_DISP)):
+            assert len(series.mean) == count
+        mean = {k: np.zeros(count, np.float32) for k in "od"}
+        bgr = {k: np.zeros((count, 3), np.float32) for k in "od"}
+        grid = {k: np.zeros((count, GRID, GRID, 3), np.uint8) for k in "od"}
+        for n in range(count):
+            ok, frame = cap.read()
+            assert ok
+            for k, roi in (("o", ROI_ORIG), ("d", ROI_DISP)):
+                region = frame[roi.y : roi.y + roi.height, roi.x : roi.x + roi.width]
+                mean[k][n] = roi.mean_brightness(frame)
+                bgr[k][n] = region.reshape(-1, 3).mean(axis=0)
+                grid[k][n] = cv2.resize(region, (GRID, GRID), interpolation=cv2.INTER_AREA)
+        cap.release()
+        for k, series in (("o", orig), ("d", disp)):
+            assert series.mean.tobytes() == mean[k].tobytes()
+            assert series.bgr.tobytes() == bgr[k].tobytes()
+            assert series.grid.tobytes() == grid[k].tobytes()
+
+    def test_truncated_file_trims_every_array(self, synth_video, qapp):
+        orig, disp, _, times = run_for_series(synth_video, 0, SYNTH_FRAME_COUNT + 19)
+        for series in (orig, disp):
+            assert len(series.mean) == len(series.bgr) == len(series.grid) == SYNTH_FRAME_COUNT
+        assert len(times) == SYNTH_FRAME_COUNT

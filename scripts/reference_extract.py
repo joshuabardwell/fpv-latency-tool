@@ -11,10 +11,12 @@ draft to <id>.json, adds the ID to the batch's batch.json, and writes <id>.npz
 beside it, holding for the original ROI and for each display ROI, one entry per
 video frame:
 
-    <roi>_mean   float32      mean gray brightness, exactly what the app's
-                              analysis extracts (core.roi.ROI.mean_brightness)
+    <roi>_mean   float32      mean gray brightness
     <roi>_bgr    float32 x3   mean of each colour channel
     <roi>_grid   uint8 8x8x3  the ROI averaged down to an 8 x 8 colour thumbnail
+
+All three come from core.roi.ROI.stats, the function the app's analysis
+extracts with.
 
 It also fills `frame_count` and `frame_size` in the .json. The video's path and
 name are not written anywhere.
@@ -52,8 +54,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from core.reference import FORMAT_VERSION, GRID  # noqa: E402
-from core.roi import ROI  # noqa: E402
+from core.reference import FORMAT_VERSION  # noqa: E402
+from core.roi import GRID, ROI  # noqa: E402
 from core.tracking import FramePreparer, RoiTrack, track_rois  # noqa: E402
 
 CROP_MAX_SIDE = 128
@@ -152,11 +154,10 @@ def main(argv: list[str] | None = None) -> None:
             # Tracked: the rectangle where it is on this frame, kept on the
             # frame. Not tracked: the fixed rectangle, as before.
             roi = tracks[key].rect(n).clipped(width, height) if tracks else fixed
-            region = frame[roi.y : roi.y + roi.height, roi.x : roi.x + roi.width]
-            mean[key][n] = roi.mean_brightness(frame)
-            bgr[key][n] = region.reshape(-1, 3).mean(axis=0)
-            grid[key][n] = cv2.resize(region, (GRID, GRID), interpolation=cv2.INTER_AREA)
+            # The same function the app's extraction calls.
+            mean[key][n], bgr[key][n], grid[key][n] = roi.stats(frame)
             if key in crops:
+                region = frame[roi.y : roi.y + roi.height, roi.x : roi.x + roi.width]
                 size, out = crops[key]
                 out[n] = cv2.resize(region, size, interpolation=cv2.INTER_AREA)
         n += 1
