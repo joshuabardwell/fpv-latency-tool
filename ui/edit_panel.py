@@ -112,7 +112,11 @@ class TransitionEditPanel(QGroupBox):
             "Works on an Original marker. To drop a Display reading, tick\n"
             "Exclude on its row."
         )
-        self.reset_btn.setToolTip("Restore this transition to what the algorithm measured")
+        self.reset_btn.setToolTip(
+            "Undo your edit of this marker: a moved marker goes back to the\n"
+            "frame the detector found, a deleted flash comes back, and a\n"
+            "Display point you placed is removed."
+        )
         self.reset_all_btn.setToolTip("Discard every manual edit on this clip")
         for btn in self._all_buttons():
             focus.apply(btn, focus.FocusRole.PASSIVE)
