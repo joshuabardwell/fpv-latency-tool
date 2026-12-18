@@ -578,6 +578,7 @@ class MainWindow(QMainWindow):
         # Manual editing. The controller wired itself to the graph's selection
         # and to the panel buttons that need nothing from this window.
         self.edit_panel.set_to_playhead_requested.connect(self._set_selected_to_playhead)
+        self.edit_panel.place_display_requested.connect(self._place_display_point)
         self.edit_panel.reset_all_requested.connect(self._on_reset_all_clicked)
         self._edits.edits_changed.connect(self._schedule_sidecar_save)
         self._edits.message.connect(self._post_message)
@@ -1073,7 +1074,7 @@ class MainWindow(QMainWindow):
         """Navigation and editing keys, reached only when no focused widget
         consumed them (a focused spinbox keeps its own arrow/Home/End handling).
 
-        The editing layer sits on Shift+Left/Right plus M and Delete. Plain
+        The editing layer sits on Shift+Left/Right plus M, P and Delete. Plain
         arrows stay pure playhead stepping — they are how the user checks a
         marker against the footage, and taking them would cost the loop the
         whole feature exists for."""
@@ -1108,6 +1109,8 @@ class MainWindow(QMainWindow):
             Qt.Key.Key_Escape:   self._on_escape,
             # M for "mark", matching I and O marking the in and out points.
             Qt.Key.Key_M:        self._set_selected_to_playhead,
+            # P for "place": a Display point on a flash with no reading.
+            Qt.Key.Key_P:        self._place_display_point,
             Qt.Key.Key_Delete:   self._edits.delete_selected,
         }
         handler = handlers.get(event.key())
@@ -1218,6 +1221,8 @@ class MainWindow(QMainWindow):
             "CORRECTING A TRANSITION\n"
             "Shift+Left / Right   Move the selected marker one frame\n"
             "M                    Move the selected marker to the playhead\n"
+            "P                    Place a Display point at the playhead on the\n"
+            "                     selected flash, if it has no reading\n"
             "Delete               Delete the selected Original transition and\n"
             "                     its flash / restore it\n"
             "Esc                  Clear the selection\n"
@@ -1233,6 +1238,14 @@ class MainWindow(QMainWindow):
             "change the detector could tie to it. The Unmatched buttons jump\n"
             "between these. The source's on time and off time must each be\n"
             "longer than the latency.\n"
+            "\n"
+            "If you can see the display change for such a flash, select the\n"
+            "flash (click its row or its Original marker), step to the first\n"
+            "frame that shows the change and press P or Place Display point.\n"
+            "The frame must be after the flash's Original frame and before the\n"
+            "source's next transition. The flash then has a latency and counts\n"
+            "in the statistics, flagged as placed by hand. The placed marker\n"
+            "moves like any other; Reset removes it.\n"
             "\n"
             "OTHER\n"
             "Ctrl+Z               Undo last ROI change\n"
@@ -1485,6 +1498,9 @@ class MainWindow(QMainWindow):
     def _set_selected_to_playhead(self) -> None:
         self._edits.place_selected(self.timeline.current_frame)
 
+    def _place_display_point(self) -> None:
+        self._edits.place_display(self.timeline.current_frame)
+
     def _on_reset_all_clicked(self) -> None:
         count = len(self._edits.edits)
         if not count:
@@ -1550,6 +1566,15 @@ class MainWindow(QMainWindow):
             self._pair_signature = signature
             for panel in self._panels.values():
                 panel.reset_exclusions()
+        else:
+            # Removing a placed Display point leaves the same flashes, one of
+            # them without a reading again. Its row has no Exclude box, so a
+            # tick made while it had a reading is dropped with the reading
+            # instead of coming back if a point is placed there later.
+            for direction, panel in self._panels.items():
+                pairs, _ = self._panel_pairs(direction)
+                panel.excluded.intersection_update(
+                    {i for i, p in enumerate(pairs) if p.has_reading})
         self._update_results_table()
         self._edits.refresh_panel()
         self._schedule_sidecar_save()

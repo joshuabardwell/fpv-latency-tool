@@ -1,6 +1,6 @@
 import pytest
 
-from core.analysis import W_NO_READING, Measurement, Point
+from core.analysis import W_NO_READING, W_PLACED, Measurement, Point
 from core.detect_v1 import NO_RESPONSE
 from core.export import pairs_to_rows, write_pairs_csv
 from core.timing import W_DROPPED_FRAME
@@ -164,3 +164,81 @@ class TestCsvExport:
         lines = path.read_text(encoding="utf-8").splitlines()
         assert lines[1] == "1,10,13,Dark→Light,3.0,100.0,dropped-frame,v1"
         assert lines[2] == "2,25,28,Light→Dark,3.0,100.0,,v1"
+
+
+# FULL_GOLDEN's four flashes, then a fifth the detector gave no reading for
+# and whose Display point was placed by hand, excluded, and a sixth placed the
+# same way that also spans a dropped frame.
+PLACED_GOLDEN = FULL_GOLDEN + (
+    "5,70,76,Dark→Light,6.0,200.0,placed-by-hand,Y,v1\n"
+    "6,85,88,Light→Dark,3.0,100.0,placed-by-hand;dropped-frame,N,v1\n"
+)
+
+
+def placed(orig, disp, polarity="rising", **kwargs):
+    """A flash with no reading whose Display point the user placed."""
+    return Measurement(
+        polarity, Point(orig, orig), Point(None, disp, manual=True),
+        note=NO_RESPONSE, **kwargs)
+
+
+class TestPlacedByHand:
+    FULL = [
+        read(10, 13),
+        read(25, 28, "falling"),
+        read(40, 44, span_warnings=(W_DROPPED_FRAME,)),
+        unread(55, "falling"),
+    ]
+    FULL_FLAGS = [False, True, False, True]
+
+    def test_the_row_is_filled_and_says_placed_by_hand(self):
+        row = pairs_to_rows([placed(70, 76)], fps=30.0, excluded_flags=[False])[0]
+        assert row["Original 1st Pixel"] == 70
+        assert row["Display 1st Pixel"] == 76
+        assert row["First (frames)"] == 6.0
+        assert row["First (ms)"] == 200.0
+        assert row["Warnings"] == W_PLACED == "placed-by-hand"
+        assert W_NO_READING not in row["Warnings"]
+        assert row["Excluded"] == "N"
+
+    def test_it_can_be_excluded_like_any_pair(self):
+        row = pairs_to_rows([placed(70, 76)], fps=30.0, excluded_flags=[True])[0]
+        assert row["Excluded"] == "Y"
+
+    def test_matches_pinned_format(self, tmp_path):
+        pairs = self.FULL + [
+            placed(70, 76),
+            placed(85, 88, "falling", span_warnings=(W_DROPPED_FRAME,)),
+        ]
+        path = tmp_path / "out.csv"
+        write_pairs_csv(path, pairs, fps=30.0, excluded_flags=self.FULL_FLAGS + [True, False])
+        assert path.read_bytes() == PLACED_GOLDEN.encode("utf-8")
+
+    def test_the_other_rows_are_byte_identical(self, tmp_path):
+        """With no placed point the file is FULL_GOLDEN, as it was; placing
+        one adds its row and changes no other byte."""
+        without, with_one = tmp_path / "without.csv", tmp_path / "with.csv"
+        write_pairs_csv(without, self.FULL, fps=30.0, excluded_flags=self.FULL_FLAGS)
+        write_pairs_csv(with_one, self.FULL + [placed(70, 76)], fps=30.0,
+                        excluded_flags=self.FULL_FLAGS + [True])
+        assert without.read_bytes() == FULL_GOLDEN.encode("utf-8")
+        assert with_one.read_bytes().startswith(without.read_bytes())
+
+    def test_a_moved_marker_on_a_detected_reading_is_not_placed_by_hand(self):
+        moved = Measurement("rising", Point(10, 10), Point(13, 15, manual=True))
+        assert pairs_to_rows([moved], fps=30.0)[0]["Warnings"] == ""
+
+    def test_through_build(self):
+        from core.analysis import build
+        from core.detect_v1 import Flash
+        from core.manual import placed_edit
+
+        flashes = [Flash("rising", 10, 13), Flash("falling", 25, None, NO_RESPONSE)]
+        plain = pairs_to_rows(list(build(flashes, 0, 40).measurements), fps=30.0)
+        rows = pairs_to_rows(
+            list(build(flashes, 0, 40, edits=[placed_edit("falling", 25, 29)]).measurements),
+            fps=30.0)
+        assert rows[0] == plain[0]
+        assert plain[1]["Warnings"] == W_NO_READING and plain[1]["Display 1st Pixel"] == ""
+        assert (rows[1]["Display 1st Pixel"], rows[1]["First (frames)"], rows[1]["Warnings"]) == (
+            29, 4.0, W_PLACED)

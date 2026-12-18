@@ -8,12 +8,15 @@ Pure Python, no NumPy and no Qt.
 Detection and editing are separate steps. `detect_v1.detect` runs once per
 Analyze and its flashes are kept; `build` turns them into measurements and is
 run again, on the same flashes, each time an edit changes. An edit therefore
-never changes what was detected: it moves the frame a point is reported at, or
-takes a flash out of the results.
+never changes what was detected: it moves the frame a point is reported at,
+takes a flash out of the results, or gives a Display frame to a flash the
+detector had no reading for.
 
 A point has two frames. `auto` is where the detector put it and is the point's
 identity: edits are bound to it, and `Measurement.key` is built from it, so
-neither moves when the user nudges a marker. `frame` is what is reported.
+neither moves when the user nudges a marker. `frame` is what is reported. A
+Display point the user placed on a flash with no reading has a `frame` and no
+`auto`; the edit behind it is bound to the flash's Original frame instead.
 
 All frames here are absolute video frames; the detector counts from the start
 of the analysed range, and `build` adds the in point.
@@ -23,7 +26,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from core import detect_v1
-from core.manual import ManualEdit, find_edit, rebind
+from core.manual import ManualEdit, find_edit, find_placed, rebind
 from core.timing import W_DROPPED_FRAME, spans_dropped_frame
 
 ORIGINAL, DISPLAY = "original", "display"
@@ -32,6 +35,11 @@ RISING, FALLING = "rising", "falling"
 # A flash whose display frame the detector left empty. The measurement's
 # `note` says which of the detector's reasons applied.
 W_NO_READING = "no-reading"
+
+# A flash the detector gave no reading for, whose Display frame the user
+# placed by hand. It takes the place of `no-reading`: the flash has a latency
+# and is in the statistics, and the number is the user's, not the detector's.
+W_PLACED = "placed-by-hand"
 
 # ROI tracking lost an ROI where it matters to this flash (see `build`).
 # Only an analysis with Track ROIs on can carry it.
@@ -45,7 +53,11 @@ TRACKING_LOST_LEAD_FRAMES = 6
 
 @dataclass(frozen=True)
 class Point:
-    """One end of a measurement."""
+    """One end of a measurement.
+
+    `Point(None, None)` is the Display end of a flash with no reading.
+    `Point(None, frame, manual=True)` is a Display point the user placed on
+    such a flash."""
 
     auto: int | None      # the detector's frame (absolute); the edit identity
     frame: int | None     # the reported frame: the user's if placed, else auto
@@ -56,7 +68,8 @@ class Point:
 class Measurement:
     """One flash: a transition of the source and the display's first change
     after it. `display.frame` is None when the detector found no confident
-    reading; such a flash has no latency and takes no part in the statistics.
+    reading and the user has placed no Display point; such a flash has no
+    latency and takes no part in the statistics.
 
     The method names are the ones the 0.2.x LatencyPair had, so the results
     table and the CSV read either the same way."""
@@ -73,12 +86,21 @@ class Measurement:
 
     @property
     def has_reading(self) -> bool:
+        """Whether the flash has a Display frame, the detector's or one the
+        user placed."""
         return self.display.frame is not None
 
     @property
+    def placed_by_hand(self) -> bool:
+        """The detector gave no reading and the user placed the Display
+        point."""
+        return self.display.auto is None and self.display.frame is not None
+
+    @property
     def key(self) -> tuple[int | None, int | None]:
-        """Identity of the flash as detected. A nudge does not change it; a
-        deletion or a new detection does."""
+        """Identity of the flash as detected. A nudge does not change it, nor
+        does placing a Display point on a flash with no reading; a deletion
+        or a new detection does."""
         return (self.original.auto, self.display.auto)
 
     def orig_first_frame(self) -> int:
@@ -98,7 +120,10 @@ class Measurement:
         return None if frames is None else frames / fps * 1000.0
 
     def quality_warnings(self) -> tuple[str, ...]:
-        head = () if self.has_reading else (W_NO_READING,)
+        if self.placed_by_hand:
+            head: tuple[str, ...] = (W_PLACED,)
+        else:
+            head = () if self.has_reading else (W_NO_READING,)
         return head + tuple(w for w in self.span_warnings if w not in head)
 
     def warning_details(self) -> dict[str, str]:
@@ -180,10 +205,19 @@ def build(
     - an Original edit that deletes removes the flash from the measurements;
     - an Original or Display edit with a frame moves that point to it, limited
       to the analysed range. The point's `auto` frame is unchanged;
-    - a flash with no display reading keeps none: a Display point cannot be
-      placed where the detector found nothing.
+    - a placed Display point (ManualEdit.placed, bound to the flash's
+      Original frame as detected) gives the flash its Display frame, limited
+      to the analysed range. On a flash with no reading the point has no
+      `auto` frame. On a flash the detector did read, it is the user's frame
+      for that Display point, ahead of an ordinary Display edit there;
+    - a flash with no display reading and no placed point keeps none: an
+      ordinary Display edit cannot give it one.
 
     A deletion on a Display edit is not applied; this build never makes one.
+
+    Whether a placed frame lies between its flash and the next is checked
+    when the user places or moves it (`placement_range`), not here: like any
+    moved marker, a stored frame is the user's decision and is kept.
 
     `dropped_gaps` are absolute frame indices (core.timing); a measurement
     whose reported frames span one carries `dropped-frame`.
@@ -227,6 +261,14 @@ def build(
             prev_rise_anchors=prev.get((roi, RISING)),
             prev_fall_anchors=prev.get((roi, FALLING)),
         )
+    # Placed Display points are known by their flash's Original frame.
+    bound = rebind(
+        bound, list(detected[ORIGINAL, RISING]), list(detected[ORIGINAL, FALLING]),
+        DISPLAY,
+        prev_rise_anchors=prev.get((ORIGINAL, RISING)),
+        prev_fall_anchors=prev.get((ORIGINAL, FALLING)),
+        placed=True,
+    )
 
     def point(roi: str, polarity: str, auto: int | None) -> tuple[Point, bool]:
         """The point for a detected frame, and whether its flash is deleted."""
@@ -269,7 +311,11 @@ def build(
         original, deleted = point(ORIGINAL, polarity, source)
         if deleted:
             continue
-        shown, _ = point(DISPLAY, polarity, display)
+        placed = find_placed(bound, polarity, source)
+        if placed is not None and placed.first_frame is not None:
+            shown = Point(display, _clamp(placed.first_frame, lo, hi), manual=True)
+        else:
+            shown, _ = point(DISPLAY, polarity, display)
         spans = shown.frame is not None and bool(gaps) and spans_dropped_frame(
             original.frame, shown.frame, gaps)
         lost_note = tracking_lost(k, original, shown, note)
@@ -280,6 +326,45 @@ def build(
             lost_note,
         ))
     return Analysis(detect_v1.VERSION, tuple(measurements), detected, tuple(bound))
+
+
+def display_edit(
+    edits: Iterable[ManualEdit], measurement: Measurement
+) -> ManualEdit | None:
+    """The edit that decides where `measurement`'s Display point is reported:
+    the placed point of its flash if there is one, else the ordinary edit on
+    its detected Display frame, else None. The same order `build` applies
+    them in."""
+    edits = list(edits)
+    placed = find_placed(edits, measurement.polarity, measurement.original.auto)
+    if placed is not None and placed.first_frame is not None:
+        return placed
+    if measurement.display.auto is None:
+        return None
+    return find_edit(edits, DISPLAY, measurement.polarity, measurement.display.auto)
+
+
+def placement_range(
+    measurements: Iterable[Measurement], measurement: Measurement, last_frame: int
+) -> tuple[int, int]:
+    """The frames (first, last, both inclusive) at which a Display point may
+    be placed on `measurement`'s flash: after its Original frame as reported,
+    and before the source's next transition, which is the Original frame, as
+    reported, of the next flash of either polarity in `measurements`, or past
+    `last_frame`, the end of the analysed range, for the last flash. A deleted
+    flash is not in `measurements` and limits nothing. Empty (first > last)
+    when no frame lies between.
+
+    `measurements` is every flash of the analysis in order, both polarities,
+    whatever the Direction filter shows."""
+    ordered = list(measurements)
+    last = last_frame
+    for k, m in enumerate(ordered):
+        if m is measurement:
+            if k + 1 < len(ordered):
+                last = min(last, ordered[k + 1].original.frame - 1)
+            break
+    return measurement.original.frame + 1, last
 
 
 # More than this share of one polarity's flashes without a reading (and at

@@ -219,6 +219,7 @@ After Analyze, walk the clip:
 | off by a lot | scrub to the frame that's actually right, then **M** |
 | on a flash that should not be measured | select its **Original** marker and press **Delete** — the flash leaves the results. **Delete** again to bring it back |
 | a Display reading you don't trust | move it to the right frame, or tick **Exclude** on its row. A Display marker cannot be deleted |
+| missing: the flash has "no reading" but you can see the display change | select the flash (its row or its Original marker), scrub to the first frame that shows the change, then **P** |
 
 Every one of those has a button in the panel if you'd rather use the mouse, and
 clicking a marker on the graph (or a row in the results table) selects it.
@@ -229,8 +230,22 @@ the results table, and the panel shows the automatic value beside yours so
 **Reset** means something. A deleted flash stays visible as a grey ×.
 
 A flash with no confident reading has a red Original marker and no Display
-marker. Its row shows "no reading". It cannot be given a Display frame by
-hand in this version.
+marker. Its row shows "no reading" and it is left out of the statistics. If
+you can see the display change in the video, you can place its Display point
+yourself: select the flash by clicking its row or its Original marker, move
+the playhead to the first frame that shows the change, and press **P** or the
+**Place Display point** button, which is enabled only for a flash with no
+reading. The frame has to be after the flash's Original frame and before the
+source's next transition (or the end of the analysed range for the last
+flash); otherwise nothing is placed and the message line says why.
+
+A flash with a placed point counts as a reading. It gets a latency, a Display
+marker, an Exclude checkbox and a place in the statistics, and its ⚠ says
+"Placed by hand", because the number is your reading of the video and not the
+detector's. **Exclude Flagged** ticks it along with the other flagged pairs.
+In the CSV its Warnings cell holds `placed-by-hand` instead of `no-reading`.
+The placed marker moves with **Shift+←/→** and **M** like any other, inside
+the same limits. **Reset** removes it and the flash goes back to "no reading".
 
 Your corrections outrank the algorithm, and moving a marker never changes any
 other measurement. They're saved beside the clip, so closing the app and
@@ -249,6 +264,7 @@ the clip again keeps them.
 | Home / End | Jump to in / out point |
 | Shift+← / Shift+→ | Move the selected marker one frame |
 | M | Move the selected marker to the playhead |
+| P | Place a Display point at the playhead on the selected flash, if it has no reading |
 | Delete | Delete the selected Original transition and its flash / restore it |
 | Esc | Clear the selection (cancels analysis while one is running) |
 | Ctrl+Z | Undo last ROI change |

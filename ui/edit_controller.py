@@ -13,6 +13,11 @@ A marker is one point. Nudge, Set to playhead and Reset work on Original and
 Display markers alike; Delete works on an Original marker and removes its
 flash from the results.
 
+A flash the detector gave no reading for has no Display marker. Place Display
+point gives it one at the playhead (`place_display`), between the flash's
+Original frame and the source's next transition. The placed marker is then
+moved like any other, within the same limits, and Reset removes it.
+
 The controller talks to the graph and the edit panel directly. Everything else
 it needs from the window goes out as a signal: a message for the message line,
 a frame for the playhead to move to, and the fact that the edits changed (so
@@ -25,7 +30,9 @@ from dataclasses import replace
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
-from core.manual import EditTarget, ManualEdit, find_edit, place, upsert
+from core.analysis import Measurement, display_edit, placement_range
+from core.manual import (EditTarget, ManualEdit, find_edit, find_placed, place,
+                         placed_edit, upsert)
 from ui.edit_panel import SelectionInfo, polarity_label, roi_label
 
 # Posted when a move is asked of a deleted flash, which has no marker to move.
@@ -34,6 +41,11 @@ DELETED_MESSAGE = "That transition is deleted. Restore it before moving it."
 DISPLAY_DELETE_MESSAGE = (
     "A Display marker cannot be deleted. Move it to the right frame, or tick "
     "Exclude on its row to leave it out of the statistics."
+)
+# Posted when Place Display point is asked for without a flash it applies to.
+NOTHING_TO_PLACE_MESSAGE = (
+    "Select a flash with no reading first (click its row or its Original "
+    "marker), then place its Display point."
 )
 
 
@@ -95,9 +107,8 @@ class ManualEditController(QObject):
         if target is None:
             return None
         deleted = graph.is_deleted(target)
-        edit = find_edit(
-            self.edits, target.roi, target.polarity, target.anchor_frame
-        )
+        edit = self._find_edit(target)
+        measurement = graph.measurement_for(target)
         point = graph.point_for(target)
         if point is not None:
             frame = point.frame
@@ -111,12 +122,15 @@ class ManualEditController(QObject):
             roi=target.roi,
             polarity=target.polarity,
             frame=frame,
-            auto=target.anchor_frame,
+            # A placed point's anchor is its flash's Original frame, not a
+            # frame the detector gave this marker.
+            auto=None if target.placed else target.anchor_frame,
             deleted=deleted,
             has_edit=edit is not None,
             position=position,
             total=total,
             edit_count=len(self.edits),
+            can_place=measurement is not None and not measurement.has_reading,
         )
 
     # ---------------------------------------------------------- the actions
@@ -129,11 +143,69 @@ class ManualEditController(QObject):
             )
         return target
 
-    def _edit_for(self, target: EditTarget) -> ManualEdit:
-        """This transition's edit, or a fresh empty one to build on."""
+    def _find_edit(self, target: EditTarget) -> ManualEdit | None:
+        """The edit that decides where `target`'s marker is. For a Display
+        marker that is the placed point of its flash when there is one, which
+        can also sit on a marker the detector has a frame for (the detector
+        found a reading in a later Analyze)."""
+        if target.placed:
+            return find_placed(self.edits, target.polarity, target.anchor_frame)
+        if target.roi == "display":
+            measurement = self._graph.measurement_for(target)
+            if measurement is not None:
+                return display_edit(self.edits, measurement)
         return find_edit(
-            self.edits, target.roi, target.polarity, target.anchor_frame
-        ) or ManualEdit(target.roi, target.polarity, target.anchor_frame)
+            self.edits, target.roi, target.polarity, target.anchor_frame)
+
+    def _edit_for(self, target: EditTarget) -> ManualEdit:
+        """This marker's edit, or a fresh empty one to build on."""
+        return self._find_edit(target) or ManualEdit(
+            target.roi, target.polarity, target.anchor_frame, placed=target.placed)
+
+    def _placement_problem(self, measurement: Measurement, value: int) -> str | None:
+        """Why a Display point cannot be at frame `value` on this flash, or
+        None when it can."""
+        graph = self._graph
+        range_end = graph.analysis_bounds()[1]
+        first, last = placement_range(
+            graph.analysis().measurements, measurement, range_end)
+        if value < first:
+            return (
+                f"A Display point has to be after its flash's Original frame "
+                f"({first - 1}); frame {value} is not."
+            )
+        if value > last:
+            if last < range_end:
+                return (
+                    "A Display point has to be before the source's next "
+                    f"transition (frame {last + 1}); frame {value} is not."
+                )
+            return (
+                "A Display point has to be inside the analysed range, which "
+                f"ends at frame {range_end}; frame {value} is not."
+            )
+        return None
+
+    def place_display(self, value: int) -> None:
+        """Give the selected flash, which has no reading, a Display point at
+        frame `value` (Place Display point / P pass the playhead frame). The
+        new marker becomes the selection, so the nudge keys move it."""
+        graph = self._graph
+        target = graph.selection()
+        measurement = None if target is None else graph.measurement_for(target)
+        if measurement is None or measurement.has_reading:
+            self.message.emit(NOTHING_TO_PLACE_MESSAGE)
+            return
+        problem = self._placement_problem(measurement, value)
+        if problem is not None:
+            self.message.emit(problem)
+            return
+        polarity, source = measurement.polarity, measurement.original.auto
+        self._set_edits(upsert(self.edits, placed_edit(polarity, source, value)))
+        graph.set_selection(EditTarget("display", polarity, source, "first", placed=True))
+        self.message.emit(
+            f"Placed the Display {polarity_label(polarity)} point at frame {value}"
+        )
 
     def place_selected(self, value: int) -> None:
         """Move the selected marker to frame `value` (M / Set to Playhead pass
@@ -146,6 +218,16 @@ class ManualEditController(QObject):
         if point is None:
             self.message.emit(DELETED_MESSAGE)
             return
+        if target.placed:
+            # A placed point stays between its flash and the next one.
+            measurement = graph.measurement_for(target)
+            problem = (
+                None if measurement is None
+                else self._placement_problem(measurement, value)
+            )
+            if problem is not None:
+                self.message.emit(problem)
+                return
         lo, hi = graph.analysis_bounds()
         self._set_edits(
             upsert(self.edits, place(self._edit_for(target), value, lo, hi))
@@ -193,11 +275,20 @@ class ManualEditController(QObject):
         target = self._require_selection()
         if target is None:
             return
-        remaining = [
-            e for e in self.edits
-            if (e.roi, e.polarity, e.anchor_frame) != target.transition
-        ]
-        if len(remaining) == len(self.edits):
+        edit = self._find_edit(target)
+        if edit is None:
+            return
+        remaining = [e for e in self.edits if e != edit]
+        if target.placed:
+            # The marker goes with the edit. The selection moves to the
+            # flash's Original marker, from where it can be placed again, and
+            # the playhead stays on the frame the user was looking at.
+            self._set_edits(
+                remaining,
+                "Removed the placed Display point; the flash has no reading again",
+            )
+            self._graph.set_selection(
+                EditTarget("original", target.polarity, target.anchor_frame, "first"))
             return
         self._set_edits(remaining, "Restored the measured transition")
         self._show_selected_marker()

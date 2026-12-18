@@ -3,7 +3,9 @@
 pinned byte-for-byte by tests/test_export.py.
 
 A flash with no confident reading has a row too: its Display and latency cells
-are empty and its Warnings cell holds `no-reading`.
+are empty and its Warnings cell holds `no-reading`. When the user has placed
+its Display point by hand, the cells are filled from that frame and the
+Warnings cell holds `placed-by-hand` instead.
 
 The last column names the detector that produced the numbers, on every row, so
 a file from this version cannot be mistaken for one from 0.2.x, whose detector

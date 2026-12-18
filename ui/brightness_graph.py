@@ -18,7 +18,8 @@ Markers, one per point, drawn at the frame that is reported:
   ▼ triangle-down = light → dark (falling)
   × gray cross     = a flash the user has deleted (drawn on the Original)
   Red fill = an Original marker whose flash has no confident reading.
-  White outline = placed by hand.
+  White outline = placed by hand: a marker the user moved, or a Display
+  point the user placed on a flash the detector gave no reading for.
   Connector lines link each Original marker to its Display marker along the
   top of the plot area.
 
@@ -198,12 +199,28 @@ class _Series:
 
     def points(self, graph) -> list[Point]:
         """This series' points that have a frame, in flash order. A flash with
-        no confident reading has no Display point."""
-        return [
-            point
-            for m in self.direction.pairs(graph)
-            if (point := self.signal.point(m)).frame is not None
-        ]
+        no confident reading has no Display point, unless the user placed
+        one."""
+        return [point for point, _ in self.targets(graph)]
+
+    def targets(self, graph) -> list[tuple[Point, EditTarget]]:
+        """Each of this series' points that has a frame, with the EditTarget
+        that addresses it, in flash order. A point is addressed by the
+        detector's frame for it; a Display point the user placed on a flash
+        with no reading has none and is addressed by its flash's Original
+        frame as detected, with `placed` set."""
+        out: list[tuple[Point, EditTarget]] = []
+        for m in self.direction.pairs(graph):
+            point = self.signal.point(m)
+            if point.frame is None:
+                continue
+            if point.auto is None:
+                target = EditTarget(
+                    self.roi, self.polarity, m.original.auto, "first", placed=True)
+            else:
+                target = EditTarget(self.roi, self.polarity, point.auto, "first")
+            out.append((point, target))
+        return out
 
     def frames(self, graph) -> list[int]:
         """The frames this series' markers are drawn at, ascending."""
@@ -824,21 +841,35 @@ class BrightnessGraphWidget(pg.PlotWidget):
     def _data_for(self, roi: str) -> np.ndarray | None:
         return _signal_for(roi).data(self)
 
+    def measurement_for(self, target: EditTarget) -> Measurement | None:
+        """The flash whose marker `target` addresses. None when the flash is
+        deleted or is not on the graph, and for a placed target whose point
+        is no longer a placed one (it was reset, or the detector now has a
+        reading there)."""
+        signal = _signal_for(target.roi)
+        pairs = self._rise_pairs if target.polarity == _RISING else self._fall_pairs
+        for m in pairs:
+            if target.placed:
+                if (target.roi == _DISPLAY and m.placed_by_hand
+                        and m.original.auto == target.anchor_frame):
+                    return m
+                continue
+            point = signal.point(m)
+            if point.auto is not None and point.auto == target.anchor_frame:
+                return m
+        return None
+
     def point_for(self, target: EditTarget) -> Point | None:
         """The point `target` addresses, as currently reported: the detector's
         frame and the frame in effect. None when its flash is deleted or is
         not on the graph."""
-        signal = _signal_for(target.roi)
-        pairs = self._rise_pairs if target.polarity == _RISING else self._fall_pairs
-        for m in pairs:
-            point = signal.point(m)
-            if point.auto is not None and point.auto == target.anchor_frame:
-                return point
-        return None
+        m = self.measurement_for(target)
+        return None if m is None else _signal_for(target.roi).point(m)
 
     def is_deleted(self, target: EditTarget) -> bool:
         return target.roi == _ORIGINAL and any(
-            e.deleted and (e.roi, e.polarity, e.anchor_frame) == target.transition
+            e.deleted and not e.placed
+            and (e.roi, e.polarity, e.anchor_frame) == target.transition
             for e in self._manual_edits
         )
 
@@ -868,19 +899,19 @@ class BrightnessGraphWidget(pg.PlotWidget):
         Up/Down walks, so the edit panel can say how far through a review pass
         the user is. A deleted transition returns position 0 — it is not one of
         the stops."""
-        ordered = self._ordered_transitions()
+        ordered = self._ordered_targets()
         total = len(ordered)
         if self.is_deleted(target):
             return 0, total
         try:
-            return ordered.index(target.transition) + 1, total
+            return ordered.index(target) + 1, total
         except ValueError:
             return 0, total
 
-    def _ordered_transitions(self) -> list[tuple[str, str, int]]:
-        """Every selectable, non-deleted transition in the visible polarities,
-        in the order the playhead meets them."""
-        out: list[tuple[int, int, int, tuple[str, str, int]]] = []
+    def _ordered_targets(self) -> list[EditTarget]:
+        """Every selectable, non-deleted marker in the visible polarities, in
+        the order the playhead meets them."""
+        out: list[tuple[int, int, int, EditTarget]] = []
         # Sorted by frame, then by canonical series order (original before
         # display, rising before falling), so transitions sharing a frame are
         # walked in the order a click on that frame offers them
@@ -888,10 +919,14 @@ class BrightnessGraphWidget(pg.PlotWidget):
         for rank, s in enumerate(_SERIES):
             if not self._shows(s.polarity):
                 continue
-            for point in s.points(self):
-                out.append((point.frame, rank, point.auto, (s.roi, s.polarity, point.auto)))
-        out.sort()
-        return [t for *_, t in out]
+            for point, target in s.targets(self):
+                out.append((point.frame, rank, target.anchor_frame, target))
+        out.sort(key=lambda entry: entry[:3])
+        return [target for *_, target in out]
+
+    def _ordered_transitions(self) -> list[tuple[str, str, int]]:
+        """_ordered_targets as (roi, polarity, anchor frame)."""
+        return [target.transition for target in self._ordered_targets()]
 
     def _update_selection_marker(self) -> None:
         """Draw the selection ring, and drop a selection whose transition a
@@ -1189,7 +1224,7 @@ class BrightnessGraphWidget(pg.PlotWidget):
         that was never there. Only an Original edit deletes."""
         out: list[tuple[EditTarget, int]] = []
         for edit in self._manual_edits:
-            if not edit.deleted or edit.roi != _ORIGINAL:
+            if not edit.deleted or edit.roi != _ORIGINAL or edit.placed:
                 continue
             if edit.anchor_frame not in self._detected_anchors.get(
                 (edit.roi, edit.polarity), ()
@@ -1320,8 +1355,8 @@ class BrightnessGraphWidget(pg.PlotWidget):
         # Canonical series order: original before display, and rising before
         # falling within a signal.
         for s in self._visible_series():
-            for point in s.points(self):
-                add(point.frame, EditTarget(s.roi, s.polarity, point.auto, "first"))
+            for point, target in s.targets(self):
+                add(point.frame, target)
 
         for target, frame, _ in self._visible_deleted():
             add(frame, target)

@@ -1467,3 +1467,126 @@ class TestLostFrames:
         set_data(g, steps(0), steps(4))
         assert g.lost_runs() == []
         assert g.analysis().measurements[0].quality_warnings() == ()
+
+
+# A Display point placed by hand on a flash with no reading. In
+# load_graph_with_pairs the rising flash at 15 and the falling one at 20 have
+# none.
+PLACED_RISE = ManualEdit(
+    "display", "rising", 15, first_frame=18, full_frame=18, placed=True)
+PLACED_RISE_TARGET = EditTarget("display", "rising", 15, "first", placed=True)
+
+
+class TestPlacedDisplayPoint:
+    def test_the_flash_has_a_reading_and_a_display_marker(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        g.set_manual_edits([PLACED_RISE])
+        pair = g.get_pairs_for("rising")[1]
+        assert pair.has_reading and pair.placed_by_hand
+        assert (pair.orig_first_frame(), pair.disp_first_frame()) == (15, 18)
+        assert list(g._sc_rise_disp.data["x"]) == [7, 18]
+        assert g.get_reading_counts() == (3, 1)
+
+    def test_the_marker_has_the_manual_outline(self, qtbot):
+        from ui.brightness_graph import _MANUAL_OUTLINE
+
+        g = load_graph_with_pairs(qtbot)
+        g.set_manual_edits([PLACED_RISE])
+        pens = g._sc_rise_disp.data["pen"]
+        outlined = [p.color().getRgb()[:3] == _MANUAL_OUTLINE and p.style() != Qt.PenStyle.NoPen
+                    for p in pens]
+        assert outlined == [False, True]
+
+    def test_the_original_marker_is_no_longer_red_and_is_connected(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        g.set_manual_edits([PLACED_RISE])
+        assert list(g._sc_unmatched_rise.data["x"]) == []
+        assert list(g._sc_unmatched_fall.data["x"]) == [20.0]
+        assert g._unmatched_frames == [20]
+        xs, _ = g._pair_connectors.getData()
+        # Rising flashes first, then falling ones.
+        assert [x for x in xs if not np.isnan(x)] == [5.0, 7.0, 15.0, 18.0, 10.0, 12.0]
+
+    def test_a_falling_flash_takes_one_the_same_way(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        g.set_manual_edits([ManualEdit(
+            "display", "falling", 20, first_frame=23, full_frame=23, placed=True)])
+        assert list(g._sc_fall_disp.data["x"]) == [12, 23]
+        assert list(g._sc_unmatched_fall.data["x"]) == []
+        assert g.select_frame(23)
+        assert g.selection() == EditTarget("display", "falling", 20, "first", placed=True)
+
+    def test_the_marker_is_a_navigation_stop_and_can_be_selected(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        g.set_manual_edits([PLACED_RISE])
+        assert g._transition_frames == [5, 7, 10, 12, 15, 18, 20]
+        assert g.select_frame(18)
+        assert g.selection() == PLACED_RISE_TARGET
+        assert g.point_for(PLACED_RISE_TARGET).frame == 18
+        assert g.point_for(PLACED_RISE_TARGET).auto is None
+        assert g.marker_frame(PLACED_RISE_TARGET) == 18
+        assert g.transition_position(PLACED_RISE_TARGET) == (6, 7)
+        assert list(g._sc_selection.data["x"]) == [18.0]
+        assert not g.is_deleted(PLACED_RISE_TARGET)
+
+    def test_measurement_for_finds_the_flash_from_either_marker(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        g.set_manual_edits([PLACED_RISE])
+        pair = g.get_pairs_for("rising")[1]
+        assert g.measurement_for(PLACED_RISE_TARGET) is pair
+        assert g.measurement_for(EditTarget("original", "rising", 15, "first")) is pair
+        # Not an ordinary Display marker at frame 15, nor a placed one on a
+        # flash that has none.
+        assert g.measurement_for(EditTarget("display", "rising", 15, "first")) is None
+        assert g.measurement_for(
+            EditTarget("display", "falling", 20, "first", placed=True)) is None
+
+    def test_the_ring_follows_it_when_it_is_moved(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        g.set_manual_edits([PLACED_RISE])
+        g.set_selection(PLACED_RISE_TARGET)
+        g.set_manual_edits([ManualEdit(
+            "display", "rising", 15, first_frame=17, full_frame=17, placed=True)])
+        assert g.selection() == PLACED_RISE_TARGET
+        assert list(g._sc_selection.data["x"]) == [17.0]
+
+    def test_removing_the_edit_removes_the_marker_and_the_selection(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        g.set_manual_edits([PLACED_RISE])
+        g.set_selection(PLACED_RISE_TARGET)
+        g.set_manual_edits([])
+        assert g.selection() is None
+        assert list(g._sc_rise_disp.data["x"]) == [7]
+        assert list(g._sc_unmatched_rise.data["x"]) == [15.0]
+        assert not g.get_pairs_for("rising")[1].has_reading
+
+    def test_it_is_hidden_with_its_polarity(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        g.set_manual_edits([PLACED_RISE])
+        g.set_polarity("falling")
+        assert 18 not in g._transition_frames
+        assert not g.select_frame(18)
+
+    def test_placing_does_not_detect_again(self, qtbot, monkeypatch):
+        g = load_graph_with_pairs(qtbot)
+        calls = _detect_calls(monkeypatch)
+        g.set_manual_edits([PLACED_RISE])
+        g.set_manual_edits([ManualEdit(
+            "display", "rising", 15, first_frame=17, full_frame=17, placed=True)])
+        g.set_manual_edits([])
+        assert calls == []
+
+    def test_it_follows_its_flash_when_the_clip_is_analysed_again(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        g.set_manual_edits([PLACED_RISE])
+        rebound = []
+        g.manual_edits_rebound.connect(rebound.append)
+        orig = np.array(
+            [20.0] * 5 + [220.0] * 5 + [20.0] * 7 + [220.0] * 5 + [20.0] * 5)
+        disp = np.array([20.0] * 7 + [220.0] * 5 + [20.0] * 15)
+        set_data(g, orig, disp, in_point=0)
+        moved = ManualEdit(
+            "display", "rising", 17, first_frame=18, full_frame=18, placed=True)
+        assert g.get_manual_edits() == [moved] == rebound[-1]
+        pair = g.get_pairs_for("rising")[1]
+        assert (pair.orig_first_frame(), pair.disp_first_frame()) == (17, 18)
