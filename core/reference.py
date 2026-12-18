@@ -13,6 +13,12 @@ A clip is stored as two files in its batch folder:
 
 The video itself is not stored and nothing in either file says where it came
 from. A batch groups the clips recorded on one test setup.
+
+Two formats are read. Format 1 has fixed ROIs. Format 2 may add, per ROI, the
+rectangle's position on every frame (it was tracked, see core/tracking.py) and
+the frames on which it was lost, and for the clip the timestamp of every frame.
+All three are optional, so a format 1 clip reads as a format 2 clip without
+them: its rectangles never move, no frame is lost, and it has no timestamps.
 """
 
 import json
@@ -21,7 +27,8 @@ from pathlib import Path
 
 import numpy as np
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
+SUPPORTED_FORMATS = (1, 2)
 GRID = 8  # each ROI is also stored as a GRID x GRID thumbnail per frame
 
 LIBRARY_DIR = Path(__file__).resolve().parent.parent / "reference"
@@ -56,6 +63,9 @@ class ReferenceClip:
     truth_status: str
     truth_polarities: tuple[str, ...]
     arrays: dict[str, np.ndarray] = field(repr=False)
+    format: int = 1
+    # The frame the ROIs were drawn on, when they were tracked; else None.
+    track_anchor: int | None = None
 
     @property
     def id(self) -> str:
@@ -64,6 +74,39 @@ class ReferenceClip:
     @property
     def display_names(self) -> list[str]:
         return list(self.display_rois)
+
+    @property
+    def roi_keys(self) -> list[str]:
+        """The array-name prefix of every ROI: "original", "display_<name>"."""
+        return ["original"] + [f"display_{name}" for name in self.display_rois]
+
+    def roi(self, key: str) -> tuple[int, int, int, int]:
+        """The rectangle as drawn, by array-name prefix."""
+        if key == "original":
+            return self.original_roi
+        return self.display_rois[key.removeprefix("display_")]
+
+    def track(self, key: str) -> np.ndarray | None:
+        """Where the ROI's rectangle was on each frame: the (x, y) of its
+        top-left corner, int32, one row per frame; its size never changes.
+        None when the ROI was not tracked (the rectangle is fixed)."""
+        return self.arrays.get(f"{key}_track")
+
+    def lost(self, key: str) -> np.ndarray:
+        """Per frame, True where the tracker could not place the ROI. The
+        other arrays hold values for such a frame, taken from where the
+        rectangle was last seen, but they are not measurements of the target:
+        a detector or scorer should leave these frames out. All False for an
+        ROI that was not tracked."""
+        stored = self.arrays.get(f"{key}_lost")
+        if stored is None:
+            return np.zeros(self.frame_count, bool)
+        return stored
+
+    def timestamps_ms(self) -> np.ndarray | None:
+        """Each frame's presentation time in ms from the start of the
+        recording, as the decoder reported it, or None when not stored."""
+        return self.arrays.get("timestamps_ms")
 
     def original_mean(self) -> np.ndarray:
         """Mean gray brightness of the original ROI per frame, exactly as
@@ -169,8 +212,9 @@ def _roi(value) -> tuple[int, int, int, int]:
 
 def load_clip(json_path: Path) -> ReferenceClip:
     meta = json.loads(json_path.read_text(encoding="utf-8"))
-    if meta["format"] != FORMAT_VERSION:
-        raise ValueError(f"{json_path}: format {meta['format']}, expected {FORMAT_VERSION}")
+    if meta["format"] not in SUPPORTED_FORMATS:
+        raise ValueError(
+            f"{json_path}: format {meta['format']}, expected one of {SUPPORTED_FORMATS}")
     with np.load(json_path.with_suffix(".npz")) as npz:
         arrays = {key: npz[key] for key in npz.files}
     truth = tuple(
@@ -195,6 +239,8 @@ def load_clip(json_path: Path) -> ReferenceClip:
         truth_status=meta["truth"]["status"],
         truth_polarities=tuple(meta["truth"]["polarities"]),
         arrays=arrays,
+        format=int(meta["format"]),
+        track_anchor=(int(meta["track"]["anchor"]) if "track" in meta else None),
     )
 
 
