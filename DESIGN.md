@@ -43,6 +43,10 @@ core/
                           camera moves: per-frame offset, confidence and a
                           lost flag; matches the surround, never the ROI's
                           own pixels. Not used by the app yet
+  detect_v1.py            detector v1: finds the source's transitions, then
+                          the display's first change after each, from the
+                          ROI mean, colour and 8 x 8 thumbnail. Scored against
+                          the reference library; not used by the app yet
   reference.py            reader and scorer for the reference library
   reference_synth.py      generates the synthetic reference clips, one per
                           kind of display behaviour, with exact truth; nothing
@@ -609,6 +613,145 @@ Limits:
   affected, and the whole-frame search refuses a match that is not clearly
   better than the next-best place, but a target lost among stripes may stay
   lost.
+
+## Detector v1 (not yet used by the app)
+
+`core/detect_v1.py` is a second detector, written against the reference
+library. The app does not call it: an analysis still runs `detection.py`,
+`edges.py` and `latency.py`, and every number the app reports is unchanged.
+Its one user is `scripts/reference_score.py --detector v1`.
+`reference/README.md` has its results beside the 0.2.x detector's.
+
+What it answers: for each transition of the source, the first frame in which
+the display shows any change caused by it. A display that changes in stages is
+read at the first stage. Where there is nothing to read, or a lost frame hides
+where the change began, it reports the source frame with no display frame.
+
+It reads more than the two brightness traces. Per ROI and frame it takes the
+mean gray brightness, the mean colour, the 8 x 8 colour thumbnail and the lost
+flag of a tracked ROI: the arrays a reference clip stores.
+
+The rules, in the order they are applied:
+
+1. **The source comes first.** Its dark and bright levels are the 1st and 99th
+   percentiles of its own trace. A transition is the trace reaching 50 % of
+   that range from below, or dropping under 30 % from above; the thresholds
+   sit low because a recorded source's bright level sinks to 65 % of its
+   highest within one clip. Nothing about the display enters this, so a dim
+   source beside a bright display is found. The
+   transition's frame is the first one that left the level the source was
+   resting at: walking back from the crossing, a frame belongs to the
+   transition while it is more than 6 noise standard deviations from the
+   median of the 6 frames before it.
+2. **Noise is measured from the clip.** For each colour channel of the
+   display's ROI mean and for each cell of its thumbnail, the noise is the RMS
+   difference between consecutive frames in the stretches that lead up to the
+   source's transitions, with differences beyond 3 standard deviations left
+   out (those are the display's own transitions). It is measured separately
+   for the stretches before rising and before falling transitions, since a
+   bright display is noisier than a dark one.
+3. **The baseline is local.** A frame is compared with the median of the
+   frames just before it: the last 3, and up to 6 while the older ones agree
+   with them. There is no dark level for the clip, so a level that creeps, a
+   picture that drifts across a fixed ROI, and a display that rests at a
+   different level before each flash are all read the same way.
+4. **A reflection of the source is not a response.** The display cannot
+   respond in the very frame the source first changes, so what its ROI does in
+   that frame, over all the clip's transitions, shows what light from the
+   source does to it. The range between the 10th and 90th percentile of that
+   change is allowed for while the source is still changing and until 3
+   frames exist in which it has finished.
+5. **What counts as a change.** Either of:
+   - a colour channel of the ROI mean has moved by 4.5 noise standard
+     deviations and by at least 1 brightness level. The floor of 1 level is
+     there because on a clean recording 4.5 standard deviations is under half
+     a level, and the recorded clips show shifts of up to 0.9 levels that are
+     not the display responding (light from another screen in the shot, the
+     picture the goggle shows changing);
+   - a quarter of the cells lie more than 5 standard deviations outside the
+     range of their own 3 x 3 neighbourhood in the reference picture, once
+     the change of the median cell is taken out. A stripe pattern that swaps
+     does this while the ROI mean stays put. A picture that shifts by up to a
+     cell does not, because each cell then takes a value a neighbour had.
+
+   A mean change under 8 standard deviations must still be there in the next
+   frame, or the frame is passed over and the search goes on.
+6. **A display that was already moving.** If the ROI mean was moving as the
+   source switched (the spread of the 3 frames ending with the source's first
+   frame, less the reflection allowance and less what would not count as a
+   change), a change counts only when it is more than twice that movement,
+   and the cell test of rule 5 is not used for that transition. Movement
+   that goes on at the same rate is therefore not a response, and a jump out
+   of it is. One flash of `batch-002` has a display whose picture brightens
+   band by band from three frames before the source switches; the labelled
+   frame is the jump that follows.
+7. **Band or lift.** The display is refreshed in a sweep, so the first frame
+   of a response usually lights a band, strip or corner and leaves the rest
+   as it was. A change is a band when at least 2 cells have moved apart from
+   the median cell by more than 5 standard deviations, by more than half of
+   the median cell's own change, and by more than twice the range the cell
+   covered in the 6 frames before. The last condition is what a cell on the
+   edge of a lens reflection fails under a hand-held camera: it changes by
+   tens of levels a frame with the display doing nothing.
+
+   The first change that is a band is the answer. A change with no band in
+   it is a lift: the whole ROI moving together, or only cells that were
+   already moving. A lift is the answer only if no band that moves the ROI
+   mean further than the lift did follows before the source's next
+   transition; otherwise that band is. This is how the labels of the
+   hand-held clip read the footage: a faint haze over the whole eyepiece a
+   few frames before the picture is not the first change, the first band
+   of picture is. A display that changes as a whole in every stage (a weak
+   tint, then full brightness) has no band and is read at its first stage.
+8. **The window.** The display has from the frame after the source's
+   transition to the frame before the source's next one. One response is
+   reported per source transition, so a strobing display's later flashes are
+   not transitions, and a display change that follows no source transition is
+   not reported at all.
+9. **No confident reading.** The display frame is left empty when:
+   - nothing counts as a change before the source's next transition;
+   - the frame before the change was a lost frame, so the change may have
+     begun unseen.
+
+Two earlier refusals were removed because every time they fired on the
+recorded clips the labels had a frame to give. "A faint change while the
+reflection is being allowed for" fired on three flashes: in two the change was
+haze, which rule 7 now passes over, and in one it was the labelled frame.
+"The frames it is measured against were themselves changing" fired on the
+flash rule 6 describes.
+
+Every constant is fixed in `core/detect_v1.py` with a comment giving the value's
+reason. None is a user setting and none depends on the clip; the noise and the
+reflection allowance are the only quantities sized per clip.
+
+Limits that are known:
+
+- A first change under 1 level of ROI mean, or under 4.5 standard deviations,
+  is not seen. The detector then reports the next stage of the response, a
+  wrong frame, and has no way to know.
+- A latency longer than the gap to the source's next transition cannot be
+  read: the response to one transition is then taken for the response to the
+  next. The 0.2.x detector has the same limit (Max Latency defaults to half
+  the period).
+- The display is assumed never to respond in the frame the source first
+  changes. One flash of `batch-002` shows a band of the display changing in
+  that frame.
+- Rule 7 cannot tell haze from a display whose first stage is a weak change
+  of the whole screen and whose next stage arrives as a band. It reports the
+  band, which is what the labelling standard asks for and is late for such a
+  display. No clip in the library has one.
+- A first band whose cells were themselves moving in the 6 frames before is
+  not seen as a band, and the frame is read as a lift. A later, larger band
+  is then reported. This happens when the band starts on an edge that a
+  moving camera keeps shifting, and when the response began in an earlier
+  frame with a change too small to count. On the recorded clips it happens
+  on five flashes, each read one or two frames after the label and inside
+  its `accept` window.
+- The band test is not a camera-movement test for the ROI mean. A jolt that
+  moves the ROI mean by more than the threshold would be read as a response;
+  the jolts in the `moving-camera` clip do not.
+- Falling transitions go through the same rules but no clip labels them, so
+  they are untested against truth.
 
 ## Manual transition editing
 
