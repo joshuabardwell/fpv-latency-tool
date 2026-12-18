@@ -5,8 +5,9 @@ user's manual edits, and a yellow playhead (a triangle with a short stalk,
 anchored to the bottom of the plot).
 
 Detection:
-  - set_data() runs detector v1 (core/detect_v1.py) once over the two ROI
-    series and keeps its flashes. Nothing else runs it.
+  - set_data() is given the flashes detector v1 (core/detect_v1.py) found for
+    the two ROI series, which BrightnessExtractor ran in its own thread, and
+    keeps them. Given none, it runs the detector itself, once.
   - core.analysis.build turns the kept flashes and the manual edits into
     Measurements: one per flash of the source, with the first frame the display
     shows a change, or no display frame when there is no confident reading.
@@ -20,6 +21,11 @@ Markers, one per point, drawn at the frame that is reported:
   White outline = placed by hand.
   Connector lines link each Original marker to its Display marker along the
   top of the plot area.
+
+Tracked ROIs (RoiSeries.lost): a frame on which tracking lost an ROI is left
+out of that ROI's trace, a grey band is drawn behind every such run of frames,
+and the y range is taken from the frames that were located. With no lost
+flags (the ROIs were fixed rectangles) none of this draws anything.
 
 The graph handles four series, (original | display) x (rising | falling). They
 are described once, in the "series" section below, and everything that has to
@@ -56,6 +62,9 @@ _HIGHLIGHT = (255, 255, 255)
 # so a marker doesn't disappear into a noisy/jittery line of the same hue.
 _GREEN_MARKER = (0, 140, 0)
 _AMBER_MARKER = (194, 120, 0)
+
+# The band behind frames on which tracking lost an ROI.
+_LOST_BAND = (150, 150, 150, 45)
 
 # Muted gray for a manually-excluded (but still matched) transition marker/connector.
 _MUTED_MARKER = (110, 110, 110)
@@ -278,6 +287,14 @@ class BrightnessGraphWidget(pg.PlotWidget):
         self._line_orig.setZValue(1)
         self._line_disp.setZValue(1)
 
+        # Grey bands behind the runs of frames on which tracking lost an ROI
+        # (see _draw_lost). Under everything else, and empty unless the
+        # loaded series carry lost flags.
+        self._lost_band = pg.BarGraphItem(
+            x0=[], x1=[], y0=[], y1=[], pen=None, brush=pg.mkBrush(_LOST_BAND))
+        self._lost_band.setZValue(-10)
+        self.addItem(self._lost_band)
+
         # Transition scatter items, one per series: rising ▲ and falling ▼ in
         # the signal's marker color. They become self._sc_rise_orig,
         # _sc_fall_orig, _sc_rise_disp and _sc_fall_disp (the names are in
@@ -435,6 +452,7 @@ class BrightnessGraphWidget(pg.PlotWidget):
         in_point: int,
         *,
         dropped_gaps=(),
+        flashes=None,
     ) -> None:
         """Load the two ROI series of one extraction and analyse them.
 
@@ -442,9 +460,11 @@ class BrightnessGraphWidget(pg.PlotWidget):
         mean, colour mean and thumbnail of each ROI per frame, index 0 being
         video frame `in_point`. The traces drawn are their `mean`.
 
-        This is the one place the detector runs. Its flashes are kept, and
-        every later change of the manual edits rebuilds the measurements from
-        them (see _rebuild) without detecting again.
+        `flashes` are the detector's flashes for these two series
+        (core.detect_v1.detect), which the extractor has already computed in
+        its thread. With None the detector runs here instead. Either way the
+        flashes are kept, and every later change of the manual edits rebuilds
+        the measurements from them (see _rebuild) without detecting again.
 
         `dropped_gaps`: absolute frame indices of the dropped-frame gaps in
         this data (core.timing; gap i lies between frames i and i + 1). Every
@@ -465,11 +485,23 @@ class BrightnessGraphWidget(pg.PlotWidget):
         self._visible_start, self._visible_end = self._range_lo, self._range_hi
 
         x = np.arange(in_point, in_point + len(orig), dtype=np.float64)
-        self._line_orig.setData(x=x, y=orig.astype(np.float64))
-        self._line_disp.setData(x=x, y=disp.astype(np.float64))
+        # Absolute frames on which tracking lost each ROI: none unless the
+        # ROIs were tracked. Every rebuild hands them to core.analysis.build.
+        lost_orig = self._lost_mask(original)
+        lost_disp = self._lost_mask(display)
+        self._lost_original = tuple(int(f) for f in in_point + np.flatnonzero(lost_orig))
+        self._lost_display = tuple(int(f) for f in in_point + np.flatnonzero(lost_disp))
+        self._draw_trace(self._line_orig, x, orig, lost_orig)
+        self._draw_trace(self._line_disp, x, disp, lost_disp)
+        self._draw_lost(lost_orig | lost_disp)
 
-        orig_min, orig_max = float(orig.min()), float(orig.max())
-        disp_min, disp_max = float(disp.min()), float(disp.max())
+        # The range comes from the frames that were located: on a lost frame
+        # the rectangle is somewhere else and its brightness says nothing
+        # about the trace. (With every frame lost there is nothing else.)
+        seen_orig = orig if lost_orig.all() else orig[~lost_orig]
+        seen_disp = disp if lost_disp.all() else disp[~lost_disp]
+        orig_min, orig_max = float(seen_orig.min()), float(seen_orig.max())
+        disp_min, disp_max = float(seen_disp.min()), float(seen_disp.max())
 
         ymin = min(orig_min, disp_min)
         ymax = max(orig_max, disp_max)
@@ -489,7 +521,7 @@ class BrightnessGraphWidget(pg.PlotWidget):
         self._playhead_stalk.setVisible(True)
         self._playhead_marker.setVisible(True)
 
-        self._flashes = detect(original, display)
+        self._flashes = detect(original, display) if flashes is None else list(flashes)
         self._rebuild()
         self.domain_changed.emit(self._range_lo, self._range_hi)
 
@@ -497,6 +529,47 @@ class BrightnessGraphWidget(pg.PlotWidget):
         """The measurements as last built, both polarities, whatever the
         Direction filter shows."""
         return self._analysis
+
+    @staticmethod
+    def _lost_mask(series: RoiSeries) -> np.ndarray:
+        """Per frame, whether tracking lost this ROI. All False for a fixed
+        rectangle, whose series has no flags."""
+        if series.lost is None:
+            return np.zeros(len(series.mean), dtype=bool)
+        return np.asarray(series.lost, dtype=bool)
+
+    @staticmethod
+    def _draw_trace(line, x: np.ndarray, mean: np.ndarray, lost: np.ndarray) -> None:
+        """Draw one ROI's trace, with a gap over the frames it was lost on."""
+        y = mean.astype(np.float64)
+        if lost.any():
+            y[lost] = np.nan
+            line.setData(x=x, y=y, connect="finite")
+        else:
+            # A fixed rectangle, or a track that was never lost: the call an
+            # untracked analysis has always made.
+            line.setData(x=x, y=y)
+
+    def _draw_lost(self, lost: np.ndarray) -> None:
+        """One grey band per run of consecutive lost frames, each reaching
+        half a frame either side so a single lost frame is visible."""
+        if not lost.any():
+            self._lost_band.setOpts(x0=[], x1=[], y0=[], y1=[])
+            return
+        edges = np.flatnonzero(np.diff(np.concatenate([[False], lost, [False]]).astype(np.int8)))
+        starts, ends = edges[0::2], edges[1::2] - 1
+        # Far taller than any brightness, so the band fills the plot's height
+        # whatever y range is set; the range itself is fixed by set_data.
+        self._lost_band.setOpts(
+            x0=self._in_point + starts - 0.5, x1=self._in_point + ends + 0.5,
+            y0=np.full(len(starts), -1.0e4), y1=np.full(len(starts), 1.0e4))
+
+    def lost_runs(self) -> list[tuple[int, int]]:
+        """The bands drawn: (first, last) absolute frame of each run on which
+        tracking lost either ROI."""
+        opts = self._lost_band.opts
+        return [(int(round(a + 0.5)), int(round(b - 0.5)))
+                for a, b in zip(opts.get("x0", ()), opts.get("x1", ()))]
 
     def set_polarity(self, mode: str) -> None:
         """mode: 'both' | 'rising' | 'falling'"""
@@ -535,6 +608,7 @@ class BrightnessGraphWidget(pg.PlotWidget):
         self._reset_series_state()
         for item in (self._line_orig, self._line_disp):
             item.setData(x=[], y=[])
+        self._lost_band.setOpts(x0=[], x1=[], y0=[], y1=[])
         self._orig_marker_frames = set()
         # The edit list itself deliberately survives: it belongs to the clip,
         # not to one extraction pass, so re-analyzing the same footage keeps the
@@ -648,6 +722,9 @@ class BrightnessGraphWidget(pg.PlotWidget):
         # The detector's output for the loaded data (frames count from the in
         # point), kept so an edit can rebuild without detecting again.
         self._flashes: list[Flash] = []
+        # Absolute frames on which tracking lost each ROI (set_data).
+        self._lost_original: tuple[int, ...] = ()
+        self._lost_display: tuple[int, ...] = ()
         self._analysis: Analysis = EMPTY
         # The detector's frames per (roi, polarity), before deletions: what
         # says whether a deleted flash is still being detected (draw the
@@ -1078,6 +1155,8 @@ class BrightnessGraphWidget(pg.PlotWidget):
             # frames, or nothing on the first build after clear_data.
             prev_detected=self._analysis.detected,
             dropped_gaps=self._dropped_gaps,
+            lost_original=self._lost_original,
+            lost_display=self._lost_display,
         )
         self._analysis = analysis
         self._detected_anchors = {key: set(frames) for key, frames in analysis.detected.items()}

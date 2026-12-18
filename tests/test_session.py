@@ -471,3 +471,68 @@ def test_saving_over_a_0_2_sidecar_writes_version_2(tmp_path):
     assert raw["version"] == 2 and raw["detector"] == "v1"
     assert not set(LEGACY_SETTINGS) & set(raw)
     assert load_session(path).dropped_deletions == 0
+
+
+# ------------------------------------------------------------- ROI tracking
+
+def test_tracking_fields_round_trip(tmp_path):
+    path = video(tmp_path)
+    save_session(path, SessionState(
+        fps=120.0, track=True, roi_original_frame=412, roi_display_frame=0))
+    raw = json.loads(sidecar_path_for(path).read_text(encoding="utf-8"))
+    assert raw["version"] == SIDECAR_VERSION == 2
+    assert (raw["track"], raw["roi_original_frame"], raw["roi_display_frame"]) == (True, 412, 0)
+    state = load_session(path)
+    assert state.track is True
+    assert (state.roi_original_frame, state.roi_display_frame) == (412, 0)
+
+
+def test_a_file_without_the_tracking_fields_reads_as_off(tmp_path):
+    path = video(tmp_path)
+    sidecar_path_for(path).write_text(
+        json.dumps({"version": SIDECAR_VERSION, "in_point": 20}), encoding="utf-8")
+    state = load_session(path)
+    assert not state.track
+    assert state.roi_original_frame is None and state.roi_display_frame is None
+
+
+def test_a_0_2_file_reads_as_tracking_off(tmp_path):
+    path = video(tmp_path)
+    sidecar_path_for(path).write_text(sidecar_0_2_text(), encoding="utf-8")
+    assert not load_session(path).track
+
+
+@pytest.mark.parametrize("state", [
+    SessionState(fps=240.0),
+    SessionState(fps=240.0, track=False, roi_original_frame=7, roi_display_frame=9),
+])
+def test_with_tracking_off_the_file_has_no_tracking_fields(tmp_path, state):
+    """A clip analysed without tracking gets the file it always got."""
+    path = video(tmp_path)
+    save_session(path, state)
+    raw = json.loads(sidecar_path_for(path).read_text(encoding="utf-8"))
+    assert not {"track", "roi_original_frame", "roi_display_frame"} & set(raw)
+
+
+def test_a_drawing_frame_that_is_not_known_is_left_out(tmp_path):
+    path = video(tmp_path)
+    save_session(path, SessionState(track=True, roi_display_frame=31))
+    raw = json.loads(sidecar_path_for(path).read_text(encoding="utf-8"))
+    assert raw["track"] is True and raw["roi_display_frame"] == 31
+    assert "roi_original_frame" not in raw
+    assert load_session(path).roi_original_frame is None
+
+
+@pytest.mark.parametrize("key", ["track", "roi_original_frame", "roi_display_frame"])
+def test_a_malformed_tracking_field_reads_as_absent(tmp_path, key):
+    path = video(tmp_path)
+    for value in WRONG_VALUES + [1, "true", -3, 2.0, 10**12]:
+        if key == "track" and isinstance(value, bool):
+            continue
+        if key != "track" and type(value) is int and 0 <= value < 2**31:
+            continue
+        sidecar_path_for(path).write_text(
+            json.dumps({"version": SIDECAR_VERSION, "fps": 60.0, key: value}), encoding="utf-8")
+        state = load_session(path)
+        assert state is not None and state.fps == 60.0
+        assert getattr(state, key) is None, value

@@ -8,7 +8,7 @@ Only the UI translates: the CSV keeps the slugs, which are greppable and stable
 in a way a sentence is not.
 """
 
-from core.analysis import W_NO_READING
+from core.analysis import TRACKING_LOST_READING, W_NO_READING, W_TRACKING_LOST
 from core.timing import W_DROPPED_FRAME
 
 # Keyed by the imported constants so renaming a slug breaks loudly here instead
@@ -28,6 +28,12 @@ WARNING_TEXT = {
         "Display frames of this measurement, so more time passed than the "
         "frame count shows and the latency reads short. Nothing was "
         "corrected.",
+    ),
+    W_TRACKING_LOST: (
+        "Tracking lost",
+        # Each flash has its own sentence (Measurement.warning_details); this
+        # one, for a flash with a reading, is what shows if one is missing.
+        TRACKING_LOST_READING,
     ),
 }
 

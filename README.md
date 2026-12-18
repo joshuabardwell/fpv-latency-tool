@@ -8,6 +8,7 @@ Measures glass-to-glass latency by analyzing a video that captures two screens s
 
 - **Video scrubbing** — frame-indexed seek with playhead, in/out point markers, play/pause
 - **ROI selection** — click-and-drag rectangles over each screen; live mean-brightness readout updates as you scrub
+- **ROI tracking for hand-held footage (optional, off by default)** — tick *Track ROIs* and each rectangle is followed through the clip as the camera moves, starting from the frame you drew it on. See *Hand-held footage* below for when it works and when it does not
 - **Brightness extraction** — runs in a background thread; progress bar with cancel
 - **Transition detection with no settings** — for each flash of the source, the tool finds the first frame the source changes and the first frame the display shows any change caused by it. It reads each region's brightness, colour and a coarse picture of where in the region the change is, so a display that lights from one edge is read where the change starts. There are no thresholds to set
 - **First-pixel latency** — the delay from the frame light first appears at the source to the frame it first appears on the display. It is the only latency the tool reports
@@ -16,7 +17,7 @@ Measures glass-to-glass latency by analyzing a video that captures two screens s
 - **Results table** — original frame, display frame, and first-pixel latency in ms; click a row to jump to that frame; CSV export carries it in frames and ms, plus any warnings and the name of the detector that produced the numbers
 - **FPS verification** — measure the test pattern's periodicity and cross-check against the known period to compute the true frame rate
 - **Manual transition editing** — the first pass is a starting point, not the last word. Walk the transitions with Up/Down, check each against the video, and nudge a marker a frame at a time (or drop it onto the playhead) when it's wrong. A flash that should not be measured can be deleted outright. Your corrections outrank the algorithm and are kept when the clip is analyzed again
-- **Per-clip settings file** — after the first analysis, the FPS, direction, both ROIs, the in/out points and all your manual corrections are saved to `<video>.latency.json` beside the footage, and restored when you reopen the clip. Any CLI flag you pass overrides the saved value; the ones you leave out come from the file. Turn it off with `--no-sidecar`
+- **Per-clip settings file** — after the first analysis, the FPS, direction, both ROIs, the in/out points, the Track ROIs setting and all your manual corrections are saved to `<video>.latency.json` beside the footage, and restored when you reopen the clip. Any CLI flag you pass overrides the saved value; the ones you leave out come from the file. Turn it off with `--no-sidecar`
 - **CLI parameters** — pre-fill settings from the command line for reproducible runs; "Show CLI Options" dialog copies the full command
 
 > **What the detector needs from the test pattern:** the source's on time and
@@ -81,7 +82,8 @@ that matter:
 - **Lock exposure, focus, and white balance** (tap-and-hold AE/AF lock on
   phones, "lock" in GoPro Protune). Auto-exposure drifts ruin the brightness
   traces.
-- Steady the camera — tripod or propped, not handheld.
+- Steady the camera — tripod or propped, not handheld. If the footage is
+  hand-held anyway, see *Hand-held footage* below.
 - Do **not** trust the file's reported fps for slow-motion clips; containers
   frequently store the playback rate, not the capture rate. That is exactly
   what the FPS verification row is for.
@@ -115,6 +117,47 @@ in the footage, but not so bright the white clips or blooms. Avoid running the
 screen very dim: many backlights dim with PWM flicker, which beats against the
 camera frame rate and pollutes the brightness trace.
 
+## Hand-held footage
+
+On a tripod the two rectangles stay on their screens and nothing more is
+needed. When the camera moves, a fixed rectangle slides off its screen and
+reads the wrong pixels. The **Track ROIs** checkbox (in *ROI Selection*, off
+by default) follows each rectangle instead:
+
+1. Scrub to a frame where a screen and the things around it are clearly
+   visible, and draw its ROI there. The two ROIs can be drawn on different
+   frames. The tool remembers the frame each was drawn on and follows the
+   ROI forward and backward from it.
+2. Tick **Track ROIs** and click **Analyze**. It takes roughly 2.5 to 3
+   times as long as without tracking.
+3. Scrub through the clip. The boxes now move with the screens. Check that
+   each stays on its screen: a box that is dashed and labelled "(lost)" is
+   on a frame where the tool could not place it.
+
+The tracker follows the edges *around* each rectangle, never what is inside
+it (the inside is the flash being measured). So it needs visible, distinct
+surroundings, and it fails when they are:
+
+- **dark or plain** — a goggle eyepiece in a dark room, or a rectangle in the
+  middle of a large blank screen. There is nothing to follow;
+- **repeating** — stripes, a grid, a keyboard. The box can slide along the
+  pattern, or be lost and not found again;
+- **not fixed to the screen** — a rectangle on a monitor with a goggle held
+  in front of it follows whichever edges are nearest.
+
+Sometimes it says so and sometimes it does not. When it knows, the message
+line says how many frames an ROI was lost on, the graph shows a grey band
+and a gap in the trace there, and a measurement next to a lost frame gets a
+⚠ ("Tracking lost") in the results table and `tracking-lost` in the CSV. When
+the box slides onto something else, nothing is flagged: the only checks are
+the boxes on the video and the line "Tracked: Original moved up to N px,
+Display up to N px" after each analysis. If tracking does not hold, draw the
+ROI on a frame with more around it, re-shoot on a tripod, or untick the box.
+
+With the box unticked the tool reads fixed rectangles exactly as it did
+before the checkbox existed. A CSV from a tracked analysis says `v1+tracking`
+in its Detector column.
+
 ## Usage
 
 ```
@@ -125,6 +168,9 @@ python main.py [file]
                [--direction    both|rising|falling]
                [--in-point     INT]
                [--out-point    INT]
+               [--track | --no-track]
+               [--roi-original-frame INT]
+               [--roi-display-frame  INT]
                [--no-sidecar]
 ```
 
@@ -132,6 +178,12 @@ Settings are read from `<video>.latency.json` first, then any flag you
 actually typed is applied on top — so the command line overrides the saved
 session one setting at a time. `--no-sidecar` ignores the file entirely and
 writes nothing.
+
+`--track` turns Track ROIs on and `--no-track` turns it off; with neither,
+the saved setting is used, and a clip with no saved setting starts with it
+off. `--roi-original-frame` and `--roi-display-frame` are the frames the two
+ROIs were drawn on, which tracking starts from. An ROI given without its
+frame is taken as drawn on the in point, and the tool says so after Analyze.
 
 `--min-delta`, `--min-spacing`, `--max-latency` and `--edge-sigma` set
 detection controls that no longer exist. They are still accepted so an old
@@ -227,6 +279,7 @@ fpv-latency-tool/
 │   ├── manual.py             # user-placed transitions, overriding detection
 │   ├── roi.py                # ROI dataclass: pixel coords, per-frame statistics
 │   ├── session.py            # <video>.latency.json per-clip settings file
+│   ├── tracking.py           # follows an ROI as the camera moves (Track ROIs)
 │   └── video_io.py           # VideoReader: frame-accurate seeking, metadata
 ├── ui/
 │   ├── brightness_graph.py   # pyqtgraph brightness traces + transition markers

@@ -1215,11 +1215,13 @@ class TestQualityBanner:
         assert tip.splitlines()[1] == "not-a-known-slug"
 
     def test_every_warning_slug_has_human_text(self):
-        """A slug with no entry falls through to the UI raw. These two are
-        every slug a Measurement can carry."""
+        """A slug with no entry falls through to the UI raw. These three are
+        every slug a Measurement can carry; `tracking-lost` only with Track
+        ROIs on."""
+        from core.analysis import W_TRACKING_LOST
         from core.timing import W_DROPPED_FRAME
 
-        assert set(WARNING_TEXT) == {W_NO_READING, W_DROPPED_FRAME}
+        assert set(WARNING_TEXT) == {W_NO_READING, W_DROPPED_FRAME, W_TRACKING_LOST}
 
 
 class TestNoReadingRows:
@@ -2768,3 +2770,505 @@ class TestFrameTimingWarnings:
         warnings = [line.split(",")[header.index("Warnings")] for line in lines[1:]]
         assert warnings.count("dropped-frame") >= 1
         assert "" in warnings
+
+
+# ============================================================= ROI tracking
+
+import re  # noqa: E402
+from dataclasses import replace  # noqa: E402
+
+from core.analysis import TRACKING_LOST_READING, W_TRACKING_LOST  # noqa: E402
+from core.detect_v1 import Flash  # noqa: E402
+from core.extractor import ExtractionDetail  # noqa: E402
+from core.tracking import RoiTrack, rect_on  # noqa: E402
+from tests.test_tracking import (  # noqa: E402
+    FRAME_H, FRAME_W, ROI_IN_TARGET, SECOND_ROI, drawn_on, write_moving_video,
+)
+
+TRACKED_FRAMES = 72
+DRAWN_ON = 14        # the frame the Original ROI is drawn on in `tracking`
+
+
+@pytest.fixture(scope="module")
+def moving_clip(tmp_path_factory):
+    """The wandering scene of tests/test_tracking.py as a video: a target
+    that flips every 9 frames under a camera that moves about 70 px."""
+    folder = tmp_path_factory.mktemp("window-tracking")
+    path = folder / "moving.avi"
+    return str(path), write_moving_video(path, TRACKED_FRAMES)
+
+
+@pytest.fixture
+def tracking(window, moving_clip):
+    """The moving clip open with both ROIs drawn, the Original on frame
+    DRAWN_ON and the Display on frame 0, and nothing analysed yet."""
+    path, camera = moving_clip
+    window.set_sidecar_enabled(False)
+    window.open_file(path)
+    window.frame_view.set_roi(
+        "original", drawn_on(ROI_IN_TARGET, camera, DRAWN_ON), frame=DRAWN_ON)
+    window.frame_view.set_roi("display", SECOND_ROI, frame=0)
+    return window
+
+
+def export_csv(win, tmp_path, monkeypatch) -> list[str]:
+    out_path = tmp_path / "export.csv"
+    monkeypatch.setattr(
+        "ui.main_window.QFileDialog.getSaveFileName", lambda *a, **k: (str(out_path), ""))
+    win._on_export_csv()
+    return out_path.read_text(encoding="utf-8").splitlines()
+
+
+def made_track(dx, lost=None, roi=ROI(10, 10, 12, 12), first_frame=0, anchor=0,
+               confidence=None) -> RoiTrack:
+    dx = np.asarray(dx, np.float32)
+    return RoiTrack(
+        roi=roi, first_frame=first_frame, anchor=anchor, dx=dx, dy=np.zeros_like(dx),
+        confidence=np.ones_like(dx) if confidence is None else np.asarray(confidence, np.float32),
+        lost=np.zeros(len(dx), bool) if lost is None else np.asarray(lost, bool))
+
+
+def finish_tracked(win, orig, disp, tracks, first_frame=0, flashes=None):
+    """Deliver a finished tracked extraction: two traces, the lost flags of
+    the tracks, and the tracks themselves."""
+    def series(trace, track):
+        at = first_frame - track.first_frame
+        return replace(series_from_mean(trace), lost=track.lost[at : at + len(trace)].copy())
+
+    original, display = series(orig, tracks[0]), series(disp, tracks[1])
+    if flashes is None:
+        from core.detect_v1 import detect
+        flashes = tuple(detect(original, display))
+    # As an Analyze click with Direction on "Both transitions" leaves it.
+    win._pending_results_polarity = "both"
+    win._on_extract_finished(
+        original, display, first_frame, None, None, ExtractionDetail(tuple(flashes), tracks))
+
+
+class TestTrackRoisCheckbox:
+    def test_it_is_off_by_default_and_says_what_it_is_for(self, window):
+        box = window.track_checkbox
+        assert box.text() == "Track ROIs" and not box.isChecked()
+        tip = box.toolTip()
+        assert "hand-held" in tip and "surroundings" in tip and "slower" in tip
+
+    def test_it_is_enabled_with_the_other_roi_controls(self, window, synth_video):
+        assert not window.track_checkbox.isEnabled()
+        window.open_file(synth_video)
+        assert window.track_checkbox.isEnabled()
+
+    def test_opening_a_clip_turns_it_off(self, loaded, synth_video):
+        loaded.track_checkbox.setChecked(True)
+        loaded.set_sidecar_enabled(False)
+        loaded.open_file(synth_video)
+        assert not loaded.track_checkbox.isChecked()
+
+
+class TestAnalysisWithTrackingOff:
+    """Off is the default, and with it off nothing of tracking shows."""
+
+    def test_there_are_no_tracks_no_lost_flags_and_the_plain_detector_name(
+            self, tracking, qtbot, tmp_path, monkeypatch):
+        analyze(tracking, qtbot)
+        assert tracking._tracks is None and not tracking._analysis_tracked
+        assert tracking.brightness_graph._orig_series.lost is None
+        assert tracking.frame_view._shown == {}
+        assert "Tracked" not in tracking.message_label.text()
+        lines = export_csv(tracking, tmp_path, monkeypatch)
+        assert len(lines) > 1 and all(line.endswith(",v1") for line in lines[1:])
+
+    def test_the_read_out_is_from_the_drawn_rectangle(self, tracking, qtbot):
+        analyze(tracking, qtbot)
+        tracking.show_frame(50)
+        roi = tracking.frame_view.get_roi("display")
+        want = roi.mean_brightness(tracking._current_frame)
+        assert tracking.brightness_display_label.text() == f"Display: {want:.1f}"
+
+    def test_the_graph_is_not_asked_to_detect(self, tracking, qtbot, monkeypatch):
+        import ui.brightness_graph as module
+
+        calls = []
+        monkeypatch.setattr(module, "detect", lambda *a: calls.append(a) or [])
+        analyze(tracking, qtbot)
+        assert calls == []
+        assert tracking.brightness_graph.get_pairs()
+
+
+class TestAnalysisWithTrackingOn:
+    @pytest.fixture
+    def tracked(self, tracking, qtbot):
+        tracking.track_checkbox.setChecked(True)
+        analyze(tracking, qtbot)
+        return tracking
+
+    def test_each_roi_is_tracked_from_the_frame_it_was_drawn_on(self, tracked):
+        tracks = tracked._tracks
+        assert tracks["original"].anchor == DRAWN_ON and tracks["display"].anchor == 0
+        assert tracks["original"].roi == tracked.frame_view.get_roi("original")
+        assert not tracks["original"].lost.any() and not tracks["display"].lost.any()
+
+    @pytest.mark.parametrize("frame", [0, DRAWN_ON, 33, 47, TRACKED_FRAMES - 1])
+    def test_the_box_and_the_read_out_are_the_series_value_at_that_frame(self, tracked, frame):
+        """What is drawn on the video, what the read-out says and what the
+        graph plots at a frame are one rectangle and one number."""
+        tracked.show_frame(frame)
+        graph = tracked.brightness_graph
+        for name, label, series in (
+            ("original", tracked.brightness_original_label, graph._orig_series),
+            ("display", tracked.brightness_display_label, graph._disp_series),
+        ):
+            track = tracked._tracks[name]
+            shown, dashed = tracked.frame_view._shown[name]
+            assert shown == track.rect(frame) and not dashed
+            # The series holds float32; the read-out formats the same mean.
+            value = float(series.mean[frame])
+            assert label.text() == f"{name.capitalize()}: {value:.1f}"
+            read = rect_on(track, frame, FRAME_W, FRAME_H).mean_brightness(tracked._current_frame)
+            assert np.float32(read) == series.mean[frame]
+
+    def test_the_box_moves_and_the_drawn_rectangle_does_not(self, tracked, moving_clip):
+        _, camera = moving_clip
+        drawn = tracked.frame_view.get_roi("display")
+        seen = set()
+        for frame in (0, 20, 40, 60):
+            tracked.show_frame(frame)
+            shown, _ = tracked.frame_view._shown["display"]
+            seen.add((shown.x, shown.y))
+            assert abs(shown.x - (drawn.x + camera[frame, 0])) <= 3
+            assert abs(shown.y - (drawn.y + camera[frame, 1])) <= 3
+            assert tracked.frame_view.get_roi("display") == drawn
+        assert len(seen) == 4
+
+    def test_the_notice_says_how_far_each_roi_moved(self, tracked):
+        text = tracked.message_label.text()
+        assert text.startswith("Analysis complete")
+        assert re.search(
+            r"\. Tracked: Original moved up to \d+ px, Display up to \d+ px\.$", text)
+        assert tracked._message_level == "info"
+
+    def test_the_csv_names_tracking_beside_the_detector(self, tracked, tmp_path, monkeypatch):
+        lines = export_csv(tracked, tmp_path, monkeypatch)
+        assert lines[0].endswith(",Excluded,Detector")
+        assert len(lines) > 1 and all(line.endswith(",v1+tracking") for line in lines[1:])
+
+    def test_the_flashes_are_read_through_the_camera_movement(self, tracked):
+        pairs = tracked.brightness_graph.get_pairs()
+        # The target flips every 9 frames: 7 transitions in 72 frames.
+        assert len(pairs) == 7
+        assert tracked.brightness_graph.lost_runs() == []
+
+    def test_unticking_drops_the_tracks_and_keeps_the_results(self, tracked):
+        tracked.show_frame(40)
+        pairs = tracked.brightness_graph.get_pairs()
+        tracked.track_checkbox.setChecked(False)
+        assert tracked._tracks is None and tracked.frame_view._shown == {}
+        roi = tracked.frame_view.get_roi("original")
+        want = roi.mean_brightness(tracked._current_frame)
+        assert tracked.brightness_original_label.text() == f"Original: {want:.1f}"
+        assert tracked.brightness_graph.get_pairs() == pairs
+        # The results on screen are still the tracked analysis's.
+        assert tracked._detector_name() == "v1+tracking"
+
+    def test_analysing_again_without_it_stops_the_boxes_moving(self, tracked, qtbot):
+        tracked.track_checkbox.setChecked(False)
+        analyze(tracked, qtbot)
+        tracked.show_frame(40)
+        assert tracked._tracks is None and tracked.frame_view._shown == {}
+        assert tracked._detector_name() == "v1"
+
+    def test_redrawing_an_roi_drops_the_tracks(self, tracked):
+        tracked.show_frame(40)
+        tracked.frame_view.set_roi("display", ROI(30, 30, 40, 40), frame=40)
+        assert tracked._tracks is None and tracked.frame_view._shown == {}
+        assert not tracked._analysis_tracked
+
+    def test_clearing_and_undo_drop_the_tracks(self, tracked):
+        tracked._on_clear_rois()
+        assert tracked._tracks is None and tracked.frame_view._shown == {}
+
+    def test_ticking_while_an_analysis_runs_cancels_it(self, tracking):
+        tracking._on_analyze_clicked()
+        session = tracking._extraction_session
+        tracking.track_checkbox.setChecked(True)
+        assert tracking._extraction_session == session + 1
+        tracking._extractor.wait()
+
+
+class TestDrawingFrameInTheWindow:
+    def test_the_view_is_told_which_frame_is_on_screen(self, loaded):
+        loaded.show_frame(17)
+        assert loaded.frame_view._current_index == 17
+
+    def test_an_roi_with_no_recorded_frame_is_taken_as_drawn_on_the_in_point(
+            self, window, moving_clip, qtbot):
+        path, camera = moving_clip
+        window.set_sidecar_enabled(False)
+        window.open_file(path)
+        window.timeline.set_in_point(10)
+        window.frame_view.set_roi("original", drawn_on(ROI_IN_TARGET, camera, 10))
+        window.frame_view.set_roi("display", drawn_on(SECOND_ROI, camera, 25), frame=25)
+        window.track_checkbox.setChecked(True)
+        analyze(window, qtbot)
+        assert window._tracks["original"].anchor == 10
+        assert window._tracks["display"].anchor == 25
+        text = window.message_label.text()
+        assert text.startswith(
+            "Warning: the Original ROI has no recorded drawing frame and was "
+            "taken as drawn on the in point (frame 10)")
+        assert "the Display ROI has no recorded" not in text
+        assert window._message_level == "warning"
+
+    def test_with_tracking_off_a_missing_frame_is_not_mentioned(self, loaded, qtbot):
+        analyze(loaded, qtbot)
+        assert "drawing frame" not in loaded.message_label.text()
+
+
+class TestTrackingMessages:
+    """What the completion notice and the rows say when tracking lost an ROI.
+    The tracks are made by hand: this is about the wording, not the tracker."""
+
+    def arrays(self):
+        orig, disp = _multi_pair_arrays()
+        return orig, disp, len(orig)
+
+    def test_lost_frames_are_reported_first(self, loaded):
+        orig, disp, n = self.arrays()
+        lost = np.zeros(n, bool)
+        lost[20:23] = True
+        finish_tracked(loaded, orig, disp, (made_track(np.zeros(n)), made_track(np.zeros(n), lost)))
+        text = loaded.message_label.text()
+        assert text.startswith(
+            f"Warning: tracking lost the Display ROI on 3 of {n} frames (first at "
+            "frame 20; 0 with the ROI partly outside the picture)")
+        assert "Analysis complete" in text
+        assert text.endswith("Tracked: Original moved up to 0 px, Display up to 0 px.")
+        assert loaded._message_level == "warning"
+
+    def test_a_flash_read_across_a_loss_is_flagged_in_the_table_and_banner(self, loaded):
+        orig, disp, n = self.arrays()
+        lost = np.zeros(n, bool)
+        lost[3] = True            # the first rising pair is 6 -> 8
+        finish_tracked(loaded, orig, disp, (made_track(np.zeros(n), lost), made_track(np.zeros(n))))
+        pair = loaded.brightness_graph.get_pairs_for("rising", active="both")[0]
+        assert pair.quality_warnings() == (W_TRACKING_LOST,)
+        item = loaded._rise_results_model.item(0, loaded._warn_col)
+        assert item.text() == "⚠"
+        assert item.toolTip() == f"Tracking lost — {TRACKING_LOST_READING}"
+        banner = loaded.quality_label.text()
+        assert "pairs flagged: tracking lost." in banner
+        assert loaded.rise_exclude_flagged_btn.isEnabled()
+        loaded.rise_exclude_flagged_btn.click()
+        assert 0 in loaded._rise_excluded
+
+    def test_the_csv_row_carries_the_slug(self, loaded, tmp_path, monkeypatch):
+        orig, disp, n = self.arrays()
+        lost = np.zeros(n, bool)
+        lost[3] = True
+        finish_tracked(loaded, orig, disp, (made_track(np.zeros(n), lost), made_track(np.zeros(n))))
+        lines = export_csv(loaded, tmp_path, monkeypatch)
+        assert lines[1].split(",")[6] == "tracking-lost"
+        assert lines[1].endswith(",v1+tracking")
+        assert sum("tracking-lost" in line for line in lines[1:]) == 1
+
+    def test_no_reading_with_the_display_lost_says_how_many_frames(self, loaded):
+        orig, _, n = self.arrays()
+        lost = np.zeros(n, bool)
+        lost[8:11] = True
+        finish_tracked(
+            loaded, orig, np.full(n, 20.0),
+            (made_track(np.zeros(n)), made_track(np.zeros(n), lost)),
+            flashes=(Flash("rising", 6, None, "no change before the source's next transition"),
+                     Flash("falling", 12, 14)))
+        tip = loaded._rise_results_model.item(0, loaded._warn_col).toolTip()
+        assert tip.splitlines() == [
+            "No reading — no change before the source's next transition",
+            "Tracking lost — the Display ROI could not be followed on 3 of the 5 "
+            "frames after this flash, so a response there would not be seen.",
+        ]
+
+    def test_an_roi_with_nothing_to_follow(self, loaded):
+        orig, disp, n = self.arrays()
+        nothing = made_track(np.zeros(n), np.ones(n, bool), confidence=np.zeros(n), anchor=4)
+        finish_tracked(loaded, orig, disp, (nothing, made_track(np.zeros(n))))
+        text = loaded.message_label.text()
+        assert text.startswith(
+            "Warning: the Original ROI could not be tracked: nothing around it to "
+            "follow on frame 4 (dark or plain surround). Draw it on a frame where "
+            "its surroundings are visible, or turn Track ROIs off")
+        # Lost on every frame, so no transitions is not blamed on where the
+        # ROI was drawn.
+        assert "no transitions of the source were found" not in text
+        assert loaded.brightness_graph.get_pairs() == []
+
+    def test_no_transitions_is_still_said_when_the_source_was_followed(self, loaded):
+        flat = np.full(60, 20.0)
+        finish_tracked(loaded, flat, flat, (made_track(np.zeros(60)), made_track(np.zeros(60))))
+        assert "no transitions of the source were found" in loaded.message_label.text()
+
+    def test_a_jump_is_reported(self, loaded):
+        orig, disp, n = self.arrays()
+        dx = np.zeros(n)
+        dx[30:] = 50.0
+        finish_tracked(loaded, orig, disp, (made_track(dx), made_track(np.zeros(n))))
+        assert ("the Original ROI jumped 50 px at frame 30; check the box on the video"
+                in loaded.message_label.text())
+
+    def test_a_lost_box_is_dashed_and_stays_where_it_was_last_placed(self, loaded):
+        orig, disp, n = self.arrays()
+        dx = np.linspace(0, 20, n)
+        lost = np.zeros(n, bool)
+        lost[10:14] = True
+        track = made_track(dx, lost)
+        finish_tracked(loaded, orig, disp, (made_track(np.zeros(n)), track))
+        loaded.show_frame(9)
+        placed, dashed = loaded.frame_view._shown["display"]
+        assert not dashed
+        loaded.show_frame(12)
+        assert loaded.frame_view._shown["display"] == (placed, True)
+        assert loaded.frame_view._shown["original"][1] is False
+        # The read-out is from that same rectangle.
+        want = placed.clipped(SYNTH_W, SYNTH_H).mean_brightness(loaded._current_frame)
+        assert loaded.brightness_display_label.text() == f"Display: {want:.1f}"
+
+    def test_outside_the_tracked_frames_the_drawn_rectangle_is_shown(self, loaded):
+        orig, disp, n = self.arrays()
+        short = n - 30
+        tracks = (made_track(np.ones(short), first_frame=5, anchor=5),
+                  made_track(np.ones(short), first_frame=5, anchor=5))
+        finish_tracked(loaded, orig[:short], disp[:short], tracks, first_frame=5)
+        loaded.show_frame(6)
+        assert set(loaded.frame_view._shown) == {"original", "display"}
+        loaded.show_frame(2)
+        assert loaded.frame_view._shown == {}
+        loaded.show_frame(5 + short)
+        assert loaded.frame_view._shown == {}
+
+
+class TestTrackingSettings:
+    def test_the_command_line_has_no_tracking_flags_while_it_is_off(self, loaded, qtbot):
+        loaded.frame_view.set_roi("original", ROI_ORIG, frame=3)
+        analyze(loaded, qtbot)
+        command = loaded._build_cli_command()
+        assert "track" not in command and "-frame" not in command
+
+    def test_the_command_line_carries_them_when_it_is_on(self, loaded):
+        loaded.frame_view.set_roi("original", ROI_ORIG, frame=3)
+        loaded.track_checkbox.setChecked(True)
+        command = loaded._build_cli_command()
+        assert " --track --roi-original-frame 3" in command
+        # The Display ROI's frame is not known, so it is not written.
+        assert "--roi-display-frame" not in command
+
+    def test_the_flags_parse(self):
+        from ui import cli
+
+        parser = cli.build_parser()
+        none = parser.parse_args([])
+        assert none.track is None
+        assert none.roi_original_frame is None and none.roi_display_frame is None
+        on = parser.parse_args(
+            ["--track", "--roi-original-frame", "12", "--roi-display-frame", "0"])
+        assert on.track is True
+        assert (on.roi_original_frame, on.roi_display_frame) == (12, 0)
+        assert parser.parse_args(["--no-track"]).track is False
+
+    def test_a_command_the_window_wrote_parses_back_to_the_same_settings(self, loaded):
+        import shlex
+
+        from ui import cli
+
+        loaded.frame_view.set_roi("original", ROI_ORIG, frame=3)
+        loaded.frame_view.set_roi("display", ROI_DISP, frame=21)
+        loaded.track_checkbox.setChecked(True)
+        argv = shlex.split(loaded._build_cli_command())[2:]
+        args = cli.build_parser().parse_args(argv)
+        assert args.track is True
+        assert (args.roi_original_frame, args.roi_display_frame) == (3, 21)
+
+    def test_track_and_the_frames_are_applied(self, loaded):
+        loaded.apply_cli_args(cli_args(
+            track=True, roi_original=(4, 4, 20, 20), roi_original_frame=9,
+            roi_display_frame=30))
+        assert loaded.track_checkbox.isChecked()
+        assert loaded.frame_view.roi_frame("original") == 9
+        # A frame alone goes to the ROI that is already there.
+        assert loaded.frame_view.get_roi("display") == ROI_DISP
+        assert loaded.frame_view.roi_frame("display") == 30
+        assert loaded.message_label.text() == ""
+
+    def test_no_track_turns_it_off_and_omitting_it_leaves_it(self, loaded):
+        loaded.track_checkbox.setChecked(True)
+        loaded.apply_cli_args(cli_args(fps=120.0))
+        assert loaded.track_checkbox.isChecked()
+        loaded.apply_cli_args(cli_args(track=False))
+        assert not loaded.track_checkbox.isChecked()
+
+    def test_an_roi_given_without_a_frame_has_none(self, loaded):
+        loaded.frame_view.set_roi("original", ROI_ORIG, frame=9)
+        loaded.apply_cli_args(cli_args(roi_original=(4, 4, 20, 20)))
+        assert loaded.frame_view.roi_frame("original") is None
+
+    def test_a_frame_outside_the_video_is_ignored_and_said(self, loaded):
+        loaded.apply_cli_args(cli_args(roi_original=(4, 4, 20, 20), roi_original_frame=4000))
+        assert loaded.frame_view.roi_frame("original") is None
+        assert loaded.message_label.text() == (
+            "Warning: --roi-original-frame 4000 is outside the video and was ignored")
+
+    def test_the_settings_file_keeps_tracking_and_the_drawing_frames(
+            self, window, moving_clip, qtbot):
+        path, camera = moving_clip
+        sidecar = sidecar_path_for(path)
+        try:
+            window.open_file(path)
+            window.frame_view.set_roi(
+                "original", drawn_on(ROI_IN_TARGET, camera, DRAWN_ON), frame=DRAWN_ON)
+            window.frame_view.set_roi("display", SECOND_ROI, frame=0)
+            window.track_checkbox.setChecked(True)
+            analyze(window, qtbot)
+            window._save_sidecar()
+            raw = json.loads(sidecar.read_text(encoding="utf-8"))
+            assert raw["version"] == 2 and raw["track"] is True
+            assert (raw["roi_original_frame"], raw["roi_display_frame"]) == (DRAWN_ON, 0)
+
+            window.open_file(path)
+            assert window.track_checkbox.isChecked()
+            assert window.frame_view.roi_frame("original") == DRAWN_ON
+            assert window.frame_view.roi_frame("display") == 0
+            assert window.message_label.text().startswith("Restored settings from")
+        finally:
+            window._sidecar_timer.stop()
+            sidecar.unlink(missing_ok=True)
+
+    def test_with_tracking_off_the_settings_file_has_no_tracking_fields(
+            self, window, synth_video, qtbot, tmp_path):
+        import shutil
+
+        clip = tmp_path / "clip.mp4"
+        shutil.copy(synth_video, clip)
+        window.open_file(str(clip))
+        window.show_frame(6)
+        window.frame_view.set_roi("original", ROI_ORIG, frame=6)
+        window.frame_view.set_roi("display", ROI_DISP, frame=6)
+        analyze(window, qtbot)
+        window._save_sidecar()
+        raw = json.loads(sidecar_path_for(clip).read_text(encoding="utf-8"))
+        assert list(raw) == [
+            "version", "detector", "fps", "roi_original", "roi_display",
+            "direction", "in_point", "out_point", "manual_edits", "clip",
+        ]
+        window._sidecar_timer.stop()
+
+    def test_a_settings_file_without_the_fields_opens_with_tracking_off(
+            self, window, synth_video, tmp_path):
+        import shutil
+
+        clip = tmp_path / "clip.mp4"
+        shutil.copy(synth_video, clip)
+        sidecar_path_for(clip).write_text(json.dumps({
+            "version": 2, "detector": "v1", "roi_original": [2, 2, 28, 44],
+            "roi_display": [34, 2, 28, 44]}), encoding="utf-8")
+        window.track_checkbox.setChecked(True)
+        window.open_file(str(clip))
+        assert not window.track_checkbox.isChecked()
+        assert window.frame_view.get_roi("original") == ROI(2, 2, 28, 44)
+        assert window.frame_view.roi_frame("original") is None

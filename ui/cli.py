@@ -61,6 +61,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--direction",    choices=["both", "rising", "falling"])
     parser.add_argument("--in-point",     type=int,          metavar="FRAME")
     parser.add_argument("--out-point",    type=int,          metavar="FRAME")
+    # None when neither is given, so the saved setting stands.
+    parser.add_argument(
+        "--track", action=argparse.BooleanOptionalAction, default=None,
+        help="Follow each ROI as the camera moves (Track ROIs); --no-track turns it off",
+    )
+    parser.add_argument(
+        "--roi-original-frame", type=int, metavar="FRAME",
+        help="The frame the Original ROI was drawn on, for --track",
+    )
+    parser.add_argument(
+        "--roi-display-frame", type=int, metavar="FRAME",
+        help="The frame the Display ROI was drawn on, for --track",
+    )
     # Settings of the 0.2.x detector. Still accepted, with any value, so a
     # saved command line keeps starting the app; they do nothing and are
     # reported once (legacy_flags_message).
@@ -115,11 +128,15 @@ def format_command(
     in_point: int,
     out_point: int,
     sidecar: bool,
+    track: bool = False,
+    roi_original_frame: int | None = None,
+    roi_display_frame: int | None = None,
 ) -> str:
     """The command line that reproduces a configuration.
 
     `path` is None with no clip open and an ROI is None when it is not drawn;
-    each is then left out."""
+    each is then left out. The tracking flags are written only when `track`
+    is on, and a drawing frame only when it is known."""
     parts = ["python main.py"]
     if path is not None:
         parts.append(f'"{path}"')
@@ -130,6 +147,11 @@ def format_command(
     parts.append(f"--direction {direction}")
     parts.append(f"--in-point {in_point}")
     parts.append(f"--out-point {out_point}")
+    if track:
+        parts.append("--track")
+        for name, frame in (("original", roi_original_frame), ("display", roi_display_frame)):
+            if frame is not None:
+                parts.append(f"--roi-{name}-frame {frame}")
     if not sidecar:
         parts.append("--no-sidecar")
     return " ".join(parts)

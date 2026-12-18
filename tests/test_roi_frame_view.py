@@ -82,3 +82,124 @@ class TestRoiDrawing:
         view.clear_rois()
         assert view.get_roi("original") is None
         assert view.get_roi("display") is None
+
+
+class TestDrawingFrame:
+    """Each ROI remembers the video frame it was drawn on."""
+
+    def test_a_drag_records_the_frame_on_screen(self, qtbot):
+        view = make_view(qtbot)
+        view.set_current_index(137)
+        view.draw_mode = "display"
+        drag(qtbot, view, 100, 200, 300, 290)
+        assert view.roi_frame("display") == 137
+        assert view.roi_frame("original") is None
+
+    def test_set_roi_records_the_frame_it_is_given_or_none(self, qtbot):
+        view = make_view(qtbot)
+        view.set_current_index(50)
+        view.set_roi("original", ROI(1, 2, 30, 40), frame=12)
+        view.set_roi("display", ROI(5, 6, 30, 40))
+        assert view.roi_frame("original") == 12
+        # Not drawn on screen: the frame is not known, not the current one.
+        assert view.roi_frame("display") is None
+
+    def test_redrawing_replaces_the_frame(self, qtbot):
+        view = make_view(qtbot)
+        view.set_roi("original", ROI(1, 2, 30, 40), frame=12)
+        view.set_current_index(80)
+        view.draw_mode = "original"
+        drag(qtbot, view, 100, 200, 300, 290)
+        assert view.roi_frame("original") == 80
+
+    def test_undo_restores_the_frame_with_the_rectangle(self, qtbot):
+        view = make_view(qtbot)
+        view.set_roi("original", ROI(1, 2, 30, 40), frame=12)
+        view.set_roi("original", ROI(9, 9, 30, 40), frame=77)
+        assert view.undo_roi()
+        assert view.get_roi("original") == ROI(1, 2, 30, 40)
+        assert view.roi_frame("original") == 12
+
+    def test_an_abandoned_drag_keeps_the_frame(self, qtbot):
+        view = make_view(qtbot)
+        view.set_roi("original", ROI(1, 2, 30, 40), frame=12)
+        view.set_current_index(99)
+        view.draw_mode = "original"
+        drag(qtbot, view, 100, 200, 101, 201)
+        assert view.get_roi("original") == ROI(1, 2, 30, 40)
+        assert view.roi_frame("original") == 12
+
+    def test_clearing_forgets_the_frames(self, qtbot):
+        view = make_view(qtbot)
+        view.set_roi("original", ROI(1, 2, 30, 40), frame=12)
+        view.clear_rois()
+        assert view.roi_frame("original") is None
+
+
+class TestShownRectangle:
+    """set_shown changes what is on screen and nothing else."""
+
+    def test_it_does_not_change_the_roi_or_emit(self, qtbot):
+        view = make_view(qtbot)
+        view.set_roi("original", ROI(10, 10, 40, 30), frame=3)
+        emitted = []
+        view.roi_changed.connect(lambda *a: emitted.append(a))
+        view.set_shown("original", ROI(60, 20, 40, 30), dashed=True)
+        assert view.get_roi("original") == ROI(10, 10, 40, 30)
+        assert view.roi_frame("original") == 3
+        assert emitted == []
+        view.clear_shown()
+        assert view.get_roi("original") == ROI(10, 10, 40, 30)
+        assert emitted == []
+
+    def painted(self, view) -> bytes:
+        image = view.pixmap().toImage()
+        return bytes(image.constBits().asarray(image.sizeInBytes()))
+
+    def test_the_shown_rectangle_is_what_is_drawn(self, qtbot):
+        view = make_view(qtbot)
+        view.set_roi("original", ROI(10, 10, 40, 30))
+        drawn = self.painted(view)
+        view.set_shown("original", ROI(120, 50, 40, 30))
+        moved = self.painted(view)
+        assert moved != drawn
+        # The same picture as an ROI drawn there.
+        other = make_view(qtbot)
+        other.set_roi("original", ROI(120, 50, 40, 30))
+        assert moved == self.painted(other)
+        view.clear_shown("original")
+        assert self.painted(view) == drawn
+
+    def test_a_lost_rectangle_is_drawn_differently(self, qtbot):
+        view = make_view(qtbot)
+        view.set_roi("display", ROI(10, 10, 80, 50))
+        view.set_shown("display", ROI(10, 10, 80, 50))
+        solid = self.painted(view)
+        view.set_shown("display", ROI(10, 10, 80, 50), dashed=True)
+        assert self.painted(view) != solid
+
+    def test_one_name_can_be_cleared_alone(self, qtbot):
+        view = make_view(qtbot)
+        view.set_roi("original", ROI(10, 10, 40, 30))
+        view.set_roi("display", ROI(100, 10, 40, 30))
+        view.set_shown("original", ROI(20, 40, 40, 30))
+        view.set_shown("display", ROI(110, 40, 40, 30))
+        view.clear_shown("original")
+        assert set(view._shown) == {"display"}
+
+    def test_a_new_drag_takes_the_shown_rectangle_away(self, qtbot):
+        view = make_view(qtbot)
+        view.set_roi("original", ROI(10, 10, 40, 30))
+        view.set_shown("original", ROI(20, 40, 40, 30))
+        view.draw_mode = "original"
+        drag(qtbot, view, 100, 200, 300, 290)
+        assert "original" not in view._shown
+        assert view.get_roi("original") == ROI(50, 25, 100, 45)
+
+    def test_an_abandoned_drag_puts_it_back(self, qtbot):
+        view = make_view(qtbot)
+        view.set_roi("original", ROI(10, 10, 40, 30))
+        view.set_shown("original", ROI(20, 40, 40, 30), dashed=True)
+        view.draw_mode = "original"
+        drag(qtbot, view, 100, 200, 101, 201)
+        assert view._shown["original"] == (ROI(20, 40, 40, 30), True)

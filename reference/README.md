@@ -73,7 +73,10 @@ When a clip has tracks, the camera moved during the recording and each ROI was
 followed from the anchor frame, forward and backward
 (`core/tracking.py`; `DESIGN.md` describes how). `*_mean`, `*_bgr` and `*_grid`
 are then taken from the rectangle where it was on each frame, so they describe
-the target and not a fixed patch of the picture.
+the target and not a fixed patch of the picture. The app's analysis with
+Track ROIs on goes through the same two functions (`track_capture` and
+`rect_on` in `core/tracking.py`) and reads the same numbers for the same
+frames.
 
 On a lost frame the rectangle stays where it was last placed and the three
 arrays are filled from there, so every array still has one entry per frame.

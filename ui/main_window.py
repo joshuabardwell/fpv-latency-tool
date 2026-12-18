@@ -25,6 +25,7 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -49,8 +50,9 @@ from PyQt6.QtWidgets import (
 from core.analysis import detection_warnings
 from core.detect_v1 import RoiSeries
 from core.export import write_pairs_csv
-from core.extractor import BrightnessExtractor
+from core.extractor import BrightnessExtractor, ExtractionDetail
 from core.timing import UNKNOWN_TIMING, analyze_timestamps, clip_warnings
+from core.tracking import RoiTrack, clip_messages, rect_on
 from core.roi import ROI
 from core.session import (
     BACKUP_SUFFIX,
@@ -101,6 +103,10 @@ LEGACY_SETTING_LABELS = {
     "edge_sigma": "Edge Sensitivity",
     "max_latency": "Max Latency",
 }
+# The two ROIs, as the settings name them and as the user reads them.
+ROI_LABELS = {"original": "Original", "display": "Display"}
+# What the CSV's Detector cell gains when the analysis tracked the ROIs.
+TRACKING_SUFFIX = "+tracking"
 # Information and warning match the quality banner; red is for failures.
 _INFO_COLOR = "#9a9a9a"
 MESSAGE_COLORS = {
@@ -147,6 +153,19 @@ class MainWindow(QMainWindow):
         self._extraction_in_point: int = 0
         # Frame timing of the last extraction (core/timing.py): warnings only.
         self._timing_report = UNKNOWN_TIMING
+        # ROI tracking. `_tracks` holds each ROI's track from the last
+        # Analyze that ran with Track ROIs on, for the moving overlay and the
+        # read-out; None when that analysis did not track, and wherever the
+        # brightness data is cleared or the checkbox is toggled.
+        # `_analysis_tracked` says whether the results on screen came from a
+        # tracked analysis, which the CSV records.
+        self._tracks: dict[str, RoiTrack] | None = None
+        self._analysis_tracked: bool = False
+        # The ROIs whose drawing frame was not known when Analyze was last
+        # clicked with tracking on, and so was taken to be the in point.
+        self._assumed_anchors: tuple[str, ...] = ()
+        # The video frame on screen (show_frame).
+        self._shown_index: int | None = None
         self._extraction_requested: int = 0
         # Monotonic token: bumped whenever extraction state is invalidated
         # (new analysis, ROI change, file open). Worker signals carry the
@@ -255,7 +274,17 @@ class MainWindow(QMainWindow):
         roi_btns = QHBoxLayout()
         roi_btns.addWidget(self.roi_original_btn)
         roi_btns.addWidget(self.roi_display_btn)
+        # Off by default: with it off the analysis reads the two rectangles
+        # where they were drawn, as it always has.
+        self.track_checkbox = QCheckBox("Track ROIs")
+        self.track_checkbox.setToolTip(
+            "For hand-held footage: follow each ROI through the clip as the "
+            "camera moves, starting from the frame it was drawn on.\n"
+            "Each ROI needs visible surroundings around it to follow.\n"
+            "Makes Analyze slower."
+        )
         roi_btns.addWidget(self.clear_rois_btn)
+        roi_btns.addWidget(self.track_checkbox)
         roi_btns.addStretch()
 
         self.brightness_original_label = QLabel("Original: --")
@@ -536,6 +565,7 @@ class MainWindow(QMainWindow):
             lambda checked: self._on_roi_mode_toggled("display", checked)
         )
         self.clear_rois_btn.clicked.connect(self._on_clear_rois)
+        self.track_checkbox.toggled.connect(self._on_track_toggled)
         self.analyze_btn.clicked.connect(self._on_analyze_clicked)
         self.cancel_btn.clicked.connect(self._on_cancel_clicked)
         self.polarity_combo.currentIndexChanged.connect(self._on_polarity_changed)
@@ -581,6 +611,7 @@ class MainWindow(QMainWindow):
             self.roi_original_btn,
             self.roi_display_btn,
             self.clear_rois_btn,
+            self.track_checkbox,
         ):
             w.setEnabled(enabled)
 
@@ -640,6 +671,11 @@ class MainWindow(QMainWindow):
         self.timeline.reset(meta.frame_count)
         self.zoom_bar.reset(meta.frame_count)
         self._reset_roi_state()
+        # Tracking is a setting of the clip: off unless this clip's settings
+        # file or the command line turns it on.
+        self.track_checkbox.blockSignals(True)
+        self.track_checkbox.setChecked(False)
+        self.track_checkbox.blockSignals(False)
         self._set_controls_enabled(True)
         self.show_cli_btn.setEnabled(True)
         self._load_sidecar()
@@ -817,6 +853,9 @@ class MainWindow(QMainWindow):
             direction=self.polarity_combo.currentData(),
             in_point=self.timeline.in_point,
             out_point=self.timeline.out_point,
+            track=self.track_checkbox.isChecked(),
+            roi_original_frame=self.frame_view.roi_frame("original"),
+            roi_display_frame=self.frame_view.roi_frame("display"),
             manual_edits=list(self._edits.edits),
             clip=self._clip_fingerprint(),
         )
@@ -883,6 +922,10 @@ class MainWindow(QMainWindow):
             return
 
         self._current_frame = frame
+        self._shown_index = index
+        # A rectangle drawn now is drawn on this frame.
+        self.frame_view.set_current_index(index)
+        self._show_tracked_rects()
         h, w = frame.shape[:2]
         self.frame_view.set_frame(bgr_to_qpixmap(frame), w, h)
         self._update_brightness()
@@ -934,6 +977,49 @@ class MainWindow(QMainWindow):
         self._clear_brightness()
         self._update_analyze_button()
 
+    # ------------------------------------------------------------ ROI tracking
+
+    def _on_track_toggled(self, checked: bool) -> None:
+        """Track ROIs was ticked or unticked. A running extraction was started
+        under the other setting, so it is cancelled, and the tracks of the
+        last Analyze are dropped: the boxes go back to where they were drawn.
+        The results on screen stay, as they do when Direction changes; the
+        next Analyze runs with the new setting."""
+        self._cancel_running_extraction()
+        self._drop_tracks()
+        self._schedule_sidecar_save()
+
+    def _drop_tracks(self) -> None:
+        if self._tracks is None:
+            return
+        self._tracks = None
+        self.frame_view.clear_shown()
+        self._update_brightness()
+
+    def _tracked_rect(self, name: str, index: int | None) -> tuple[ROI, bool] | None:
+        """(rectangle, lost) of `name`'s ROI on video frame `index` as the
+        last Analyze tracked it, or None when there is no track or it does
+        not cover that frame. The rectangle is as the track gives it, not
+        clipped to the picture; on a lost frame it is where the ROI was last
+        placed."""
+        if self._tracks is None or index is None:
+            return None
+        track = self._tracks[name]
+        at = index - track.first_frame
+        if not 0 <= at < len(track):
+            return None
+        return track.rect(index), bool(track.lost[at])
+
+    def _show_tracked_rects(self) -> None:
+        """Put each tracked rectangle for the frame on screen in place of the
+        drawn one, or the drawn one back where the track has nothing."""
+        for name in ROI_LABELS:
+            found = self._tracked_rect(name, self._shown_index)
+            if found is None:
+                self.frame_view.clear_shown(name)
+            else:
+                self.frame_view.set_shown(name, found[0], dashed=found[1])
+
     def _reset_roi_state(self) -> None:
         self.frame_view.clear_rois()
         self.frame_view.draw_mode = None
@@ -956,7 +1042,14 @@ class MainWindow(QMainWindow):
         ):
             roi = self.frame_view.get_roi(name)
             if roi is not None and roi.is_valid():
-                b = roi.clipped(fw, fh).mean_brightness(frame)
+                if self._tracked_rect(name, self._shown_index) is not None:
+                    # The rectangle the overlay shows, read the way the
+                    # extraction read it (core.tracking.rect_on), so this
+                    # number is the graph's value at this frame.
+                    region = rect_on(self._tracks[name], self._shown_index, fw, fh)
+                else:
+                    region = roi.clipped(fw, fh)
+                b = region.mean_brightness(frame)
                 label.setText(f"{name.capitalize()}: {b:.1f}")
             else:
                 label.setText(f"{name.capitalize()}: --")
@@ -1204,6 +1297,14 @@ class MainWindow(QMainWindow):
         self._extraction_requested = (
             self.timeline.out_point - self.timeline.in_point + 1
         )
+        # With Track ROIs on, each ROI is followed from the frame it was
+        # drawn on. One whose frame is not known (it came from a settings
+        # file or a command line without one) is taken as drawn on the in
+        # point, and the completion notice says so.
+        track = self.track_checkbox.isChecked()
+        anchors = {name: self.frame_view.roi_frame(name) for name in ROI_LABELS}
+        self._assumed_anchors = tuple(
+            name for name in ROI_LABELS if track and anchors[name] is None)
         self._extractor = BrightnessExtractor(
             path=str(meta.path),
             in_point=self.timeline.in_point,
@@ -1212,13 +1313,17 @@ class MainWindow(QMainWindow):
             roi_display=roi_disp,
             frame_w=meta.width,
             frame_h=meta.height,
+            track=track,
+            anchor_original=anchors["original"],
+            anchor_display=anchors["display"],
         )
         self._extraction_session += 1
         sess = self._extraction_session
         self._extractor.progress.connect(
             lambda done, total, s=sess: self._on_extract_progress(done, total, s))
         self._extractor.extraction_done.connect(
-            lambda o, d, f, t, s=sess: self._on_extract_finished(o, d, f, s, t))
+            lambda o, d, f, t, detail, s=sess: self._on_extract_finished(
+                o, d, f, s, t, detail))
         self._extractor.error.connect(
             lambda msg, s=sess: self._on_extract_error(msg, s))
         # Built-in QThread.finished: fires when the thread has actually
@@ -1256,6 +1361,7 @@ class MainWindow(QMainWindow):
         self, original: RoiSeries, display: RoiSeries, first_frame: int,
         session: int | None = None,
         timestamps: np.ndarray | None = None,
+        detail: ExtractionDetail | None = None,
     ) -> None:
         # A queued delivery from an invalidated session (different file
         # opened, ROIs changed, analysis restarted) would populate results
@@ -1266,6 +1372,14 @@ class MainWindow(QMainWindow):
         self._brightness_original = orig
         self._brightness_display = disp
         self._extraction_in_point = first_frame
+        # The tracks of this analysis, or none: an analysis without tracking
+        # must not leave an earlier one's boxes moving on the video.
+        tracks = None if detail is None else detail.tracks
+        self._tracks = None if tracks is None else {
+            "original": tracks[0], "display": tracks[1]}
+        self._analysis_tracked = tracks is not None
+        self._show_tracked_rects()
+        self._update_brightness()
         # Frame timing only ever produces warnings (core/timing.py). The rate
         # compared against is the file's own, not the FPS field.
         self._timing_report = analyze_timestamps(
@@ -1280,11 +1394,13 @@ class MainWindow(QMainWindow):
             # _on_pairs_rebuilt would otherwise treat as nothing having changed.
             self._pair_signature = None
         # The detector's settings are fixed; there is nothing to settle here.
-        # This call is where detection runs (on this thread).
+        # The extractor ran it in its thread and `detail` carries the flashes;
+        # a caller that has none (a test) leaves the graph to detect.
         graph = self.brightness_graph
         graph.set_data(
             original, display, first_frame,
-            dropped_gaps=self._timing_report.dropped_gaps)
+            dropped_gaps=self._timing_report.dropped_gaps,
+            flashes=None if detail is None else detail.flashes)
 
         self.prev_trans_button.setEnabled(True)
         self.next_trans_button.setEnabled(True)
@@ -1305,10 +1421,15 @@ class MainWindow(QMainWindow):
         # no source transitions at all, or most flashes of one direction
         # without a reading.
         pinned = self._results_polarity or "both"
-        timing_warnings = clip_warnings(self._timing_report, self.fps_spin.value())
+        # What tracking did comes first: a lost ROI explains the warnings
+        # after it. Its one information sentence follows the notice.
+        timing_warnings, tracked_note, source_lost = self._tracking_messages(
+            original, first_frame, count)
+        timing_warnings += clip_warnings(self._timing_report, self.fps_spin.value())
         timing_warnings += detection_warnings(
             graph.analysis(),
-            ("rising", "falling") if pinned == "both" else (pinned,))
+            ("rising", "falling") if pinned == "both" else (pinned,),
+            source_lost=source_lost)
         if count < self._extraction_requested:
             notice = (
                 f"Analysis stopped early — file ended: {count} of "
@@ -1322,12 +1443,35 @@ class MainWindow(QMainWindow):
                 f"(frames {first_frame}–{first_frame + count - 1})"
             )
             level = "warning" if timing_warnings else "info"
+        if tracked_note:
+            notice = f"{notice}. {tracked_note}"
         self._post_message(self._warning_text(timing_warnings, notice), level)
         # From here on this clip's settings are worth keeping. Gating on a
         # completed analysis is what stops a sidecar appearing beside footage
         # somebody only opened and scrubbed through.
         self._analyzed_once = True
         self._schedule_sidecar_save()
+
+    def _tracking_messages(
+        self, original: RoiSeries, first_frame: int, count: int,
+    ) -> tuple[list[str], str, bool]:
+        """(warnings, information sentence, whether the Original ROI was lost
+        on over half the frames) for the analysis that just finished. Empty,
+        "" and False when it did not track."""
+        if self._tracks is None:
+            return [], "", False
+        warnings = [
+            f"the {ROI_LABELS[name]} ROI has no recorded drawing frame and was "
+            f"taken as drawn on the in point (frame {first_frame})"
+            for name in self._assumed_anchors
+        ]
+        meta = self.reader.metadata if self.reader is not None else None
+        found, note = clip_messages(
+            [(ROI_LABELS[name], self._tracks[name]) for name in ROI_LABELS],
+            first_frame, first_frame + count - 1,
+            meta.width if meta else 0, meta.height if meta else 0)
+        lost = 0 if original.lost is None else int(np.count_nonzero(original.lost))
+        return warnings + found, note, 2 * lost > count
 
     def _goto_results_frame(self, frame: int) -> None:
         if self.reader is not None:
@@ -1478,8 +1622,7 @@ class MainWindow(QMainWindow):
         name = os.path.basename(path)
         try:
             write_pairs_csv(
-                path, pairs, fps, excluded_flags=flags,
-                detector=self.brightness_graph.analysis().detector)
+                path, pairs, fps, excluded_flags=flags, detector=self._detector_name())
         except OSError as e:
             # Most often the CSV from the previous export is still open in
             # Excel, which holds it locked. Nothing about the session depends
@@ -1502,6 +1645,12 @@ class MainWindow(QMainWindow):
         if unread:
             text += f" and {unread} flash{'' if unread == 1 else 'es'} with no reading"
         self._post_message(f"{text} to {name}")
+
+    def _detector_name(self) -> str:
+        """What the CSV's Detector cell holds: the detector, and that the
+        ROIs were tracked when they were for the analysis on screen."""
+        name = self.brightness_graph.analysis().detector
+        return name + TRACKING_SUFFIX if self._analysis_tracked else name
 
     def _update_quality_label(self) -> None:
         """The banner under the graph: how many measurements carry a warning,
@@ -1629,12 +1778,28 @@ class MainWindow(QMainWindow):
             idx = self.polarity_combo.findData(args.direction)
             if idx >= 0:
                 self.polarity_combo.setCurrentIndex(idx)
+        # The tracking fields are read with getattr: a bundle from before
+        # they existed has none, and says nothing about tracking.
+        track = getattr(args, "track", None)
+        if track is not None:
+            self.track_checkbox.setChecked(bool(track))
         oob: list[str] = []
         for name, arg in (("original", args.roi_original), ("display", args.roi_display)):
+            drawn_on = getattr(args, f"roi_{name}_frame", None)
+            if drawn_on is not None and self.reader is not None and not (
+                    0 <= drawn_on < self.reader.frame_count):
+                warnings.append(
+                    f"{opt(f'roi-{name}-frame')} {drawn_on} is outside the video "
+                    "and was ignored")
+                drawn_on = None
             if arg is None:
+                # A drawing frame alone belongs to the ROI already there.
+                existing = self.frame_view.get_roi(name)
+                if drawn_on is not None and existing is not None:
+                    self.frame_view.set_roi(name, existing, frame=drawn_on)
                 continue
             x, y, w, h = arg
-            self.frame_view.set_roi(name, ROI(x, y, w, h))
+            self.frame_view.set_roi(name, ROI(x, y, w, h), frame=drawn_on)
             if self.reader is not None:
                 meta = self.reader.metadata
                 if x < 0 or y < 0 or x + w > meta.width or y + h > meta.height:
@@ -1680,6 +1845,9 @@ class MainWindow(QMainWindow):
             in_point=self.timeline.in_point,
             out_point=self.timeline.out_point,
             sidecar=self._sidecar_enabled,
+            track=self.track_checkbox.isChecked(),
+            roi_original_frame=self.frame_view.roi_frame("original"),
+            roi_display_frame=self.frame_view.roi_frame("display"),
         )
 
     def _on_show_cli(self) -> None:
@@ -1716,6 +1884,8 @@ class MainWindow(QMainWindow):
         self._brightness_display = None
         self._extraction_in_point = 0
         self._timing_report = UNKNOWN_TIMING
+        self._drop_tracks()
+        self._analysis_tracked = False
         self.brightness_graph.clear_data()
         self.prev_trans_button.setEnabled(False)
         self.next_trans_button.setEnabled(False)

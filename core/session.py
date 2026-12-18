@@ -7,7 +7,9 @@ throws it away. The sidecar makes a measurement session resumable: every analysi
 parameter plus every manual edit, written beside the footage.
 
 Two versions are read. Version 2 is what this build writes; it names the
-detector the manual edits were made against. Version 1 was written by 0.2.x,
+detector the manual edits were made against, and has three optional fields
+for ROI tracking (`track`, `roi_original_frame`, `roi_display_frame`) that
+are present only while Track ROIs is on. Version 1 was written by 0.2.x,
 whose detector had four settings this one does not and whose deletions meant
 something else (see `load_session`).
 
@@ -93,6 +95,12 @@ class SessionState:
     direction: str | None = None
     in_point: int | None = None
     out_point: int | None = None
+    # ROI tracking: whether Track ROIs is on, and the frame each ROI was
+    # drawn on. All three are optional in the file, which is written without
+    # them while tracking is off; a file without `track` means off.
+    track: bool | None = None
+    roi_original_frame: int | None = None
+    roi_display_frame: int | None = None
     manual_edits: list[ManualEdit] = field(default_factory=list)
     # Not a setting, so it has no argparse counterpart: the footage this state
     # was saved for. None in a sidecar from a build that did not record it.
@@ -179,6 +187,19 @@ def _as_float(value) -> float | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return result if math.isfinite(result) else None
+
+
+def _as_bool(value) -> bool | None:
+    """Only a JSON true or false: 1, "yes" and the like are not a setting."""
+    return value if isinstance(value, bool) else None
+
+
+def _as_frame(value) -> int | None:
+    """A frame number: a whole number that is not negative. True and 2.5 are
+    not frame numbers."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 <= value <= _INT_LIMIT else None
 
 
 def _as_roi(value) -> tuple[int, int, int, int] | None:
@@ -286,6 +307,9 @@ def load_session(video_path: str | Path) -> SessionState | None:
         direction=direction,
         in_point=_as_int(raw.get("in_point")),
         out_point=_as_int(raw.get("out_point")),
+        track=_as_bool(raw.get("track")),
+        roi_original_frame=_as_frame(raw.get("roi_original_frame")),
+        roi_display_frame=_as_frame(raw.get("roi_display_frame")),
         manual_edits=edits,
         clip=_as_fingerprint(raw.get("clip")),
         version=version,
@@ -316,6 +340,13 @@ def save_session(video_path: str | Path, state: SessionState) -> Path:
         "out_point": state.out_point,
         "manual_edits": [asdict(e) for e in state.manual_edits],
     }
+    if state.track:
+        # Written only while tracking is on, so a clip analysed without it
+        # has the file it always had.
+        payload["track"] = True
+        for key in ("roi_original_frame", "roi_display_frame"):
+            if getattr(state, key) is not None:
+                payload[key] = getattr(state, key)
     if state.clip is not None:
         payload["clip"] = asdict(state.clip)
     tmp = path.with_name(path.name + ".tmp")

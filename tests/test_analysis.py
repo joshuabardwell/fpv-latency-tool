@@ -301,3 +301,117 @@ def test_build_over_detect_equals_the_scorers_detections(clip):
             got = [(m.original.frame, m.display.frame) for m in analysis.of(polarity)]
             assert got == expected
         assert all(isinstance(m, Measurement) for m in analysis.measurements)
+
+
+# ----------------------------------------------------------- tracking-lost
+
+from core.analysis import TRACKING_LOST_READING, W_TRACKING_LOST  # noqa: E402
+
+
+def by_frame(analysis, frame):
+    (found,) = [m for m in analysis.measurements if m.original.frame == frame]
+    return found
+
+
+class TestTrackingLost:
+    """Which flashes carry `tracking-lost`, and the sentence each gets."""
+
+    def test_nothing_is_flagged_when_nothing_was_lost(self):
+        plain = build(FLASHES, IN, COUNT)
+        assert build(FLASHES, IN, COUNT, lost_original=(), lost_display=()) == plain
+        for m in plain.measurements:
+            assert W_TRACKING_LOST not in m.quality_warnings()
+            assert m.tracking_note == ""
+
+    def test_the_detectors_lost_frame_reason_is_the_sentence(self):
+        flashes = [Flash("rising", 10, None, v1.AFTER_LOST_FRAME), Flash("falling", 30, 33)]
+        m = by_frame(build(flashes, IN, COUNT, lost_display=[1012]), 1010)
+        assert m.quality_warnings() == (W_NO_READING, W_TRACKING_LOST)
+        assert m.warning_details() == {
+            W_NO_READING: v1.AFTER_LOST_FRAME, W_TRACKING_LOST: v1.AFTER_LOST_FRAME}
+
+    def test_no_reading_with_the_display_lost_before_the_next_transition(self):
+        # The falling flash at 1070 is the last: its response is searched for
+        # in frames 1071..1099, 29 of them.
+        analysis = build(FLASHES, IN, COUNT, lost_display=[1069, 1070, 1075, 1076, 1099])
+        m = by_frame(analysis, 1070)
+        assert m.quality_warnings() == (W_NO_READING, W_TRACKING_LOST)
+        assert m.warning_details()[W_TRACKING_LOST] == (
+            "the Display ROI could not be followed on 3 of the 29 frames after "
+            "this flash, so a response there would not be seen.")
+        assert m.warning_details()[W_NO_READING] == v1.NO_RESPONSE
+
+    def test_the_frames_counted_stop_before_the_sources_next_transition(self):
+        flashes = [Flash("rising", 10, None, v1.NO_RESPONSE), Flash("falling", 30, 33)]
+        # 1030 is the next transition's own frame and is not counted.
+        m = by_frame(build(flashes, IN, COUNT, lost_display=[1029, 1030, 1031]), 1010)
+        assert m.warning_details()[W_TRACKING_LOST].startswith(
+            "the Display ROI could not be followed on 1 of the 19 frames")
+
+    def test_no_reading_with_the_display_followed_throughout_is_not_flagged(self):
+        # Lost only on the Original, and on the Display only outside the search.
+        analysis = build(FLASHES, IN, COUNT, lost_original=[1080], lost_display=[1060, 1070])
+        m = by_frame(analysis, 1070)
+        assert m.quality_warnings() == (W_NO_READING,)
+        assert W_TRACKING_LOST not in m.warning_details()
+
+    @pytest.mark.parametrize("lost", [
+        {"lost_original": [1004]},      # 6 frames before the Original frame
+        {"lost_display": [1014]},       # the Display frame itself
+        {"lost_original": [1012]},      # between the two
+        {"lost_display": [1009]},
+    ])
+    def test_a_reading_with_a_loss_just_before_or_during_it(self, lost):
+        m = by_frame(build(FLASHES, IN, COUNT, **lost), 1010)
+        assert m.has_reading
+        assert m.quality_warnings() == (W_TRACKING_LOST,)
+        assert m.warning_details() == {W_TRACKING_LOST: TRACKING_LOST_READING}
+        assert TRACKING_LOST_READING == (
+            "tracking lost an ROI just before or during this measurement; "
+            "check it against the video.")
+        assert not m.is_clean()
+
+    @pytest.mark.parametrize("lost", [
+        {"lost_original": [1003]},      # 7 frames before
+        {"lost_display": [1015]},       # the frame after the Display frame
+    ])
+    def test_a_loss_outside_that_span_does_not_flag_the_reading(self, lost):
+        m = by_frame(build(FLASHES, IN, COUNT, **lost), 1010)
+        assert m.quality_warnings() == () and m.is_clean()
+
+    def test_the_span_follows_a_moved_marker(self):
+        edits = [ManualEdit("display", "rising", 1014, first_frame=1020, full_frame=1020)]
+        m = by_frame(build(FLASHES, IN, COUNT, edits=edits, lost_display=[1018]), 1010)
+        assert m.display.frame == 1020
+        assert W_TRACKING_LOST in m.quality_warnings()
+
+    def test_it_sits_beside_dropped_frame(self):
+        m = by_frame(build(FLASHES, IN, COUNT, dropped_gaps=[1011], lost_original=[1011]), 1010)
+        assert m.quality_warnings() == (W_DROPPED_FRAME, W_TRACKING_LOST)
+
+    def test_frames_and_latencies_are_untouched(self):
+        lost = build(FLASHES, IN, COUNT, lost_original=range(1000, 1100),
+                     lost_display=range(1000, 1100))
+        assert frames(lost) == frames(build(FLASHES, IN, COUNT))
+        assert lost.detected == build(FLASHES, IN, COUNT).detected
+
+    def test_the_csv_carries_the_slug(self):
+        from core.export import pairs_to_rows
+
+        analysis = build(FLASHES, IN, COUNT, lost_display=[1012, 1075])
+        rows = pairs_to_rows(list(analysis.measurements), 240.0)
+        assert [row["Warnings"] for row in rows] == [
+            "tracking-lost", "", "", "no-reading;tracking-lost"]
+
+
+class TestNoTransitionsWithTheSourceLost:
+    def test_the_check_the_roi_warning_is_dropped(self):
+        empty = build([], IN, COUNT)
+        assert len(detection_warnings(empty, ("rising", "falling"))) == 1
+        assert detection_warnings(empty, ("rising", "falling"), source_lost=True) == []
+
+    def test_other_warnings_are_not_affected(self):
+        flashes = [Flash("rising", 10 * k, None, v1.NO_RESPONSE) for k in range(1, 5)]
+        analysis = build(flashes, IN, COUNT)
+        assert detection_warnings(analysis, ("rising",), source_lost=True) == \
+            detection_warnings(analysis, ("rising",))
