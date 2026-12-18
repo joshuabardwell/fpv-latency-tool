@@ -42,10 +42,6 @@ ROI_DISP = ROI(SYNTH_W // 2 + 2, 2, SYNTH_W // 2 - 4, SYNTH_H - 4)
 SPINBOXES = {
     "fps_spin": "60",
     "known_period_spin": "500",
-    "delta_spin": "30",
-    "spacing_spin": "2",
-    "max_latency_spin": "5",
-    "edge_sigma_spin": "2",
 }
 
 LEFT = Qt.MouseButton.LeftButton
@@ -173,7 +169,7 @@ class TestAudit:
         assert len(problems) == 1 and "QPushButton 'Analyze'" in problems[0]
 
     def test_catches_an_entry_control_that_takes_tab_focus(self, window):
-        window.delta_spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        window.fps_spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         problems = focus.audit(window)
         assert len(problems) == 1 and "must be ClickFocus" in problems[0]
 
@@ -293,13 +289,11 @@ class TestEntryGivesFocusBack:
         assert not analyzed.known_period_spin.hasFocus()
         assert_navigation_works(qtbot, analyzed)
 
-    @pytest.mark.parametrize("spin_attr", [
-        "delta_spin", "spacing_spin", "max_latency_spin", "known_period_spin",
-    ])
+    @pytest.mark.parametrize("spin_attr", ["known_period_spin"])
     def test_clearing_rois_releases_focus(self, analyzed, qtbot, spin_attr):
-        """Clearing the ROIs throws the analysis away, which disables the
-        detection spinboxes and hides the FPS verification row. click() and
-        not a mouse click, which would release focus by itself."""
+        """Clearing the ROIs throws the analysis away, which hides the FPS
+        verification row. click() and not a mouse click, which would release
+        focus by itself."""
         spin = getattr(analyzed, spin_attr)
         click_into(qtbot, spin)
         analyzed.clear_rois_btn.click()
@@ -320,12 +314,12 @@ class TestEntryGivesFocusBack:
         assert not spin.lineEdit().hasSelectedText()
 
     def test_click_from_one_spinbox_into_another_moves_focus(self, analyzed, qtbot):
-        click_into(qtbot, analyzed.delta_spin)
-        click_into(qtbot, analyzed.spacing_spin)
-        assert not analyzed.delta_spin.hasFocus()
+        click_into(qtbot, analyzed.fps_spin)
+        click_into(qtbot, analyzed.known_period_spin)
+        assert not analyzed.fps_spin.hasFocus()
 
     def test_click_inside_the_focused_spinbox_keeps_focus(self, analyzed, qtbot):
-        spin = analyzed.delta_spin
+        spin = analyzed.fps_spin
         click_into(qtbot, spin)
         qtbot.mouseClick(spin, LEFT, pos=QPoint(12, spin.height() // 2))
         assert spin.hasFocus()
@@ -334,13 +328,13 @@ class TestEntryGivesFocusBack:
         """Enter schedules the release for after the spinbox has handled the
         key. If the user is in another spinbox by then, that one keeps
         focus."""
-        click_into(qtbot, analyzed.delta_spin)
+        click_into(qtbot, analyzed.fps_spin)
         # QTest.keyClick would run the event loop and with it the release.
         manager = analyzed._focus_manager
-        QTimer.singleShot(0, lambda: manager.release(analyzed.delta_spin))
-        analyzed.spacing_spin.setFocus()
+        QTimer.singleShot(0, lambda: manager.release(analyzed.fps_spin))
+        analyzed.known_period_spin.setFocus()
         qtbot.wait(20)
-        assert analyzed.spacing_spin.hasFocus()
+        assert analyzed.known_period_spin.hasFocus()
 
 
 # ------------------------------------------- clicking things that are PASSIVE
@@ -462,9 +456,9 @@ class TestPassiveControls:
     def test_using_it_takes_focus_from_a_spinbox(self, analyzed, qtbot, action):
         """The click releases the spinbox and still does its normal job (each
         action asserts its own effect)."""
-        click_into(qtbot, analyzed.delta_spin)
+        click_into(qtbot, analyzed.fps_spin)
         PASSIVE_ACTIONS[action](analyzed, qtbot)
-        assert not analyzed.delta_spin.hasFocus()
+        assert not analyzed.fps_spin.hasFocus()
         assert_navigation_works(qtbot, analyzed)
 
     @pytest.mark.parametrize("spin_attr", SPINBOXES)
@@ -527,9 +521,9 @@ class TestManagerScope:
 
     def test_remove_uninstalls_the_filter(self, analyzed, qtbot):
         analyzed._focus_manager.remove()
-        analyzed.delta_spin.setFocus()
+        analyzed.fps_spin.setFocus()
         qtbot.mouseClick(analyzed.next_button, LEFT)
-        assert analyzed.delta_spin.hasFocus()
+        assert analyzed.fps_spin.hasFocus()
 
     def test_close_removes_the_filter(self, analyzed, qtbot, monkeypatch):
         removed = []

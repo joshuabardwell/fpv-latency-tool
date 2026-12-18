@@ -38,9 +38,10 @@ brightness traces.
 | `*_bgr` | float32 x 3 | Mean of each colour channel (blue, green, red) |
 | `*_grid` | uint8 8 x 8 x 3 | The ROI averaged down to an 8 x 8 colour thumbnail |
 
-`*_mean` is what the detector in the app reads. The colour means and the
-thumbnail are there so a detector that uses colour or position inside the ROI
-can be developed without the video; detector v1 reads all three. A method needing more detail than an 8 x 8
+The app's detector (v1) reads all three, and the app extracts them with the
+function `scripts/reference_extract.py` uses (`ROI.stats` in `core/roi.py`),
+so the arrays here are what the app's analysis sees for the same footage and
+ROIs. The 0.2.x detector read `*_mean` only. A method needing more detail than an 8 x 8
 thumbnail needs the footage again.
 
 `<id>.json` holds:
@@ -202,7 +203,8 @@ detector that passes all of them still has to pass the recorded clips.
 ## Results: detector v1 beside 0.2.x
 
 `uv run python scripts/reference_score.py --detector v1 --verbose`.
-`core/detect_v1.py` is not used by the app; `DESIGN.md` describes its rules.
+`core/detect_v1.py` is the detector the app's Analyze runs, on the same
+per-frame arrays; `DESIGN.md` describes its rules.
 Each cell is correct / wrong / missed, then the stray display markers; v1
 reports a display frame only for a source transition, so it has no strays.
 

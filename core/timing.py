@@ -24,6 +24,11 @@ from typing import Iterable, Sequence
 
 import numpy as np
 
+# The per-measurement warning for a measurement whose two frames have a
+# dropped-frame gap between them. core.analysis sets it; core.edges re-exports
+# it for the 0.2.x detector.
+W_DROPPED_FRAME = "dropped-frame"
+
 # An interval longer than this many usual intervals is a dropped-frame gap.
 # One dropped frame makes an interval of 2.0x, the smallest real drop. The
 # limit sits above 1.5x on purpose: a file whose timebase cannot hold its

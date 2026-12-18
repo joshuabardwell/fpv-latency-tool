@@ -1,59 +1,42 @@
 """
 BrightnessGraphWidget — pyqtgraph plot showing mean-brightness traces for the
-Original (green) and Display (amber) ROIs, with derivative-based transition
-detection, edge measurement, transition pairing, the user's manual edits, and a
-yellow playhead (a triangle with a short stalk, anchored to the bottom of the
-plot).
+Original (green) and Display (amber) ROIs, with the detector's flashes, the
+user's manual edits, and a yellow playhead (a triangle with a short stalk,
+anchored to the bottom of the plot).
 
-Transition detection:
-  - Per-frame brightness *change* (np.diff) is compared against a delta threshold.
-  - Consecutive frames that all exceed the threshold are collapsed into one event
-    at the frame of steepest change: the transition's anchor.
-  - set_data() detects with the delta it is given, or with auto_delta() (10% of
-    the combined brightness range, min 5) when it is given none, and returns
-    the auto value either way. set_delta() changes it later.
-  - Each anchor is then measured (core.edges) for its first-light and fully-lit
-    frames, and manual edits (core.manual) are applied on top of that.
+Detection:
+  - set_data() runs detector v1 (core/detect_v1.py) once over the two ROI
+    series and keeps its flashes. Nothing else runs it.
+  - core.analysis.build turns the kept flashes and the manual edits into
+    Measurements: one per flash of the source, with the first frame the display
+    shows a change, or no display frame when there is no confident reading.
+    It runs again, on the same flashes, each time the edits change.
 
-Pairing:
-  - Each Original transition is paired with the nearest following Display transition
-    of the same polarity (greedy, one-to-one), keyed on anchors.
-  - Paired markers keep their signal's marker color (dark green / dark amber).
-  - Unmatched markers are overlaid in red.
-  - Connector lines link paired orig→disp anchors along the top of the plot area.
-
-Transition markers, drawn at first-light and at fully-lit (not at the anchor):
+Markers, one per point, drawn at the frame that is reported:
   ▲ triangle-up   = dark → light (rising)
   ▼ triangle-down = light → dark (falling)
-  ● small gray dot = the midpoint of the two, where the average is measured
-  × gray cross     = a transition the user has deleted
-  Outlines: magenta = failed a quality check, white = placed by hand.
+  × gray cross     = a flash the user has deleted (drawn on the Original)
+  Red fill = an Original marker whose flash has no confident reading.
+  White outline = placed by hand.
+  Connector lines link each Original marker to its Display marker along the
+  top of the plot area.
 
 The graph handles four series, (original | display) x (rising | falling). They
 are described once, in the "series" section below, and everything that has to
 visit them goes through that description.
 """
 
-import math
 from bisect import bisect_left, bisect_right
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import numpy as np
 import pyqtgraph as pg
 from PyQt6.QtCore import QPoint, QPointF, Qt, pyqtSignal
 from PyQt6.QtGui import QPainterPath
 
-from core.detection import apply_min_spacing, find_falling, find_rising
-from core.edges import DEFAULT_SIGMA_K, SignalQuality, TransitionEdge, characterize_signal
-from core.latency import (LatencyPair, default_max_latency_frames,
-                          flag_dropped_frames, pair_transitions)
-from core.manual import (
-    EditTarget,
-    ManualEdit,
-    apply_overrides,
-    delete_anchors,
-    rebind,
-)
+from core.analysis import EMPTY, Analysis, Measurement, Point, build
+from core.detect_v1 import Flash, RoiSeries, detect
+from core.manual import EditTarget, ManualEdit
 from core.view_range import MIN_ZOOM_FRAMES, center_range, clamp_range, pan_range, zoom_range
 from ui import focus, palette
 
@@ -77,24 +60,10 @@ _AMBER_MARKER = (194, 120, 0)
 # Muted gray for a manually-excluded (but still matched) transition marker/connector.
 _MUTED_MARKER = (110, 110, 110)
 
-# Outline for a transition whose measurement failed a quality check. An
-# OUTLINE rather than a fill because every fill is already spoken for
-# (green/amber signal, red unmatched, gray excluded) and an outline composes
-# with all of them instead of competing. Magenta because it is the one hue not
-# already carrying a meaning here — red would read as "unmatched".
-_WARN_OUTLINE = palette.WARNING
-
-# Midpoint dot: the (first + full) / 2 position the average latency is measured
-# at. Dimmer and smaller than the two real markers on purpose — it is a derived
-# midpoint, not a frame anything was observed at, and must not be mistaken for
-# one.
-_MID_MARKER = (150, 150, 150)
-_MID_MARKER_SIZE = 5
-
-# Outline for a marker the user has placed by hand (core.manual). Like the
-# warning outline above it composes with any fill, and it wins over the warning
-# outline when a marker would carry both: a hand-placed edge has already had the
-# question the warning was asking answered by a person looking at the footage.
+# Outline for a marker the user has placed by hand (core.manual). An OUTLINE
+# rather than a fill because every fill is already spoken for (green/amber
+# signal, red no reading, gray excluded) and an outline composes with all of
+# them instead of competing.
 _MANUAL_OUTLINE = palette.MANUAL
 
 # A transition the user has deleted. Still drawn — a deletion the user cannot
@@ -103,8 +72,8 @@ _MANUAL_OUTLINE = palette.MANUAL
 _DELETED_MARKER = (120, 120, 120)
 
 # The selection ring. Cyan is the one hue not already carrying a meaning here:
-# white is the matched-pair highlight, magenta the quality warning, red
-# unmatched, gray excluded/deleted.
+# white is the pair highlight and the hand-placed outline, red no reading, gray
+# excluded/deleted.
 _SELECT_RING = palette.SELECTION
 
 _PLAYHEAD_SYMBOL_SIZE    = 16  # ScatterPlotItem `size=` -- must be >= 2x the
@@ -115,11 +84,6 @@ _PLAYHEAD_TRI_H_PX       = 7   # matches TimelineWidget's playhead triangle heig
 _PLAYHEAD_EDGE_MARGIN_PX = 2   # antialiasing safety gap above the ViewBox's
                                # rendered bottom edge (belt-and-braces on top of
                                # the structural anchor-at-base fix)
-
-
-# Passed as set_data(max_latency=...) to have the cap derived from the detected
-# original period instead of given.
-AUTO_MAX_LATENCY = "auto"
 
 
 def _make_playhead_symbol() -> QPainterPath:
@@ -148,8 +112,8 @@ _PLAYHEAD_SYMBOL = _make_playhead_symbol()
 #
 # The descriptions hold attribute NAMES and read them off the widget on demand.
 # The widget's attributes stay the storage (the tests read `_rise_pairs`,
-# `_sc_rise_orig`, `_orig_edges` and the rest directly), so a description is
-# never a second copy that could go stale.
+# `_sc_rise_orig` and the rest directly), so a description is never a second
+# copy that could go stale.
 #
 # The values of these constants are the strings used in the sidecar file, the
 # CLI and core/: they name those strings, they do not replace them.
@@ -165,18 +129,13 @@ class _Signal:
     roi: str                        # _ORIGINAL | _DISPLAY
     marker: tuple[int, int, int]    # fill of this signal's transition triangles
     data_attr: str                  # np.ndarray | None: the brightness samples
-    edges_attr: str                 # dict[anchor, TransitionEdge], overrides applied
-    auto_edges_attr: str            # the same edges as measured, before overrides
-    quality_attr: str               # SignalQuality of the whole trace
 
     def data(self, graph) -> np.ndarray | None:
         return getattr(graph, self.data_attr)
 
-    def edges(self, graph) -> dict[int, TransitionEdge]:
-        return getattr(graph, self.edges_attr)
-
-    def auto_edges(self, graph) -> dict[int, TransitionEdge]:
-        return getattr(graph, self.auto_edges_attr)
+    def point(self, measurement: Measurement) -> Point:
+        """This signal's end of a measurement."""
+        return measurement.original if self.roi == _ORIGINAL else measurement.display
 
 
 @dataclass(frozen=True)
@@ -185,11 +144,11 @@ class _Direction:
 
     polarity: str                   # _RISING | _FALLING
     symbol: str                     # pyqtgraph triangle symbol: "t1" is ▲, "t" is ▼
-    pairs_attr: str                 # list[LatencyPair]
-    excluded_idx_attr: str          # set[int]: excluded positions in the pairs list
-    unmatched_item_attr: str        # ScatterPlotItem: the red unmatched overlay
+    pairs_attr: str                 # list[Measurement]: this polarity's flashes
+    excluded_idx_attr: str          # set[int]: excluded positions in that list
+    unmatched_item_attr: str        # ScatterPlotItem: the red no-reading overlay
 
-    def pairs(self, graph) -> list[LatencyPair]:
+    def pairs(self, graph) -> list[Measurement]:
         return getattr(graph, self.pairs_attr)
 
     def excluded_idx(self, graph) -> set[int]:
@@ -205,10 +164,7 @@ class _Series:
 
     signal: _Signal
     direction: _Direction
-    anchors_attr: str               # list[int]: anchor frames, deletions removed
-    unmatched_attr: str             # list[int]: the anchors pairing left unmatched
-    triangles_attr: str             # ScatterPlotItem: first-light/fully-lit markers
-    midpoints_attr: str             # ScatterPlotItem: the midpoint dots
+    triangles_attr: str             # ScatterPlotItem: this series' markers
 
     @property
     def roi(self) -> str:
@@ -231,26 +187,25 @@ class _Series:
     def data(self, graph) -> np.ndarray | None:
         return self.signal.data(graph)
 
-    def edges(self, graph) -> dict[int, TransitionEdge]:
-        return self.signal.edges(graph)
+    def points(self, graph) -> list[Point]:
+        """This series' points that have a frame, in flash order. A flash with
+        no confident reading has no Display point."""
+        return [
+            point
+            for m in self.direction.pairs(graph)
+            if (point := self.signal.point(m)).frame is not None
+        ]
 
-    def anchors(self, graph) -> list[int]:
-        return getattr(graph, self.anchors_attr)
-
-    def unmatched(self, graph) -> list[int]:
-        return getattr(graph, self.unmatched_attr)
+    def frames(self, graph) -> list[int]:
+        """The frames this series' markers are drawn at, ascending."""
+        return sorted({point.frame for point in self.points(graph)})
 
     def triangles(self, graph) -> pg.ScatterPlotItem:
         return getattr(graph, self.triangles_attr)
 
-    def midpoints(self, graph) -> pg.ScatterPlotItem:
-        return getattr(graph, self.midpoints_attr)
 
-
-_ORIG_SIGNAL = _Signal(
-    _ORIGINAL, _GREEN_MARKER, "_orig_data", "_orig_edges", "_orig_auto_edges", "_orig_quality")
-_DISP_SIGNAL = _Signal(
-    _DISPLAY, _AMBER_MARKER, "_disp_data", "_disp_edges", "_disp_auto_edges", "_disp_quality")
+_ORIG_SIGNAL = _Signal(_ORIGINAL, _GREEN_MARKER, "_orig_data")
+_DISP_SIGNAL = _Signal(_DISPLAY, _AMBER_MARKER, "_disp_data")
 _SIGNALS = (_ORIG_SIGNAL, _DISP_SIGNAL)
 
 _RISE = _Direction(_RISING, "t1", "_rise_pairs", "_rise_excluded_idx", "_sc_unmatched_rise")
@@ -262,14 +217,10 @@ _DIRECTIONS = (_RISE, _FALL)
 # order they paint in), the order markers are redrawn, and the click tie-break
 # of _rebuild_marker_index.
 _SERIES = (
-    _Series(_ORIG_SIGNAL, _RISE,
-            "_rise_orig_frames", "_rise_orig_unmatched", "_sc_rise_orig", "_sc_mid_rise_orig"),
-    _Series(_ORIG_SIGNAL, _FALL,
-            "_fall_orig_frames", "_fall_orig_unmatched", "_sc_fall_orig", "_sc_mid_fall_orig"),
-    _Series(_DISP_SIGNAL, _RISE,
-            "_rise_disp_frames", "_rise_disp_unmatched", "_sc_rise_disp", "_sc_mid_rise_disp"),
-    _Series(_DISP_SIGNAL, _FALL,
-            "_fall_disp_frames", "_fall_disp_unmatched", "_sc_fall_disp", "_sc_mid_fall_disp"),
+    _Series(_ORIG_SIGNAL, _RISE, "_sc_rise_orig"),
+    _Series(_ORIG_SIGNAL, _FALL, "_sc_fall_orig"),
+    _Series(_DISP_SIGNAL, _RISE, "_sc_rise_disp"),
+    _Series(_DISP_SIGNAL, _FALL, "_sc_fall_disp"),
 )
 
 # The same four, polarity first: rising original, rising display, falling
@@ -283,12 +234,6 @@ def _signal_for(roi: str) -> _Signal:
     return _ORIG_SIGNAL if roi == _ORIGINAL else _DISP_SIGNAL
 
 
-def _series_for(roi: str, polarity: str) -> _Series:
-    signal = _signal_for(roi)
-    direction = _RISE if polarity == _RISING else _FALL
-    return next(s for s in _SERIES if s.signal is signal and s.direction is direction)
-
-
 # ------------------------------------------------------------------ widget
 
 class BrightnessGraphWidget(pg.PlotWidget):
@@ -296,14 +241,14 @@ class BrightnessGraphWidget(pg.PlotWidget):
     pairs_updated = pyqtSignal()
     visible_range_changed = pyqtSignal(float, float)  # X-axis zoom/pan window changed
     domain_changed = pyqtSignal(float, float)          # plotted-data range changed (set_data/clear_data)
-    playhead_pair_changed = pyqtSignal(object)          # LatencyPair | None -- playhead only, not hover
+    playhead_pair_changed = pyqtSignal(object)          # Measurement | None -- playhead only, not hover
     frame_clicked = pyqtSignal(int)                     # a click (not a drag) seeked here
     selection_changed = pyqtSignal(object)              # EditTarget | None -- the marker being edited
-    # Emitted when a redetect re-resolved the user's edits onto moved anchors
-    # (core.manual.rebind). ManualEditController (ui/edit_controller.py) owns
-    # the list and must only STORE what arrives here — calling set_manual_edits
-    # back would re-enter _redetect, the same non-reentrancy rule that governs
-    # set_excluded_pairs.
+    # Emitted when a rebuild re-bound the user's edits onto the detector's
+    # frames (core.manual.rebind). ManualEditController (ui/edit_controller.py)
+    # owns the list and must only STORE what arrives here — calling
+    # set_manual_edits back would re-enter _rebuild, the same non-reentrancy
+    # rule that governs set_excluded_pairs.
     manual_edits_rebound = pyqtSignal(object)           # list[ManualEdit]
 
     def __init__(self, parent=None):
@@ -343,17 +288,7 @@ class BrightnessGraphWidget(pg.PlotWidget):
             setattr(self, s.triangles_attr, sc)
             self.addItem(sc)
 
-        # Midpoint dots, one per transition, at the derived (first+full)/2
-        # position. Separate items from the triangles above because their x is
-        # a half-frame that no brightness sample exists at, so their y has to be
-        # interpolated rather than looked up. self._sc_mid_rise_orig and so on.
-        for s in _SERIES:
-            sc = pg.ScatterPlotItem(
-                pen=None, brush=pg.mkBrush(_MID_MARKER), size=_MID_MARKER_SIZE, symbol="o")
-            setattr(self, s.midpoints_attr, sc)
-            self.addItem(sc)
-
-        # Unmatched transition markers (overlaid in red), one item per
+        # The red overlay for flashes with no confident reading, one item per
         # polarity: self._sc_unmatched_rise, self._sc_unmatched_fall.
         for d in _DIRECTIONS:
             sc = pg.ScatterPlotItem(
@@ -361,9 +296,8 @@ class BrightnessGraphWidget(pg.PlotWidget):
             setattr(self, d.unmatched_item_attr, sc)
             self.addItem(sc)
 
-        # Transitions the user has deleted. One item for both polarities and
-        # both signals: a deleted transition has no polarity-dependent meaning
-        # left — it is out of pairing entirely — so the ▲/▼ distinction would be
+        # Flashes the user has deleted. One item for both polarities: a deleted
+        # flash is out of the results entirely, so the ▲/▼ distinction would be
         # telling the user about a difference that no longer matters.
         self._sc_deleted = pg.ScatterPlotItem(
             pen=pg.mkPen(_DELETED_MARKER, width=1.5), brush=None, size=9, symbol="x",
@@ -424,10 +358,6 @@ class BrightnessGraphWidget(pg.PlotWidget):
         # Data state
         self._in_point  = 0
         self._n         = 0
-        self._delta: float = 10.0
-        self._min_spacing: int = 1
-        self._max_latency: int = 0  # 0 = no limit
-        self._sigma_k: float = DEFAULT_SIGMA_K
         self._ydata_min: float = 0.0
         self._ydata_max: float = 255.0
 
@@ -443,31 +373,16 @@ class BrightnessGraphWidget(pg.PlotWidget):
         self._pan_drag_start_range = (0.0, 0.0)
 
         # Everything the series tables name is created by this one call (and
-        # emptied by it again in clear_data):
-        #
-        # Per signal (_SIGNALS): _orig_data / _disp_data, the brightness
-        # arrays, None until set_data. _orig_edges / _disp_edges, the
-        # characterized extents keyed by ABSOLUTE anchor frame (core.edges
-        # works in array-local indices; _characterize translates on the way out
-        # so the rest of this widget only ever sees absolute video frames).
-        # _orig_auto_edges / _disp_auto_edges, the same edges as measured,
-        # BEFORE any manual override was applied: kept so the edit panel can
-        # show what the algorithm said beside what the user chose, which is
-        # what makes Reset a meaningful offer. _orig_quality / _disp_quality.
-        #
-        # Per series (_SERIES): _rise_orig_frames, _fall_orig_frames,
-        # _rise_disp_frames, _fall_disp_frames. These hold ANCHOR frames
-        # (steepest step) — what pairing, min-spacing and the period heuristic
-        # key on. The frames drawn and navigated to come from the edges above.
-        # And _rise_orig_unmatched and so on: the anchors pairing left over.
-        #
-        # Per polarity (_DIRECTIONS): _rise_pairs / _fall_pairs, and
-        # _rise_excluded_idx / _fall_excluded_idx, the manually-excluded pair
-        # indices into those lists. The exclusion sets belong to the two
-        # ResultsPanels (ui/results_panel.py); MainWindow pushes a copy here
-        # through set_excluded_pairs. They are a pure rendering hint. Every
-        # redetect redraws without them, and MainWindow pushes them again from
-        # its pairs_updated handler.
+        # emptied by it again in clear_data): the two ROI series and their
+        # mean traces (_orig_data / _disp_data, None until set_data), the
+        # detector's flashes, the Analysis built from them, and per polarity
+        # (_DIRECTIONS) _rise_pairs / _fall_pairs, that polarity's
+        # Measurements, and _rise_excluded_idx / _fall_excluded_idx, the
+        # manually-excluded indices into those lists. The exclusion sets
+        # belong to the two ResultsPanels (ui/results_panel.py); MainWindow
+        # pushes a copy here through set_excluded_pairs. They are a pure
+        # rendering hint. Every rebuild redraws without them, and MainWindow
+        # pushes them again from its pairs_updated handler.
         self._reset_series_state()
 
         # Which marker frames belong to the original signal, so a frame looked
@@ -479,7 +394,7 @@ class BrightnessGraphWidget(pg.PlotWidget):
         self._unmatched_frames: list[int] = []
 
         # Matched-pair highlight (playhead-on-marker or marker hover)
-        self._frame_to_pair: dict[int, LatencyPair] = {}
+        self._frame_to_pair: dict[int, Measurement] = {}
         self._current_frame: int | None = None
         self._hover_matched_frame: int | None = None
         self._connector_y_level: float = 0.0
@@ -495,86 +410,53 @@ class BrightnessGraphWidget(pg.PlotWidget):
         self._click_target_frame: int | None = None
         # Playhead-only counterpart of the frame_to_pair highlight above —
         # deliberately ignores hover, unlike _resolve_highlight_pair().
-        self._last_playhead_pair: LatencyPair | None = None
+        self._last_playhead_pair: Measurement | None = None
 
         # Manual editing (core.manual). ManualEditController
         # (ui/edit_controller.py) owns the authoritative list — it is what gets
         # written to the sidecar — and pushes it here with set_manual_edits;
-        # this copy is what _redetect reads, and _redetect is also what
-        # re-resolves it onto moved anchors.
+        # this copy is what _rebuild reads, and _rebuild is also what re-binds
+        # it onto the detector's frames.
         self._manual_edits: list[ManualEdit] = []
         self._selection: EditTarget | None = None
-        # Every marker frame -> the transition ends drawn there, in a stable
-        # order (original before display, rising before falling, first-light
-        # before fully-lit) so a click on coincident markers is deterministic.
+        # Every marker frame -> the markers drawn there, in a stable order
+        # (original before display, rising before falling) so a click on
+        # coincident markers is deterministic.
         self._frame_to_markers: dict[int, list[EditTarget]] = {}
-        # Anchors detection found this pass, BEFORE deletions were applied.
-        # A deleted transition has no edge and no anchor left downstream, so
-        # this is what says whether one is genuinely deleted (draw the cross)
-        # or merely dormant because detection no longer finds it at all.
-        # It is also the "previous pass" that rebind matches the next pass's
-        # anchors against, so it is kept until the next _redetect replaces it
-        # and emptied by clear_data.
-        self._detected_anchors: dict[tuple[str, str], set[int]] = {}
         # Dropped-frame gaps of the loaded data (see set_data).
         self._dropped_gaps: tuple[int, ...] = ()
-        # Set by set_data(max_latency=AUTO_MAX_LATENCY): the next _redetect
-        # derives the cap from the anchors it detects, before pairing.
-        self._max_latency_auto_pending: bool = False
 
     # ------------------------------------------------------------------ public
 
-    @staticmethod
-    def auto_delta(orig: np.ndarray, disp: np.ndarray) -> float:
-        """The Min DeltaBrightness used when none is given: 10% of the combined
-        brightness range of both traces, and at least 5."""
-        ymin = min(float(orig.min()), float(disp.min()))
-        ymax = max(float(orig.max()), float(disp.max()))
-        return max(5.0, 0.1 * (ymax - ymin))
-
-    def get_delta(self) -> float:
-        """The Min DeltaBrightness the last detection pass used."""
-        return self._delta
-
-    def get_max_latency(self) -> int:
-        """The Max Latency cap in frames the last pairing used (0 = no limit)."""
-        return self._max_latency
-
     def set_data(
         self,
-        orig: np.ndarray,
-        disp: np.ndarray,
+        original: RoiSeries,
+        display: RoiSeries,
         in_point: int,
         *,
-        delta: float | None = None,
-        max_latency: int | str | None = None,
         dropped_gaps=(),
-    ) -> float:
-        """Load brightness arrays and run the pipeline once. Returns the
-        auto-computed delta (`auto_delta(orig, disp)`), whether or not it was
-        the one used.
+    ) -> None:
+        """Load the two ROI series of one extraction and analyse them.
 
-        `delta`: the Min DeltaBrightness to detect with; None uses the auto
-        value, unrounded.
+        `original` and `display` are what BrightnessExtractor delivers: the
+        mean, colour mean and thumbnail of each ROI per frame, index 0 being
+        video frame `in_point`. The traces drawn are their `mean`.
 
-        `max_latency`: the pairing cap in frames (0 = no limit); None keeps the
-        cap already set; AUTO_MAX_LATENCY derives it from the original signal's
-        period, measured on the anchors this same pass detects at `delta`
-        (after manual deletions), before pairing.
+        This is the one place the detector runs. Its flashes are kept, and
+        every later change of the manual edits rebuilds the measurements from
+        them (see _rebuild) without detecting again.
 
         `dropped_gaps`: absolute frame indices of the dropped-frame gaps in
         this data (core.timing; gap i lies between frames i and i + 1). Every
-        pairing pass marks the pairs that span one. They change no frame and
-        no latency.
-
-        Both are parameters so that an analysis is a single pass with its final
-        settings. Detecting first at one delta and again at another would put a
-        transient set of anchors between the user's manual edits and the anchors
-        they belong to. `get_delta()` and `get_max_latency()` report the values
-        that were used."""
+        rebuild marks the measurements that span one. They change no frame and
+        no latency."""
+        if not isinstance(original, RoiSeries) or not isinstance(display, RoiSeries):
+            raise TypeError("set_data takes a core.detect_v1.RoiSeries for each ROI")
+        orig, disp = original.mean, display.mean
         self._in_point  = in_point
         self._dropped_gaps = tuple(dropped_gaps)
         self._n         = len(orig)
+        self._orig_series, self._disp_series = original, display
         self._orig_data = orig
         self._disp_data = disp
 
@@ -591,14 +473,6 @@ class BrightnessGraphWidget(pg.PlotWidget):
 
         ymin = min(orig_min, disp_min)
         ymax = max(orig_max, disp_max)
-        auto_delta = self.auto_delta(orig, disp)
-        self._delta = auto_delta if delta is None else max(1.0, delta)
-        if isinstance(max_latency, str):
-            if max_latency != AUTO_MAX_LATENCY:
-                raise ValueError(f"unknown max_latency mode: {max_latency!r}")
-            self._max_latency_auto_pending = True
-        elif max_latency is not None:
-            self._max_latency = max(0, max_latency)
         self._ydata_min = ymin
         self._ydata_max = ymax
         self.setYRange(ymin, ymax, padding=0.1)
@@ -615,37 +489,14 @@ class BrightnessGraphWidget(pg.PlotWidget):
         self._playhead_stalk.setVisible(True)
         self._playhead_marker.setVisible(True)
 
-        self._redetect()
+        self._flashes = detect(original, display)
+        self._rebuild()
         self.domain_changed.emit(self._range_lo, self._range_hi)
-        return auto_delta
 
-    def set_delta(self, delta: float) -> None:
-        self._delta = max(1.0, delta)
-        if self._orig_data is not None:
-            self._redetect()
-
-    def set_min_spacing(self, spacing: int) -> None:
-        self._min_spacing = max(1, spacing)
-        if self._orig_data is not None:
-            self._redetect()
-
-    def set_max_latency(self, frames: int) -> None:
-        self._max_latency = max(0, frames)
-        if self._orig_data is not None:
-            self._redetect()
-
-    def set_sigma_k(self, k: float) -> None:
-        """Edge Sensitivity: how many noise sigmas a signal must leave its
-        baseline by before it counts as changing. Higher = later first-light,
-        earlier fully-lit."""
-        self._sigma_k = max(0.0, k)
-        if self._orig_data is not None:
-            self._redetect()
-
-    def get_signal_quality(self) -> tuple[SignalQuality, SignalQuality]:
-        """(original, display) whole-signal quality verdicts from the last
-        detection pass."""
-        return self._orig_quality, self._disp_quality
+    def analysis(self) -> Analysis:
+        """The measurements as last built, both polarities, whatever the
+        Direction filter shows."""
+        return self._analysis
 
     def set_polarity(self, mode: str) -> None:
         """mode: 'both' | 'rising' | 'falling'"""
@@ -680,8 +531,7 @@ class BrightnessGraphWidget(pg.PlotWidget):
     def clear_data(self) -> None:
         self._transition_frames = []
         self._unmatched_frames = []
-        # Data arrays, anchors, edges, quality, pairs, unmatched lists and
-        # excluded indices of every series.
+        # Series, flashes, measurements and excluded indices.
         self._reset_series_state()
         for item in (self._line_orig, self._line_disp):
             item.setData(x=[], y=[])
@@ -691,13 +541,8 @@ class BrightnessGraphWidget(pg.PlotWidget):
         # user's review. MainWindow has ManualEditController load a new list
         # when a different file is opened.
         self._frame_to_markers = {}
-        # Also drops rebind's "previous pass": anchors from this data must not
-        # be matched against whatever is loaded next.
-        self._detected_anchors = {}
         self._dropped_gaps = ()
-        self._max_latency_auto_pending = False
         for sc in (*(s.triangles(self) for s in _SERIES),
-                   *(s.midpoints(self) for s in _SERIES),
                    *(d.unmatched_item(self) for d in _DIRECTIONS),
                    self._sc_deleted, self._sc_selection):
             sc.setData(x=[], y=[])
@@ -748,18 +593,21 @@ class BrightnessGraphWidget(pg.PlotWidget):
         return self._last_before(self._transition_frames, before_frame)
 
     def next_unmatched(self, after_frame: int) -> int | None:
+        """The next flash with no confident reading, at its Original marker."""
         return self._first_after(self._unmatched_frames, after_frame)
 
     def prev_unmatched(self, before_frame: int) -> int | None:
         return self._last_before(self._unmatched_frames, before_frame)
 
-    def get_pairs(self) -> list[LatencyPair]:
-        # A stable sort over rising-then-falling: a rising and a falling pair
-        # with the same orig_frame keep that order.
-        return sorted(self._active_pairs(), key=lambda p: p.orig_frame)
+    def get_pairs(self) -> list[Measurement]:
+        """Every flash of the visible polarities, in order of its Original
+        frame, the ones with no confident reading included."""
+        # A stable sort over rising-then-falling: a rising and a falling flash
+        # with the same Original frame keep that order.
+        return sorted(self._active_pairs(), key=lambda m: m.original.frame)
 
-    def get_pairs_for(self, polarity: str, *, active: str | None = None) -> list[LatencyPair]:
-        """Returns this polarity's pairs ('rising' or 'falling'), or [] if
+    def get_pairs_for(self, polarity: str, *, active: str | None = None) -> list[Measurement]:
+        """Returns this polarity's flashes ('rising' or 'falling'), or [] if
         `active` (defaults to the live polarity filter) hides that polarity."""
         gate = self._polarity if active is None else active
         if gate not in (_BOTH, polarity):
@@ -768,39 +616,44 @@ class BrightnessGraphWidget(pg.PlotWidget):
 
     def get_orig_period_frames(self, polarity: str) -> float | None:
         """Average frame-spacing between consecutive same-polarity original transitions.
-        Uses rising if polarity is 'both' or 'rising', falling otherwise."""
+        Uses rising if polarity is 'both' or 'rising', falling otherwise.
+        Measured between the detector's frames, so a nudge does not change it."""
+        rise = [m.original.auto for m in self._rise_pairs]
+        fall = [m.original.auto for m in self._fall_pairs]
         if polarity == _FALLING:
-            frames = self._fall_orig_frames
+            frames = fall
         else:
-            frames = self._rise_orig_frames if self._rise_orig_frames else self._fall_orig_frames
+            frames = rise if rise else fall
         if len(frames) < 2:
             return None
         diffs = [frames[i + 1] - frames[i] for i in range(len(frames) - 1)]
         return float(sum(diffs) / len(diffs))
 
-    def get_unmatched_counts(self) -> tuple[int, int]:
-        """Returns (unmatched_orig, unmatched_disp) for the active polarity."""
-        uo = ud = 0
-        for s in self._visible_series():
-            if s.signal is _ORIG_SIGNAL:
-                uo += len(s.unmatched(self))
-            else:
-                ud += len(s.unmatched(self))
-        return uo, ud
+    def get_reading_counts(self) -> tuple[int, int]:
+        """(flashes with a reading, flashes without) for the active polarity."""
+        pairs = self._active_pairs()
+        read = sum(1 for m in pairs if m.has_reading)
+        return read, len(pairs) - read
 
     # ----------------------------------------------------------------- series
 
     def _reset_series_state(self) -> None:
-        """Create, or empty, every container the series tables name. A fresh
-        object per attribute: nothing here may be shared between two of them."""
+        """Create, or empty, every container the series tables name, and what
+        they are built from. A fresh object per attribute: nothing here may be
+        shared between two of them."""
+        self._orig_series: RoiSeries | None = None
+        self._disp_series: RoiSeries | None = None
         for signal in _SIGNALS:
             setattr(self, signal.data_attr, None)
-            setattr(self, signal.edges_attr, {})
-            setattr(self, signal.auto_edges_attr, {})
-            setattr(self, signal.quality_attr, SignalQuality(0.0, 0.0, 0.0, False, False))
-        for s in _SERIES:
-            setattr(self, s.anchors_attr, [])
-            setattr(self, s.unmatched_attr, [])
+        # The detector's output for the loaded data (frames count from the in
+        # point), kept so an edit can rebuild without detecting again.
+        self._flashes: list[Flash] = []
+        self._analysis: Analysis = EMPTY
+        # The detector's frames per (roi, polarity), before deletions: what
+        # says whether a deleted flash is still being detected (draw the
+        # cross) or not (draw nothing). Emptied by clear_data, so nothing
+        # detected in one clip is matched against the next.
+        self._detected_anchors: dict[tuple[str, str], set[int]] = {}
         for d in _DIRECTIONS:
             setattr(self, d.pairs_attr, [])
             setattr(self, d.excluded_idx_attr, set())
@@ -822,11 +675,11 @@ class BrightnessGraphWidget(pg.PlotWidget):
         display within a polarity (see _SERIES_BY_POLARITY)."""
         return [s for s in _SERIES_BY_POLARITY if self._shows(s.polarity)]
 
-    def _active_pairs(self) -> list[LatencyPair]:
-        """The pairs of the visible polarities, all rising ones before all
+    def _active_pairs(self) -> list[Measurement]:
+        """The flashes of the visible polarities, all rising ones before all
         falling ones. Positions in this list are what _update_connectors'
         excluded indices refer to."""
-        pairs: list[LatencyPair] = []
+        pairs: list[Measurement] = []
         for d in self._visible_directions():
             pairs.extend(d.pairs(self))
         return pairs
@@ -834,15 +687,15 @@ class BrightnessGraphWidget(pg.PlotWidget):
     # ------------------------------------------------------- manual editing
 
     def set_manual_edits(self, edits: list[ManualEdit]) -> None:
-        """Adopt ManualEditController's edit list and re-run the pipeline
-        against it.
+        """Adopt ManualEditController's edit list and rebuild the measurements
+        with it.
 
         The controller owns the list (it is what the sidecar stores); this is a
-        copy. A redetect follows because deletions change which transitions
-        pair, and overrides change what every metric reads."""
+        copy. The detector is not run: the edits are applied to the flashes it
+        found when the data was loaded."""
         self._manual_edits = list(edits)
         if self._orig_data is not None:
-            self._redetect()
+            self._rebuild()
 
     def get_manual_edits(self) -> list[ManualEdit]:
         return list(self._manual_edits)
@@ -891,32 +744,23 @@ class BrightnessGraphWidget(pg.PlotWidget):
         self.set_selection(best)
         return True
 
-    def _edges_for(self, roi: str) -> dict[int, TransitionEdge]:
-        return _signal_for(roi).edges(self)
-
-    def _auto_edges_for(self, roi: str) -> dict[int, TransitionEdge]:
-        return _signal_for(roi).auto_edges(self)
-
     def _data_for(self, roi: str) -> np.ndarray | None:
         return _signal_for(roi).data(self)
 
-    def edge_for(self, target: EditTarget) -> TransitionEdge | None:
-        """The transition's measured extent as currently reported — overrides
-        applied."""
-        return self._edges_for(target.roi).get(target.anchor_frame)
-
-    def resolved_frames(self, target: EditTarget) -> tuple[int, int] | None:
-        edge = self.edge_for(target)
-        return None if edge is None else (edge.first_frame, edge.full_frame)
-
-    def auto_frames(self, target: EditTarget) -> tuple[int, int] | None:
-        """What the algorithm measured, before the user moved anything. None
-        when this transition could not be characterized at all."""
-        edge = self._auto_edges_for(target.roi).get(target.anchor_frame)
-        return None if edge is None else (edge.first_frame, edge.full_frame)
+    def point_for(self, target: EditTarget) -> Point | None:
+        """The point `target` addresses, as currently reported: the detector's
+        frame and the frame in effect. None when its flash is deleted or is
+        not on the graph."""
+        signal = _signal_for(target.roi)
+        pairs = self._rise_pairs if target.polarity == _RISING else self._fall_pairs
+        for m in pairs:
+            point = signal.point(m)
+            if point.auto is not None and point.auto == target.anchor_frame:
+                return point
+        return None
 
     def is_deleted(self, target: EditTarget) -> bool:
-        return any(
+        return target.roi == _ORIGINAL and any(
             e.deleted and (e.roi, e.polarity, e.anchor_frame) == target.transition
             for e in self._manual_edits
         )
@@ -929,14 +773,8 @@ class BrightnessGraphWidget(pg.PlotWidget):
                 if deleted.transition == target.transition:
                     return frame
             return None
-        edge = self.edge_for(target)
-        if edge is None:
-            anchors = self._anchors_for(target.roi, target.polarity)
-            return target.anchor_frame if target.anchor_frame in anchors else None
-        return edge.first_frame if target.which == "first" else edge.full_frame
-
-    def _anchors_for(self, roi: str, polarity: str) -> list[int]:
-        return _series_for(roi, polarity).anchors(self)
+        point = self.point_for(target)
+        return None if point is None else point.frame
 
     def _marker_y(self, target: EditTarget) -> float | None:
         frame = self.marker_frame(target)
@@ -967,23 +805,20 @@ class BrightnessGraphWidget(pg.PlotWidget):
         in the order the playhead meets them."""
         out: list[tuple[int, int, int, tuple[str, str, int]]] = []
         # Sorted by frame, then by canonical series order (original before
-        # display, rising before falling), so transitions sharing a first-light
-        # frame are walked in the order a click on that frame offers them
+        # display, rising before falling), so transitions sharing a frame are
+        # walked in the order a click on that frame offers them
         # (_rebuild_marker_index).
         for rank, s in enumerate(_SERIES):
             if not self._shows(s.polarity):
                 continue
-            edges = s.edges(self)
-            for anchor in s.anchors(self):
-                edge = edges.get(anchor)
-                frame = anchor if edge is None else edge.first_frame
-                out.append((frame, rank, anchor, (s.roi, s.polarity, anchor)))
+            for point in s.points(self):
+                out.append((point.frame, rank, point.auto, (s.roi, s.polarity, point.auto)))
         out.sort()
         return [t for *_, t in out]
 
     def _update_selection_marker(self) -> None:
         """Draw the selection ring, and drop a selection whose transition a
-        redetect has removed — a ring around nothing would be worse than no
+        rebuild has removed — a ring around nothing would be worse than no
         ring, since the nudge keys would appear to do nothing."""
         target = self._selection
         if target is None or self._orig_data is None:
@@ -1150,9 +985,7 @@ class BrightnessGraphWidget(pg.PlotWidget):
             return None
         best_frame, best_dist = None, _HOVER_HIT_R_PX
         for frame in self._frame_to_pair:
-            # A pair now owns up to four marker frames, so which signal a frame
-            # belongs to can no longer be inferred by comparing it against the
-            # pair's anchors — _orig_marker_frames records it instead.
+            # _orig_marker_frames records which signal a marker frame is on.
             data = self._orig_data if frame in self._orig_marker_frames else self._disp_data
             y = float(data[frame - self._in_point])
             widget_pt = self.mapFromScene(self._vb.mapViewToScene(QPointF(frame, y)))
@@ -1163,25 +996,20 @@ class BrightnessGraphWidget(pg.PlotWidget):
 
     def _hit_test_any_marker(self, pos) -> int | None:
         """Like _hover_hit_test (also X-only, same reasoning), but considers
-        every visible transition marker (matched AND unmatched), not just
-        matched pairs, and the × of every visible deleted transition: a click
+        every visible transition marker and the × of every visible deleted
+        transition, whatever _frame_to_pair holds: a click
         is the only way to select a deleted one again once the selection has
         moved on, since Up/Down skip it. Kept independent of _hover_hit_test rather than
         derived from it: deriving one from the other would change existing
         ring-highlight hover behavior in the case where the nearest marker
         overall is unmatched but a matched one is still within radius."""
-        # Edge frames, not anchors: the anchor is no longer drawn, and snapping
-        # to an invisible marker would be baffling. The midpoint dots are
-        # deliberately excluded — seeking to a half-frame that no sample exists
-        # at would be a lie.
-        #
         # Of two markers at exactly the same pixel distance the lower frame
         # wins, whichever series each belongs to. Only the frame is returned,
         # so nothing else needs ordering.
         candidates: list[tuple[int, np.ndarray]] = [
             (f, s.data(self))
             for s in self._visible_series_by_polarity()
-            for f in self._edge_frames(s.anchors(self), s.edges(self))
+            for f in s.frames(self)
         ]
         # Last, so a live marker at the same distance keeps winning the tie.
         candidates += [(frame, data) for _, frame, data in self._visible_deleted()]
@@ -1195,7 +1023,7 @@ class BrightnessGraphWidget(pg.PlotWidget):
                 best_frame, best_dist = frame, dist
         return best_frame
 
-    def _resolve_highlight_pair(self) -> LatencyPair | None:
+    def _resolve_highlight_pair(self) -> Measurement | None:
         if self._hover_matched_frame is not None:
             pair = self._frame_to_pair.get(self._hover_matched_frame)
             if pair is not None:
@@ -1210,9 +1038,8 @@ class BrightnessGraphWidget(pg.PlotWidget):
             self._sc_highlight.setData(x=[], y=[])
             self._connector_highlight.setData(x=[], y=[])
             return
-        # Ring every one of the pair's markers, so hovering the fully-lit
-        # triangle highlights that triangle rather than only its first-light
-        # sibling at the other end of the ramp.
+        # Ring both of the flash's markers; one with no reading has only the
+        # Original marker and no connector.
         xs: list[float] = []
         ys: list[float] = []
         for orig in (True, False):
@@ -1221,10 +1048,13 @@ class BrightnessGraphWidget(pg.PlotWidget):
                 xs.append(float(frame))
                 ys.append(float(data[frame - self._in_point]))
         self._sc_highlight.setData(x=xs, y=ys)
-        self._connector_highlight.setData(
-            x=[pair.orig_frame, pair.disp_frame],
-            y=[self._connector_y_level, self._connector_y_level],
-        )
+        if pair.has_reading:
+            self._connector_highlight.setData(
+                x=[pair.original.frame, pair.display.frame],
+                y=[self._connector_y_level, self._connector_y_level],
+            )
+        else:
+            self._connector_highlight.setData(x=[], y=[])
 
     def _apply_pan_drag(self, dx_px: float) -> None:
         """dx_px: horizontal mouse movement in screen pixels since the drag
@@ -1237,168 +1067,50 @@ class BrightnessGraphWidget(pg.PlotWidget):
 
     # --------------------------------------------------------------- internals
 
-    def _redetect(self) -> None:
-        # This pass's anchors for each series, keyed (roi, polarity), before
-        # deletions.
-        detected: dict[tuple[str, str], list[int]] = {}
-        for s in _SERIES:
-            find = find_rising if s.polarity == _RISING else find_falling
-            detected[s.key] = apply_min_spacing(
-                [self._in_point + i for i in find(s.data(self), self._delta)],
-                self._min_spacing)
-        # The previous pass's anchors, before its deletions: what rebind uses to
-        # tell an anchor that moved from a different transition nearby.
-        prev = self._detected_anchors
-        self._detected_anchors = {key: set(anchors) for key, anchors in detected.items()}
-
-        # From here to pairing the steps are written out per signal, and
-        # pairing per polarity, instead of being driven from the series tables.
-        # core.manual and core.edges take one signal's rising and falling lists
-        # together, and pairing is original against display by definition, so
-        # each line already names exactly the series it needs.
-        rise_orig, fall_orig = detected[_ORIGINAL, _RISING], detected[_ORIGINAL, _FALLING]
-        rise_disp, fall_disp = detected[_DISPLAY, _RISING], detected[_DISPLAY, _FALLING]
-
-        # Re-resolve the user's edits onto this pass's anchors before anything
-        # keys on them, then drop the transitions they deleted. Deletion has to
-        # happen HERE, upstream of characterization: characterize_signal bounds
-        # each transition's search window at the midpoints to its neighbouring
-        # anchors, so a noise blip deleted any later than this would still be
-        # truncating the window of the real transition beside it.
-        edits = rebind(
-            self._manual_edits, rise_orig, fall_orig, "original",
-            prev_rise_anchors=prev.get(("original", "rising")),
-            prev_fall_anchors=prev.get(("original", "falling")),
+    def _rebuild(self) -> None:
+        """Build the measurements from the kept flashes and the current edits,
+        and redraw. Runs after detection (set_data) and after every change of
+        the edits (set_manual_edits); it never detects."""
+        analysis = build(
+            self._flashes, self._in_point, self._n,
+            edits=self._manual_edits,
+            # What the edits were last bound to: the previous build's detected
+            # frames, or nothing on the first build after clear_data.
+            prev_detected=self._analysis.detected,
+            dropped_gaps=self._dropped_gaps,
         )
-        edits = rebind(
-            edits, rise_disp, fall_disp, "display",
-            prev_rise_anchors=prev.get(("display", "rising")),
-            prev_fall_anchors=prev.get(("display", "falling")),
-        )
+        self._analysis = analysis
+        self._detected_anchors = {key: set(frames) for key, frames in analysis.detected.items()}
+        edits = list(analysis.edits)
         if edits != self._manual_edits:
             self._manual_edits = edits
             # Before pairs_updated, so that signal's handlers in MainWindow,
             # which read ManualEditController's list, never see one that
-            # disagrees with the pairs they are about to read.
+            # disagrees with the measurements they are about to read.
             self.manual_edits_rebound.emit(list(edits))
-
-        self._rise_orig_frames, self._fall_orig_frames = delete_anchors(
-            edits, rise_orig, fall_orig, "original")
-        self._rise_disp_frames, self._fall_disp_frames = delete_anchors(
-            edits, rise_disp, fall_disp, "display")
-
-        if self._max_latency_auto_pending:
-            # Needs this pass's original anchors and must precede pairing.
-            self._max_latency_auto_pending = False
-            self._max_latency = default_max_latency_frames(
-                self.get_orig_period_frames("both"))
-
-        # Characterize each located transition. Both polarities go in together:
-        # each transition's search window is bounded by its neighbours of
-        # EITHER polarity, since on a square wave the plateau after a rising
-        # edge is terminated by the following falling edge.
-        self._orig_auto_edges, self._orig_quality = self._characterize(
-            self._orig_data, self._rise_orig_frames, self._fall_orig_frames)
-        self._disp_auto_edges, self._disp_quality = self._characterize(
-            self._disp_data, self._rise_disp_frames, self._fall_disp_frames)
-
-        # Overrides come last, so they cannot disturb anything upstream. The
-        # anchors are untouched and pairing keys on anchors, which is what
-        # guarantees that nudging a marker changes the reported milliseconds and
-        # nothing else — it can never silently re-pair a transition.
-        lo, hi = self._in_point, self._in_point + self._n - 1
-        self._orig_edges = apply_overrides(edits, self._orig_auto_edges, lo, hi, "original")
-        self._disp_edges = apply_overrides(edits, self._disp_auto_edges, lo, hi, "display")
-
-        max_fr = self._max_latency if self._max_latency > 0 else None
-        self._rise_pairs, self._rise_orig_unmatched, self._rise_disp_unmatched = \
-            pair_transitions(self._rise_orig_frames, self._rise_disp_frames, "rising",  max_frames=max_fr,
-                             orig_edges=self._orig_edges, disp_edges=self._disp_edges)
-        self._fall_pairs, self._fall_orig_unmatched, self._fall_disp_unmatched = \
-            pair_transitions(self._fall_orig_frames, self._fall_disp_frames, "falling", max_frames=max_fr,
-                             orig_edges=self._orig_edges, disp_edges=self._disp_edges)
-        # After pairing, and on every pass: the span is first-pixel to
-        # first-pixel, which a manual nudge moves. Marks pairs and nothing else.
-        flag_dropped_frames(self._rise_pairs, self._dropped_gaps)
-        flag_dropped_frames(self._fall_pairs, self._dropped_gaps)
+        self._rise_pairs = analysis.of(_RISING)
+        self._fall_pairs = analysis.of(_FALLING)
 
         self._populate_transitions()
         self._apply_polarity()
 
-    def _characterize(
-        self, data: np.ndarray, rise_frames: list[int], fall_frames: list[int]
-    ) -> tuple[dict[int, TransitionEdge], SignalQuality]:
-        """Run edge characterization in the array-local index space the
-        brightness arrays live in, then translate every frame back to absolute
-        video frames. Keeping the offset conversion here — the same place
-        _redetect already converts detection's output — is what lets the rest of
-        the widget deal only in absolute frames."""
-        offset = self._in_point
-        edges, quality = characterize_signal(
-            data,
-            [f - offset for f in rise_frames],
-            [f - offset for f in fall_frames],
-            self._sigma_k,
-        )
-        absolute = {
-            anchor + offset: replace(
-                edge,
-                anchor_frame=edge.anchor_frame + offset,
-                first_frame=edge.first_frame + offset,
-                full_frame=edge.full_frame + offset,
-            )
-            for anchor, edge in edges.items()
-        }
-        return absolute, quality
+    def _manual_frames(self, series: _Series) -> set[int]:
+        return {point.frame for point in series.points(self) if point.manual}
 
-    def _edge_frames(self, anchors: list[int], edges: dict[int, TransitionEdge]) -> list[int]:
-        """The frames actually drawn and navigated to: first-light and fully-lit
-        for each transition. They coincide on an instantaneous transition, and
-        an anchor that could not be characterized falls back to itself so no
-        transition ever becomes invisible or unreachable."""
-        frames: set[int] = set()
-        for anchor in anchors:
-            edge = edges.get(anchor)
-            if edge is None:
-                frames.add(anchor)
-            else:
-                frames.add(edge.first_frame)
-                frames.add(edge.full_frame)
-        return sorted(frames)
-
-    def _first_frames(self, anchors: list[int], edges: dict[int, TransitionEdge]) -> list[int]:
-        """One frame per transition, at first-light. Used for Up/Down
-        navigation: stopping at all three markers would triple the keypresses
-        to cross a clip, and fully-lit is always a few frames further on."""
-        return sorted({
-            (edges[a].first_frame if a in edges else a) for a in anchors
-        })
-
-    def _flagged_frames(self, anchors: list[int], edges: dict[int, TransitionEdge]) -> set[int]:
-        return {
-            f
-            for a in anchors
-            if (edge := edges.get(a)) is not None and edge.warnings
-            for f in (edge.first_frame, edge.full_frame)
-        }
-
-    def _manual_frames(self, anchors: list[int], edges: dict[int, TransitionEdge]) -> set[int]:
-        return {
-            f
-            for a in anchors
-            if (edge := edges.get(a)) is not None and edge.manual
-            for f in (edge.first_frame, edge.full_frame)
-        }
+    def _no_reading_frames(self, direction: _Direction) -> list[int]:
+        """The Original frames of this polarity's flashes with no confident
+        reading, ascending."""
+        return sorted({m.original.frame for m in direction.pairs(self) if not m.has_reading})
 
     def _deleted_targets(self) -> list[tuple[EditTarget, int]]:
-        """(target, frame to draw at) for every transition the user has deleted
-        that detection actually found this pass. An edit whose anchor isn't in
-        the detected set is dormant — its transition isn't being detected at all
-        right now — and drawing a cross for it would claim something was removed
-        that was never there."""
+        """(target, frame to draw at) for every flash the user has deleted
+        that the detector found. An edit whose frame isn't among the detected
+        ones is dormant — its transition isn't being detected at all right
+        now — and drawing a cross for it would claim something was removed
+        that was never there. Only an Original edit deletes."""
         out: list[tuple[EditTarget, int]] = []
         for edit in self._manual_edits:
-            if not edit.deleted:
+            if not edit.deleted or edit.roi != _ORIGINAL:
                 continue
             if edit.anchor_frame not in self._detected_anchors.get(
                 (edit.roi, edit.polarity), ()
@@ -1439,81 +1151,47 @@ class BrightnessGraphWidget(pg.PlotWidget):
             ys.append(float(data[frame - self._in_point]))
         self._sc_deleted.setData(x=xs, y=ys)
 
-    def _interp_y(self, data: np.ndarray, frame: float) -> float:
-        """Brightness at a fractional frame, linearly interpolated. Only the
-        midpoint dots need this — every other marker sits on a real sample."""
-        i = frame - self._in_point
-        lo = max(0, min(len(data) - 1, int(math.floor(i))))
-        hi = max(0, min(len(data) - 1, int(math.ceil(i))))
-        if lo == hi:
-            return float(data[lo])
-        return float(data[lo] + (data[hi] - data[lo]) * (i - lo))
-
-    def _populate_mid(
-        self,
-        anchors: list[int],
-        edges: dict[int, TransitionEdge],
-        data: np.ndarray,
-        item: pg.ScatterPlotItem,
-    ) -> None:
-        xs: list[float] = []
-        ys: list[float] = []
-        for anchor in anchors:
-            edge = edges.get(anchor)
-            # Nothing to mark when the transition is instantaneous: the midpoint
-            # would land exactly on the two coincident triangles.
-            if edge is None or edge.full_frame == edge.first_frame:
-                continue
-            x = (edge.first_frame + edge.full_frame) / 2.0
-            xs.append(x)
-            ys.append(self._interp_y(data, x))
-        item.setData(x=xs, y=ys)
-
     def _populate_transitions(
         self,
         rise_excluded: frozenset[int] = frozenset(),
         fall_excluded: frozenset[int] = frozenset(),
     ) -> None:
-        """Draw every transition marker. Shared by _redetect and
+        """Draw every transition marker. Shared by _rebuild and
         set_excluded_pairs so the two can never disagree about what is on
         screen.
 
-        The two excluded sets stay separate rather than being unioned: a fast
-        flash can put a rising transition's fully-lit frame on the very frame
-        the following falling transition first departs from, and excluding one
-        pair must not mute the other's marker."""
+        The two excluded sets stay separate rather than being unioned: a
+        rising flash's Display marker can sit on the very frame the following
+        falling flash's marker does, and excluding one must not mute the
+        other's marker."""
         excluded = {_RISING: rise_excluded, _FALLING: fall_excluded}
         for s in _SERIES:
-            anchors, edges, data = s.anchors(self), s.edges(self), s.data(self)
+            if s.data(self) is None:
+                s.triangles(self).setData(x=[], y=[])
+                continue
             self._populate(
-                self._edge_frames(anchors, edges), data, s.triangles(self), s.brush,
-                excluded[s.polarity], self._flagged_frames(anchors, edges),
-                self._manual_frames(anchors, edges),
+                s.frames(self), s.data(self), s.triangles(self), s.brush,
+                excluded[s.polarity], self._manual_frames(s),
             )
-            self._populate_mid(anchors, edges, data, s.midpoints(self))
         self._populate_deleted()
 
     def _apply_polarity(self) -> None:
         for s in _SERIES:
-            shown = self._shows(s.polarity)
-            s.triangles(self).setVisible(shown)
-            s.midpoints(self).setVisible(shown)
+            s.triangles(self).setVisible(self._shows(s.polarity))
         for d in _DIRECTIONS:
             d.unmatched_item(self).setVisible(self._shows(d.polarity))
         # One item carries the × of both polarities, so it is filtered by
         # redrawing rather than by visibility. Without this a Direction change
-        # left the × of a now-hidden polarity on screen until the next redetect.
+        # left the × of a now-hidden polarity on screen until the next rebuild.
         self._populate_deleted()
 
-        # Navigation lands on first-light: one stop per transition, not three.
         # Both lists are sets first, so the order the series are visited in
         # does not matter here.
-        visible = self._visible_series()
         self._transition_frames = sorted({
-            f for s in visible for f in self._first_frames(s.anchors(self), s.edges(self))
+            f for s in self._visible_series() for f in s.frames(self)
         })
         self._unmatched_frames = sorted({
-            f for s in visible for f in self._first_frames(s.unmatched(self), s.edges(self))
+            f for d in self._visible_directions() for f in self._no_reading_frames(d)
         })
 
         # Both polarities' overlays are refilled whatever the filter says; the
@@ -1524,17 +1202,23 @@ class BrightnessGraphWidget(pg.PlotWidget):
         active_pairs = self._active_pairs()
         self._update_connectors(active_pairs)
 
-        # Every marker frame of a matched pair maps back to it — four of them
-        # once first-light and fully-lit differ — so hovering or seeking to any
-        # of a pair's markers resolves to the same pair.
+        # Each marker frame of a flash maps back to it, so hovering or seeking
+        # to either of its markers resolves to the same flash.
         self._frame_to_pair = {}
         self._orig_marker_frames = set()
-        for p in active_pairs:
-            for frame in self._pair_frames(p, orig=True):
-                self._frame_to_pair[frame] = p
-                self._orig_marker_frames.add(frame)
-            for frame in self._pair_frames(p, orig=False):
-                self._frame_to_pair[frame] = p
+        # A flash with no reading is not in the map: its Original marker is
+        # walked by the Unmatched buttons instead, and it has no second marker
+        # or connector to highlight.
+        for m in active_pairs:
+            if not m.has_reading:
+                continue
+            self._frame_to_pair[m.original.frame] = m
+            self._orig_marker_frames.add(m.original.frame)
+        for m in active_pairs:
+            # An Original marker keeps a frame it shares with another flash's
+            # Display marker: the Original is where a flash starts.
+            if m.has_reading and m.display.frame not in self._orig_marker_frames:
+                self._frame_to_pair[m.display.frame] = m
         self._rebuild_marker_index()
         self._update_marker_highlight()
         self._update_selection_marker()
@@ -1543,12 +1227,12 @@ class BrightnessGraphWidget(pg.PlotWidget):
         self.pairs_updated.emit()
 
     def _rebuild_marker_index(self) -> None:
-        """frame -> the transition ends drawn there, for click-to-select.
+        """frame -> the markers drawn there, for click-to-select.
 
         The visit order below fixes the tie-break when two markers land on the
-        same frame: original before display, rising before falling, first-light
-        before fully-lit. It has to be deterministic rather than merely
-        sensible — clicking the same pixel twice must select the same thing."""
+        same frame: original before display, rising before falling. It has to
+        be deterministic rather than merely sensible — clicking the same pixel
+        twice must select the same thing."""
         index: dict[int, list[EditTarget]] = {}
 
         def add(frame: int, target: EditTarget) -> None:
@@ -1557,30 +1241,19 @@ class BrightnessGraphWidget(pg.PlotWidget):
         # Canonical series order: original before display, and rising before
         # falling within a signal.
         for s in self._visible_series():
-            roi, polarity, edges = s.roi, s.polarity, s.edges(self)
-            for anchor in s.anchors(self):
-                edge = edges.get(anchor)
-                if edge is None:
-                    # Not characterizable, but still a real transition the user
-                    # may want to delete — reachable at its anchor.
-                    add(anchor, EditTarget(roi, polarity, anchor, "first"))
-                    continue
-                add(edge.first_frame, EditTarget(roi, polarity, anchor, "first"))
-                if edge.full_frame != edge.first_frame:
-                    add(edge.full_frame, EditTarget(roi, polarity, anchor, "full"))
+            for point in s.points(self):
+                add(point.frame, EditTarget(s.roi, s.polarity, point.auto, "first"))
 
         for target, frame, _ in self._visible_deleted():
             add(frame, target)
 
         self._frame_to_markers = index
 
-    def _pair_frames(self, pair: LatencyPair, *, orig: bool) -> list[int]:
-        """One end of a pair's marker frames: first-light and fully-lit, or just
-        the anchor when that end could not be characterized."""
-        edge = pair.orig_edge if orig else pair.disp_edge
-        if edge is None:
-            return [pair.orig_frame if orig else pair.disp_frame]
-        return sorted({edge.first_frame, edge.full_frame})
+    def _pair_frames(self, pair: Measurement, *, orig: bool) -> list[int]:
+        """One end of a flash's marker frames: one frame, or none for the
+        Display end of a flash with no reading."""
+        frame = pair.original.frame if orig else pair.display.frame
+        return [] if frame is None else [frame]
 
     def _update_playhead_pair_signal(self) -> None:
         pair = self._frame_to_pair.get(self._current_frame) if self._current_frame is not None else None
@@ -1595,7 +1268,6 @@ class BrightnessGraphWidget(pg.PlotWidget):
         item: pg.ScatterPlotItem,
         normal_brush: tuple[int, int, int] | None = None,
         excluded_frames: frozenset[int] = frozenset(),
-        flagged_frames: set[int] | frozenset[int] = frozenset(),
         manual_frames: set[int] | frozenset[int] = frozenset(),
     ) -> None:
         if not frame_list:
@@ -1608,49 +1280,35 @@ class BrightnessGraphWidget(pg.PlotWidget):
                 pg.mkBrush(_MUTED_MARKER if f in excluded_frames else normal_brush)
                 for f in frame_list
             ]
-        # Per-point pens, same mechanism as the per-point brushes above. Clean
-        # points get an explicit empty pen rather than being left out, because
-        # a list has to cover every point.
-        #
-        # Manual outranks flagged where a marker would carry both: the warnings
-        # that survive an override describe the SIGNAL, and the outline here is
-        # answering "did a person place this point", which is the more useful
-        # thing to know at a glance while reviewing.
-        if flagged_frames or manual_frames:
-            def pen_for(f):
-                if f in manual_frames:
-                    return pg.mkPen(_MANUAL_OUTLINE, width=1.5)
-                if f in flagged_frames:
-                    return pg.mkPen(_WARN_OUTLINE, width=1.5)
-                return pg.mkPen(None)
-
-            kwargs["pen"] = [pen_for(f) for f in frame_list]
+        # Per-point pens, same mechanism as the per-point brushes above. The
+        # other points get an explicit empty pen rather than being left out,
+        # because a list has to cover every point.
+        if manual_frames:
+            kwargs["pen"] = [
+                pg.mkPen(_MANUAL_OUTLINE, width=1.5) if f in manual_frames else pg.mkPen(None)
+                for f in frame_list
+            ]
         # Omitting brush=/pen= entirely falls back to the item's own
-        # construction-time defaults, which is how a redetect implicitly resets
-        # excluded and flagged styling.
+        # construction-time defaults, which is how a rebuild implicitly resets
+        # excluded and manual styling.
         item.setData(x=frame_list, y=y, **kwargs)
 
     def _populate_unmatched(self, direction: _Direction) -> None:
-        """Fill one polarity's red overlay with that polarity's unmatched
-        markers from every signal: the original's points first, then the
-        display's.
-
-        Unmatched markers overlay the same edge frames the normal markers use,
-        so the red sits exactly on top of a triangle instead of beside it."""
+        """Fill one polarity's red overlay: the Original marker of every flash
+        of that polarity with no confident reading. The red sits exactly on
+        top of the triangle."""
         item = direction.unmatched_item(self)
-        series = [s for s in _SERIES if s.direction is direction]
+        data = self._orig_data
         xs: list[float] = []
         ys: list[float] = []
-        if all(s.data(self) is not None for s in series):
-            for s in series:
-                data = s.data(self)
-                for f in self._edge_frames(s.unmatched(self), s.edges(self)):
-                    xs.append(float(f))
-                    ys.append(float(data[f - self._in_point]))
+        if data is not None:
+            for f in self._no_reading_frames(direction):
+                xs.append(float(f))
+                ys.append(float(data[f - self._in_point]))
         item.setData(x=xs, y=ys)
 
     def _update_connectors(
-        self, pairs: list[LatencyPair], excluded_idx: frozenset[int] = frozenset()
+        self, pairs: list[Measurement], excluded_idx: frozenset[int] = frozenset()
     ) -> None:
         rng = self._ydata_max - self._ydata_min
         self._connector_y_level = self._ydata_max + rng * 0.06
@@ -1660,8 +1318,10 @@ class BrightnessGraphWidget(pg.PlotWidget):
         exc_xs: list[float] = []
         exc_ys: list[float] = []
         for i, p in enumerate(pairs):
+            if not p.has_reading:
+                continue   # nothing to connect to
             tx, ty = (exc_xs, exc_ys) if i in excluded_idx else (xs, ys)
-            tx += [float(p.orig_frame), float(p.disp_frame), float("nan")]
+            tx += [float(p.original.frame), float(p.display.frame), float("nan")]
             ty += [y_level, y_level, float("nan")]
         self._pair_connectors.setData(x=xs, y=ys)
         self._connector_excluded.setData(x=exc_xs, y=exc_ys)
@@ -1678,9 +1338,8 @@ class BrightnessGraphWidget(pg.PlotWidget):
         self._rise_excluded_idx = set(rise_excluded_idx)
         self._fall_excluded_idx = set(fall_excluded_idx)
 
-        # Mute every marker frame the excluded pairs own, not just their
-        # anchors, or half of an excluded transition would stay bright.
-        def excluded_frames(idx_set: set[int], pairs: list[LatencyPair]) -> frozenset[int]:
+        # Mute both markers of an excluded flash.
+        def excluded_frames(idx_set: set[int], pairs: list[Measurement]) -> frozenset[int]:
             return frozenset(
                 f
                 for i in idx_set if i < len(pairs)
@@ -1695,7 +1354,7 @@ class BrightnessGraphWidget(pg.PlotWidget):
 
         # The same list _active_pairs builds, with each polarity's excluded
         # indices shifted to where its pairs start in it.
-        active_pairs: list[LatencyPair] = []
+        active_pairs: list[Measurement] = []
         active_excluded: set[int] = set()
         for d in self._visible_directions():
             base, pairs = len(active_pairs), d.pairs(self)

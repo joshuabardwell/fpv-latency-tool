@@ -27,9 +27,11 @@ from pathlib import Path
 
 import numpy as np
 
+# Each ROI is also stored as a GRID x GRID thumbnail per frame.
+from core.roi import GRID  # noqa: F401
+
 FORMAT_VERSION = 2
 SUPPORTED_FORMATS = (1, 2)
-GRID = 8  # each ROI is also stored as a GRID x GRID thumbnail per frame
 
 LIBRARY_DIR = Path(__file__).resolve().parent.parent / "reference"
 

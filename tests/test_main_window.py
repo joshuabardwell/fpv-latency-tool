@@ -17,14 +17,13 @@ import pytest
 from PyQt6.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl
 from PyQt6.QtGui import QDragEnterEvent, QDropEvent
 
-from core.edges import (TransitionEdge, W_AMBIGUOUS_EDGE, W_LOW_SNR,
-                        W_UNSTEADY_LEVEL)
-from core.latency import LatencyPair
+from core.analysis import W_NO_READING, Measurement, Point
 from core.manual import ManualEdit
 from core.roi import ROI
 from core.session import (SIDECAR_VERSION, backup_path_for, belongs_to,
                           load_session, sidecar_path_for)
-from tests.conftest import SYNTH_LATENCY, SYNTH_ORIG_RISE, SYNTH_W, SYNTH_H
+from tests.conftest import (SYNTH_LATENCY, SYNTH_ORIG_RISE, SYNTH_W, SYNTH_H,
+                            series_from_mean, sidecar_0_2_text)
 from ui import crash_handler
 from ui.main_window import (COL_DISP_FIRST, COL_ORIG_FIRST, MESSAGE_COLORS,
                             MESSAGE_HOLD_S, SUMMARY_METRICS, WARNING_TEXT,
@@ -49,6 +48,12 @@ def loaded(window, synth_video):
     return window
 
 
+def finish(win, orig, disp, first_frame, *rest):
+    """Deliver two brightness traces as a finished extraction."""
+    win._on_extract_finished(
+        series_from_mean(orig), series_from_mean(disp), first_frame, *rest)
+
+
 def analyze(win, qtbot):
     win._on_analyze_clicked()
     qtbot.waitUntil(lambda: win._extractor is None, timeout=10000)
@@ -69,7 +74,8 @@ def load_multi_pairs(win):
     """Loads 3 rising + 3 falling matched pairs directly into the graph,
     bypassing extraction, and pins the results panel to show them."""
     orig, disp = _multi_pair_arrays()
-    win.brightness_graph.set_data(orig, disp, in_point=0)
+    win.brightness_graph.set_data(
+        series_from_mean(orig), series_from_mean(disp), 0)
     win._results_polarity = "both"
     win._update_results_table()
     return win
@@ -96,8 +102,8 @@ class TestAnalysisLifecycle:
         fps = loaded.reader.fps_effective
         rise_pairs = loaded.brightness_graph.get_pairs_for("rising")
         fall_pairs = loaded.brightness_graph.get_pairs_for("falling")
-        rise_expected = f"{rise_pairs[0].delta_ms(fps):.1f} ms"
-        fall_expected = f"{fall_pairs[0].delta_ms(fps):.1f} ms"
+        rise_expected = f"{rise_pairs[0].first_delta_ms(fps):.1f} ms"
+        fall_expected = f"{fall_pairs[0].first_delta_ms(fps):.1f} ms"
         for row in range(len(SUMMARY_METRICS)):
             assert [loaded._rise_summary_model.item(row, c).text() for c in range(1, 5)] == [rise_expected] * 4
             assert [loaded._fall_summary_model.item(row, c).text() for c in range(1, 5)] == [fall_expected] * 4
@@ -106,23 +112,10 @@ class TestAnalysisLifecycle:
         analyze(loaded, qtbot)
         pairs = loaded.brightness_graph.get_pairs()
         assert len(pairs) == 2  # one rising, one falling
-        assert all(p.delta_frames() == SYNTH_LATENCY for p in pairs)
+        assert all(p.first_delta_frames() == SYNTH_LATENCY for p in pairs)
         assert loaded._rise_results_model.rowCount() == 1
         assert loaded._fall_results_model.rowCount() == 1
         assert loaded.export_csv_btn.isEnabled()
-
-    def test_results_table_refreshes_on_delta_change(self, loaded, qtbot):
-        """Regression: adjusting Min ΔBrightness after analysis must repopulate
-        the results tables live, not leave them stuck on the pre-adjustment
-        (possibly empty) pairing."""
-        loaded.delta_spin.setValue(255)  # exceeds the synthetic clip's max step -> 0 pairs
-        analyze(loaded, qtbot)
-        assert loaded._rise_results_model.rowCount() == 0
-        assert loaded._fall_results_model.rowCount() == 0
-
-        loaded.delta_spin.setValue(30)
-        assert loaded._rise_results_model.rowCount() == 1
-        assert loaded._fall_results_model.rowCount() == 1
 
     def test_results_tables_split_by_polarity(self, loaded, qtbot):
         """Regression: rise table must show only rising pairs, fall table only
@@ -132,8 +125,8 @@ class TestAnalysisLifecycle:
         fall_pairs = loaded.brightness_graph.get_pairs_for("falling")
         assert loaded._rise_results_model.rowCount() == len(rise_pairs) == 1
         assert loaded._fall_results_model.rowCount() == len(fall_pairs) == 1
-        assert int(loaded._rise_results_model.item(0, loaded._orig_frame_col).text()) == rise_pairs[0].orig_frame
-        assert int(loaded._fall_results_model.item(0, loaded._orig_frame_col).text()) == fall_pairs[0].orig_frame
+        assert int(loaded._rise_results_model.item(0, loaded._orig_frame_col).text()) == rise_pairs[0].orig_first_frame()
+        assert int(loaded._fall_results_model.item(0, loaded._orig_frame_col).text()) == fall_pairs[0].orig_first_frame()
 
     def test_results_panels_always_visible(self, loaded, qtbot):
         """Regression: both direction panels stay visible at all times —
@@ -203,115 +196,6 @@ class TestAnalysisLifecycle:
             assert headers == expected
 
 
-class TestDeltaThreshold:
-    def test_cli_min_delta_applied_once(self, loaded, qtbot):
-        """Regression: the CLI value used to clobber the spinbox on every
-        re-analysis."""
-        loaded._cli_args = SimpleNamespace(min_delta=60, max_latency=None)
-        analyze(loaded, qtbot)
-        assert loaded.delta_spin.value() == 60
-        assert loaded._cli_args.min_delta is None
-
-        loaded.delta_spin.setValue(25)  # signals live -> marks user-set
-        analyze(loaded, qtbot)
-        assert loaded.delta_spin.value() == 25
-
-    def test_user_delta_survives_reanalysis(self, loaded, qtbot):
-        analyze(loaded, qtbot)
-        loaded.delta_spin.setValue(33)
-        analyze(loaded, qtbot)
-        assert loaded.delta_spin.value() == 33
-
-    def test_auto_delta_shown_equals_effective(self, loaded, qtbot):
-        """Regression: spinbox showed a rounded int while the graph kept the
-        float, so the displayed threshold was not the one in effect."""
-        analyze(loaded, qtbot)
-        assert float(loaded.delta_spin.value()) == loaded.brightness_graph._delta
-
-
-class TestMaxLatencyDefault:
-    def test_stays_unlimited_when_period_unavailable(self, loaded, qtbot):
-        # synth_video has only 1 rising + 1 falling transition -> no period.
-        analyze(loaded, qtbot)
-        assert loaded.max_latency_spin.value() == 0
-
-    def test_auto_value_is_half_orig_period(self, loaded, qtbot, monkeypatch):
-        # Isolate the wiring from real period detection by stubbing the period.
-        monkeypatch.setattr(
-            loaded.brightness_graph, "get_orig_period_frames", lambda polarity: 20.0
-        )
-        analyze(loaded, qtbot)
-        assert loaded.max_latency_spin.value() == 10
-
-    def test_cli_max_latency_applied_once(self, loaded, qtbot):
-        loaded._cli_args = SimpleNamespace(min_delta=None, max_latency=7)
-        analyze(loaded, qtbot)
-        assert loaded.max_latency_spin.value() == 7
-        assert loaded._cli_args.max_latency is None
-
-        loaded.max_latency_spin.setValue(3)  # signals live -> marks user-set
-        analyze(loaded, qtbot)
-        assert loaded.max_latency_spin.value() == 3
-
-    def test_cli_max_latency_zero_is_explicit_unlimited(self, loaded, qtbot):
-        loaded._cli_args = SimpleNamespace(min_delta=None, max_latency=0)
-        analyze(loaded, qtbot)
-        assert loaded.max_latency_spin.value() == 0
-        assert loaded._cli_args.max_latency is None
-        # Re-analyze without new CLI input: must not get silently re-defaulted.
-        analyze(loaded, qtbot)
-        assert loaded.max_latency_spin.value() == 0
-
-    def test_user_max_latency_survives_reanalysis(self, loaded, qtbot):
-        analyze(loaded, qtbot)
-        loaded.max_latency_spin.setValue(4)
-        analyze(loaded, qtbot)
-        assert loaded.max_latency_spin.value() == 4
-
-    def test_fresh_file_load_clears_user_set_flag(self, loaded, qtbot, synth_video):
-        # Without the settings file: reopening the same clip now saves the
-        # pending change first and restores it pinned, which is a different
-        # rule from the one under test here.
-        loaded.set_sidecar_enabled(False)
-        analyze(loaded, qtbot)
-        loaded.max_latency_spin.setValue(4)
-        assert loaded._max_latency_user_set is True
-        loaded.open_file(synth_video)
-        assert loaded._max_latency_user_set is False
-
-    def test_auto_button_disabled_until_analysis(self, loaded, qtbot):
-        assert loaded.max_latency_auto_btn.isEnabled() is False
-        analyze(loaded, qtbot)
-        assert loaded.max_latency_auto_btn.isEnabled() is True
-
-    def test_auto_button_sets_half_orig_period(self, loaded, qtbot, monkeypatch):
-        monkeypatch.setattr(
-            loaded.brightness_graph, "get_orig_period_frames", lambda polarity: 20.0
-        )
-        analyze(loaded, qtbot)
-        loaded.max_latency_spin.setValue(999)
-        loaded.max_latency_auto_btn.click()
-        assert loaded.max_latency_spin.value() == 10
-        assert loaded.brightness_graph._max_latency == 10
-
-    def test_auto_button_click_counts_as_user_edit(self, loaded, qtbot, monkeypatch):
-        monkeypatch.setattr(
-            loaded.brightness_graph, "get_orig_period_frames", lambda polarity: 20.0
-        )
-        analyze(loaded, qtbot)
-        loaded.max_latency_auto_btn.click()
-        assert loaded._max_latency_user_set is True
-
-        # Period changes, but a re-analysis must not silently override the
-        # value the Auto button just applied -- it's a one-time snap, not a
-        # standing auto-mode.
-        monkeypatch.setattr(
-            loaded.brightness_graph, "get_orig_period_frames", lambda polarity: 40.0
-        )
-        analyze(loaded, qtbot)
-        assert loaded.max_latency_spin.value() == 10
-
-
 class TestRoiInvalidation:
     def test_undo_clears_stale_results(self, loaded, qtbot):
         """Regression: Ctrl+Z restored ROIs but left pairs/table/summary from
@@ -335,7 +219,7 @@ class TestSessionInvalidation:
         analyze(loaded, qtbot)
         assert loaded._rise_results_model.rowCount() == 1
         assert loaded._fall_results_model.rowCount() == 1
-        stale = np.zeros(5, dtype=np.float32)
+        stale = series_from_mean(np.zeros(5, dtype=np.float32))
         loaded._on_extract_finished(
             stale, stale, 0, session=loaded._extraction_session - 1
         )
@@ -450,14 +334,65 @@ class TestDragDropOpen:
 
 
 class TestCliCommand:
-    def test_min_delta_omitted_before_first_analysis(self, loaded):
-        """Regression: Show CLI printed the spinbox default (10), a threshold
-        the session never used."""
-        assert "--min-delta" not in loaded._build_cli_command()
+    LEGACY = ("--min-delta", "--min-spacing", "--edge-sigma", "--max-latency")
 
-    def test_min_delta_included_after_analysis(self, loaded, qtbot):
+    def test_the_command_has_no_legacy_flags(self, loaded, qtbot):
         analyze(loaded, qtbot)
-        assert f"--min-delta {loaded.delta_spin.value()}" in loaded._build_cli_command()
+        command = loaded._build_cli_command()
+        assert not any(flag in command for flag in self.LEGACY)
+        assert "--fps" in command and "--direction" in command
+
+    def test_legacy_flags_still_parse_with_any_value(self):
+        from ui import cli
+
+        args = cli.build_parser().parse_args(
+            ["--min-delta", "12", "--min-spacing", "x", "--edge-sigma", "2.5",
+             "--max-latency", "-3"])
+        assert (args.min_delta, args.min_spacing) == ("12", "x")
+        assert (args.edge_sigma, args.max_latency) == ("2.5", "-3")
+
+    def test_legacy_flags_are_hidden_from_help(self):
+        from ui import cli
+
+        text = cli.build_parser().format_help()
+        assert not any(flag in text for flag in self.LEGACY)
+        assert "--fps" in text
+
+    def test_legacy_flags_given_are_named_in_one_message(self, loaded):
+        loaded.apply_cli_args(cli_args(min_delta="12", max_latency="40"))
+        assert loaded.message_label.text() == (
+            "Warning: --min-delta, --max-latency are no longer used and were ignored")
+        assert loaded._message_level == "warning"
+
+    def test_one_legacy_flag_reads_in_the_singular(self, loaded):
+        loaded.apply_cli_args(cli_args(edge_sigma="3"))
+        assert loaded.message_label.text() == (
+            "Warning: --edge-sigma is no longer used and was ignored")
+
+    def test_no_legacy_flag_no_message(self, loaded):
+        loaded.apply_cli_args(cli_args())
+        assert "no longer used" not in loaded.message_label.text()
+
+    def test_the_legacy_message_is_printed_to_stderr(self, monkeypatch, capsys):
+        from ui import cli
+
+        class Stop(Exception):
+            pass
+
+        def no_app(argv):
+            raise Stop
+
+        monkeypatch.setattr(sys, "argv", ["main.py", "--min-spacing", "4"])
+        with pytest.raises(Stop):
+            cli.run(no_app, lambda: None, lambda: None)
+        assert capsys.readouterr().err.strip() == (
+            "--min-spacing is no longer used and was ignored")
+
+    def test_a_legacy_flag_shares_the_message_with_other_warnings(self, loaded):
+        loaded.apply_cli_args(cli_args(min_delta="12", fps=50000.0))
+        text = loaded.message_label.text()
+        assert text.startswith("Warning: --min-delta is no longer used and was ignored; ")
+        assert "--fps 50000.0 is out of range" in text
 
     def test_out_of_bounds_cli_roi_warns(self, loaded):
         """Regression: an ROI from a higher-res recording clipped to a 1px
@@ -514,14 +449,13 @@ class TestKeyboardNavigation:
         assert loaded.timeline.current_frame == before_frame
 
     @pytest.mark.parametrize("spin_attr", [
-        "fps_spin", "delta_spin", "spacing_spin", "max_latency_spin",
-        "edge_sigma_spin", "known_period_spin",
+        "fps_spin", "known_period_spin",
     ])
     @pytest.mark.parametrize("target_attr", ["brightness_graph", "timeline", "frame_view"])
     def test_click_away_releases_focus_from_every_spinbox(
         self, loaded, qtbot, spin_attr, target_attr,
     ):
-        """Regression: every detection-parameter spinbox needs ClickFocus for
+        """Regression: every spinbox needs ClickFocus for
         its own arrow/Home/End editing, but Qt never reclaims that focus on
         its own -- the graph, timeline and video preview are all NoFocus
         precisely so they don't steal it back, so nothing ever released a
@@ -552,8 +486,7 @@ class TestKeyboardNavigation:
         assert loaded.timeline.current_frame == before + 1
 
     @pytest.mark.parametrize("spin_attr,typed", [
-        ("delta_spin", "30"), ("spacing_spin", "2"), ("max_latency_spin", "5"),
-        ("edge_sigma_spin", "2"), ("known_period_spin", "500"),
+        ("known_period_spin", "500"),
     ])
     def test_enter_in_a_spinbox_hands_the_keyboard_back(
         self, loaded, qtbot, spin_attr, typed,
@@ -790,13 +723,13 @@ def _varied_latency_arrays():
     lets a test prove excluding a specific pair actually changes the
     summary's numeric value, not just its row count."""
     orig = np.array(
-        [20.0] * 5 + [220.0] * 5 + [20.0] * 5 + [220.0] * 5 + [20.0] * 5 + [220.0] * 5 + [20.0] * 10,
+        [20.0] * 8 + [220.0] * 8 + [20.0] * 8 + [220.0] * 8 + [20.0] * 8 + [220.0] * 8 + [20.0] * 12,
         dtype=np.float64,
-    )  # rising @ 5,15,25 -- falling @ 10,20,30
+    )  # rising @ 8,24,40 -- falling @ 16,32,48
     disp = np.array(
-        [20.0] * 7 + [220.0] * 5 + [20.0] * 7 + [220.0] * 5 + [20.0] * 7 + [220.0] * 5 + [20.0] * 4,
+        [20.0] * 10 + [220.0] * 8 + [20.0] * 10 + [220.0] * 8 + [20.0] * 10 + [220.0] * 8 + [20.0] * 6,
         dtype=np.float64,
-    )  # rising @ 7,19,31 -- falling @ 12,24,36  (latencies: 2, 4, 6)
+    )  # rising @ 10,28,46 -- falling @ 18,36,54  (latencies: 2, 4, 6)
     assert len(orig) == len(disp)
     return orig, disp
 
@@ -810,12 +743,13 @@ class TestExcludePairs:
 
     def test_checking_exclude_removes_pair_from_summary(self, loaded):
         orig, disp = _varied_latency_arrays()
-        loaded.brightness_graph.set_data(orig, disp, in_point=0)
+        loaded.brightness_graph.set_data(
+            series_from_mean(orig), series_from_mean(disp), 0)
         loaded._results_polarity = "both"
         loaded._update_results_table()
         fps = loaded.reader.fps_effective
         rise_pairs = loaded.brightness_graph.get_pairs_for("rising", active="both")
-        assert [p.delta_frames() for p in rise_pairs] == [2, 4, 6]
+        assert [p.first_delta_frames() for p in rise_pairs] == [2, 4, 6]
 
         # Exclude the 6-frame outlier (row 2).
         loaded._rise_results_model.item(2, loaded._exclude_col).setCheckState(Qt.CheckState.Checked)
@@ -840,7 +774,7 @@ class TestExcludePairs:
         qtbot.mouseClick(loaded.rise_show_excluded_btn, Qt.MouseButton.LeftButton)
         proxy = loaded.rise_results_table.model()
         assert proxy.rowCount() == 1
-        assert int(proxy.index(0, loaded._orig_frame_col).data()) == loaded.brightness_graph._rise_pairs[1].orig_frame
+        assert int(proxy.index(0, loaded._orig_frame_col).data()) == loaded.brightness_graph._rise_pairs[1].orig_first_frame()
 
     def test_show_excluded_does_not_change_summary_stats(self, loaded, qtbot):
         load_multi_pairs(loaded)
@@ -868,21 +802,18 @@ class TestExcludePairs:
         assert loaded.rise_clear_excluded_btn.isEnabled()
         assert not loaded.fall_clear_excluded_btn.isEnabled()
 
-    @pytest.mark.parametrize("trigger", ["delta", "spacing", "max_latency"])
-    def test_redetect_clears_all_exclusions(self, loaded, trigger):
+    def test_a_changed_pair_list_clears_all_exclusions(self, loaded):
+        """Exclusions are positions in the pair lists, so removing a flash
+        from one of them drops every tick."""
         load_multi_pairs(loaded)
         loaded._rise_results_model.item(0, loaded._exclude_col).setCheckState(Qt.CheckState.Checked)
         loaded._fall_results_model.item(0, loaded._exclude_col).setCheckState(Qt.CheckState.Checked)
         assert loaded._rise_excluded and loaded._fall_excluded
 
-        graph = loaded.brightness_graph
-        if trigger == "delta":
-            graph.set_delta(graph._delta)
-        elif trigger == "spacing":
-            graph.set_min_spacing(graph._min_spacing)
-        else:
-            graph.set_max_latency(graph._max_latency)
+        loaded._edits.load([ManualEdit("original", "rising", 6, deleted=True)])
+        loaded.brightness_graph.set_manual_edits(loaded._manual_edits)
 
+        assert loaded._rise_results_model.rowCount() == 2
         assert loaded._rise_excluded == set()
         assert loaded._fall_excluded == set()
 
@@ -901,13 +832,13 @@ class TestExcludePairs:
         proxy = loaded.rise_results_table.model()
         index = proxy.index(1, loaded._exclude_col)
         loaded._on_results_row_clicked(index)
-        assert loaded.timeline.current_frame == loaded.brightness_graph._rise_pairs[1].orig_frame
+        assert loaded.timeline.current_frame == loaded.brightness_graph._rise_pairs[1].orig_first_frame()
 
         loaded._rise_results_model.item(2, loaded._exclude_col).setCheckState(Qt.CheckState.Checked)
         qtbot.mouseClick(loaded.rise_show_excluded_btn, Qt.MouseButton.LeftButton)
         assert proxy.rowCount() == 1
         loaded._on_results_row_clicked(proxy.index(0, loaded._exclude_col))
-        assert loaded.timeline.current_frame == loaded.brightness_graph._rise_pairs[2].orig_frame
+        assert loaded.timeline.current_frame == loaded.brightness_graph._rise_pairs[2].orig_first_frame()
 
     @pytest.mark.parametrize("direction", ["rise", "fall"])
     def test_unticking_the_last_exclusion_turns_show_excluded_off(self, loaded, qtbot, direction):
@@ -960,12 +891,31 @@ class TestExcludePairs:
         loaded._on_export_csv()
 
         lines = out_path.read_text(encoding="utf-8").splitlines()
-        assert lines[0].endswith(",Excluded")
-        excluded_frame = str(loaded.brightness_graph._rise_pairs[1].orig_frame)
+        assert lines[0].endswith(",Excluded,Detector")
+        excluded_frame = str(loaded.brightness_graph._rise_pairs[1].orig_first_frame())
         matches = [ln for ln in lines[1:] if ln.split(",")[1] == excluded_frame]
         assert len(matches) == 1
-        assert matches[0].endswith(",Y")
-        assert sum(1 for ln in lines[1:] if ln.endswith(",N")) == 5
+        assert matches[0].endswith(",Y,v1")
+        assert sum(1 for ln in lines[1:] if ln.endswith(",N,v1")) == 5
+
+    def test_export_csv_writes_a_row_for_a_flash_with_no_reading(
+        self, loaded, tmp_path, monkeypatch
+    ):
+        load_arrays(loaded, _no_reading_arrays())
+        out_path = tmp_path / "export.csv"
+        monkeypatch.setattr(
+            "ui.main_window.QFileDialog.getSaveFileName", lambda *a, **k: (str(out_path), ""))
+        loaded._on_export_csv()
+
+        lines = out_path.read_text(encoding="utf-8").splitlines()
+        assert lines[1:] == [
+            "1,5,7,Dark→Light,2.0,66.67,,N,v1",
+            "2,10,12,Light→Dark,2.0,66.67,,N,v1",
+            "3,15,,Dark→Light,,,no-reading,N,v1",
+            "4,20,,Light→Dark,,,no-reading,N,v1",
+        ]
+        assert loaded.message_label.text() == (
+            "Exported 2 pairs and 2 flashes with no reading to export.csv")
 
     def test_export_csv_follows_results_polarity_not_live_pulldown(self, loaded, tmp_path, monkeypatch):
         load_multi_pairs(loaded)  # pins _results_polarity to "both"
@@ -987,7 +937,7 @@ class TestPlayheadRowHighlight:
     def test_landing_on_matched_frame_highlights_correct_row(self, loaded):
         load_multi_pairs(loaded)
         target = loaded.brightness_graph._rise_pairs[1]
-        loaded.brightness_graph.set_frame(target.orig_frame)
+        loaded.brightness_graph.set_frame(target.orig_first_frame())
 
         item = loaded._rise_results_model.item(1, loaded._orig_frame_col)
         assert item.background().color().getRgb() == self._HIGHLIGHT_RGBA
@@ -999,8 +949,8 @@ class TestPlayheadRowHighlight:
         load_multi_pairs(loaded)
         r0 = loaded.brightness_graph._rise_pairs[0]
         r1 = loaded.brightness_graph._rise_pairs[1]
-        loaded.brightness_graph.set_frame(r0.orig_frame)
-        loaded.brightness_graph.set_frame(r1.orig_frame)
+        loaded.brightness_graph.set_frame(r0.orig_first_frame())
+        loaded.brightness_graph.set_frame(r1.orig_first_frame())
 
         old_item = loaded._rise_results_model.item(0, loaded._orig_frame_col)
         assert old_item.background().style() == Qt.BrushStyle.NoBrush
@@ -1010,7 +960,7 @@ class TestPlayheadRowHighlight:
     def test_landing_on_unmatched_frame_clears_highlight(self, loaded):
         load_multi_pairs(loaded)
         r0 = loaded.brightness_graph._rise_pairs[0]
-        loaded.brightness_graph.set_frame(r0.orig_frame)
+        loaded.brightness_graph.set_frame(r0.orig_first_frame())
         loaded.brightness_graph.set_frame(0)  # frame 0 is inside the leading dark block -- unmatched
 
         item = loaded._rise_results_model.item(0, loaded._orig_frame_col)
@@ -1022,7 +972,7 @@ class TestPlayheadRowHighlight:
         must keep exclude state completely untouched by playhead movement."""
         load_multi_pairs(loaded)
         target = loaded.brightness_graph._rise_pairs[0]
-        loaded.brightness_graph.set_frame(target.orig_frame)
+        loaded.brightness_graph.set_frame(target.orig_first_frame())
         assert loaded._rise_excluded == set()
         assert loaded._fall_excluded == set()
 
@@ -1035,7 +985,7 @@ class TestPlayheadRowHighlight:
         loaded._playback_timer.start(1000)
         try:
             target = loaded.brightness_graph._rise_pairs[2]
-            loaded.brightness_graph.set_frame(target.orig_frame)
+            loaded.brightness_graph.set_frame(target.orig_first_frame())
         finally:
             loaded._playback_timer.stop()
         assert calls == []
@@ -1047,13 +997,13 @@ class TestPlayheadRowHighlight:
             type(loaded.rise_results_table), "scrollTo",
             lambda self, *a, **k: calls.append(a))
         target = loaded.brightness_graph._rise_pairs[2]
-        loaded.brightness_graph.set_frame(target.orig_frame)
+        loaded.brightness_graph.set_frame(target.orig_first_frame())
         assert len(calls) == 1
 
     def test_highlight_survives_a_table_repopulate(self, loaded):
         load_multi_pairs(loaded)
         target = loaded.brightness_graph._rise_pairs[1]
-        loaded.brightness_graph.set_frame(target.orig_frame)
+        loaded.brightness_graph.set_frame(target.orig_first_frame())
         assert loaded._rise_results_model.item(1, loaded._orig_frame_col).background().color().getRgb() \
             == self._HIGHLIGHT_RGBA
 
@@ -1065,7 +1015,7 @@ class TestPlayheadRowHighlight:
     def test_no_crash_when_pair_direction_gated_off_by_pinned_polarity(self, loaded):
         load_multi_pairs(loaded)
         target = loaded.brightness_graph._rise_pairs[0]
-        loaded.brightness_graph.set_frame(target.orig_frame)
+        loaded.brightness_graph.set_frame(target.orig_first_frame())
 
         loaded._results_polarity = "falling"  # rising is no longer covered
         loaded._update_results_table()  # must not raise
@@ -1076,56 +1026,35 @@ class TestGraphClickToSeek:
         """Mirrors timeline.frame_changed's wiring to show_frame -- a click
         on the graph should seek the same way scrubbing the timeline does."""
         analyze(loaded, qtbot)
-        target = loaded.brightness_graph._rise_pairs[0].orig_frame
+        target = loaded.brightness_graph._rise_pairs[0].orig_first_frame()
         loaded.brightness_graph.frame_clicked.emit(target)
         assert loaded.timeline.current_frame == target
 
 
-def _drifting_arrays():
-    """Six flash cycles whose dark level climbs steadily, as it would if the
-    display slowly moved within an oversized ROI. Amplitude is constant, so
-    only the baseline check should fire."""
-    out = []
-    for c in range(6):
-        base = 20.0 + c * 30.0
-        out.append(np.full(8, base))
-        out.append(np.full(8, base + 200.0))
-    arr = np.concatenate(out).astype(np.float64)
-    return arr, arr.copy()
+def _no_reading_arrays():
+    """Two flash cycles of the source; the display follows the first, two
+    frames behind, and never shows the second. Rising 5 -> 7 and falling
+    10 -> 12 are read; rising 15 and falling 20 have no reading."""
+    orig = np.array(
+        [20.0] * 5 + [220.0] * 5 + [20.0] * 5 + [220.0] * 5 + [20.0] * 5)
+    disp = np.array([20.0] * 7 + [220.0] * 5 + [20.0] * 13)
+    return orig, disp
 
 
-def _per_pair_flagged_arrays():
-    """Each dark stretch tilts steadily upward instead of sitting flat, so the
-    region every transition measures its baseline from is not a level. That
-    trips the per-transition `unsteady-level` check.
-
-    Distinct from _drifting_arrays on purpose: under pure drift each transition
-    is still locally well-measured, so the SIGNAL is flagged but no individual
-    pair is. Here it is the individual measurements that are suspect. The tilt's
-    per-frame steps stay well under the auto delta, so detection still finds
-    exactly one transition per edge."""
-    out = []
-    for _ in range(4):
-        out.append(np.linspace(20.0, 100.0, 10))
-        out.append(np.full(10, 220.0))
-    arr = np.concatenate(out).astype(np.float64)
-    return arr, arr.copy()
+def load_arrays(win, arrays, **kwargs):
+    """Put two traces straight into the graph and pin both result panels."""
+    orig, disp = arrays
+    win.brightness_graph.set_data(
+        series_from_mean(orig), series_from_mean(disp), 0, **kwargs)
+    win._results_polarity = "both"
+    win._update_results_table()
+    return win
 
 
-def _asymmetric_ramp_arrays():
-    """Mirrors the real LED: one partially-lit frame, then a hard step. The
-    steepest single-frame change is the second one, so the anchor lands a frame
-    AFTER first-light — on the real clip 2.7 -> 84.2 -> 217.4 gave anchor 1153
-    with first-light at 1152. A symmetric ramp cannot show this, because its
-    steepest step is its first."""
-    def shape(delay):
-        d = np.full(40, 20.0)
-        d[10 + delay] = 84.0
-        d[11 + delay : 26 + delay] = 220.0
-        d[26 + delay] = 84.0
-        d[27 + delay :] = 20.0
-        return d
-    return shape(0), shape(3)
+def _row(model, row):
+    headers = [model.headerData(c, Qt.Orientation.Horizontal)
+               for c in range(model.columnCount())]
+    return {h: model.item(row, c).text() for c, h in enumerate(headers)}
 
 
 def _ramped_arrays():
@@ -1155,7 +1084,8 @@ class TestFirstPixelColumns:
 
     def test_row_carries_first_pixel_latency_on_a_ramp(self, loaded):
         orig, disp = _ramped_arrays()
-        loaded.brightness_graph.set_data(orig, disp, in_point=0)
+        loaded.brightness_graph.set_data(
+            series_from_mean(orig), series_from_mean(disp), 0)
         loaded._results_polarity = "both"
         loaded._update_results_table()
 
@@ -1167,25 +1097,20 @@ class TestFirstPixelColumns:
         row = {h: model.item(0, c).text() for c, h in enumerate(headers)}
         assert row["First (ms)"] == f"{pair.first_delta_ms(fps):.1f}"
 
-    def test_frame_columns_hold_first_pixel_not_the_anchor(self, loaded):
-        """The frame columns used to show the steepest-step anchor, which is an
-        internal matching detail — not drawn on the graph, not the reported
-        metric, and not where Up/Down navigation lands. On real
-        footage that made the column read 1153 where first-pixel was 1152."""
-        orig, disp = _asymmetric_ramp_arrays()
-        loaded.brightness_graph.set_data(orig, disp, in_point=0)
-        loaded._results_polarity = "both"
-        loaded._update_results_table()
-
+    def test_frame_columns_hold_the_reported_frames(self, loaded):
+        """The frame columns show the frames the latency is counted between:
+        the detector's, or the user's once a marker has been moved."""
+        load_arrays(loaded, _ramped_arrays())
         pair = loaded.brightness_graph.get_pairs_for("rising", active="both")[0]
-        assert pair.orig_first_frame() != pair.orig_frame,             "fixture must ramp, or this asserts nothing"
-
-        model = loaded._rise_results_model
-        headers = [model.headerData(c, Qt.Orientation.Horizontal)
-                   for c in range(model.columnCount())]
-        row = {h: model.item(0, c).text() for c, h in enumerate(headers)}
+        row = _row(loaded._rise_results_model, 0)
         assert row[COL_ORIG_FIRST] == str(pair.orig_first_frame())
         assert row[COL_DISP_FIRST] == str(pair.disp_first_frame())
+
+        moved = pair.display.auto - 1
+        loaded._edits.load([ManualEdit(
+            "display", "rising", pair.display.auto, first_frame=moved, full_frame=moved)])
+        loaded.brightness_graph.set_manual_edits(loaded._manual_edits)
+        assert _row(loaded._rise_results_model, 0)[COL_DISP_FIRST] == str(moved)
 
     def test_headers_do_not_bold_only_the_populated_panel(self, loaded, qtbot):
         """Qt bolds the header section holding the current item, so a panel
@@ -1211,121 +1136,204 @@ class TestFirstPixelColumns:
         assert row["First (ms)"] == expected
 
 
+# Dropped-frame gap 7 lies between frames 7 and 8: of _multi_pair_arrays'
+# flashes only the first rising one (6 -> 8) spans it.
+FLAGGING_GAP = (7,)
+
+
 class TestQualityBanner:
     def test_hidden_for_a_clean_clip(self, loaded, qtbot):
         analyze(loaded, qtbot)
         assert not loaded.quality_label.isVisible()
         assert loaded.quality_label.text() == ""
 
-    def _load(self, win, arrays):
-        orig, disp = arrays
-        win.brightness_graph.set_data(orig, disp, in_point=0)
-        win._results_polarity = "both"
-        win._update_results_table()
-        return win.quality_label.text()
+    def test_flagged_measurements_read_as_a_warning(self, loaded):
+        from core.timing import W_DROPPED_FRAME
 
-    def test_drift_with_clean_measurements_reads_as_information(self, loaded):
-        """Regression, and the shape of the real reference clip: the Display
-        baseline moved across the whole clip while every pair still measured
-        correctly. The banner used to raise a warning and tell the user to
-        re-draw their ROI. Both were wrong — a warning on a correct measurement
-        is one the user learns to skip, and the tool cannot know the cause."""
-        text = self._load(loaded, _drifting_arrays())
+        load_arrays(loaded, _multi_pair_arrays(), dropped_gaps=FLAGGING_GAP)
+        text = loaded.quality_label.text()
         pairs = loaded.brightness_graph.get_pairs_for("rising", active="both")
-        assert all(p.is_clean() for p in pairs), "fixture should measure cleanly"
+        assert [p.is_clean() for p in pairs] == [False, True, True]
 
         assert loaded.quality_label.isVisible()
-        assert "⚠" not in text
-        assert "baseline varies" in text
-        assert "auto-exposure" in text  # offered as explanation, not diagnosis
-
-    def test_information_register_never_blames_the_roi(self, loaded):
-        """The signature of a moving baseline is identical whether it comes
-        from auto-exposure on the device under test, ROI framing, changing
-        light or a nudged camera. Asserting one of them sends the user to the
-        wrong place — on the reference clip, to re-frame an ROI that measured
-        89% participating."""
-        text = self._load(loaded, _drifting_arrays()).lower()
-        for blame in ("re-draw", "stays inside", "check that each roi"):
-            assert blame not in text
-
-    def test_flagged_measurements_read_as_a_warning(self, loaded):
-        text = self._load(loaded, _per_pair_flagged_arrays())
-        pairs = loaded.brightness_graph.get_pairs_for("rising", active="both")
-        assert any(not p.is_clean() for p in pairs), "fixture should flag pairs"
-
-        assert "⚠" in text
-        assert "pairs flagged" in text
+        assert "⚠ 1 of 6 pairs flagged" in text
         # Readable labels, not the raw slugs, and lower-cased mid-sentence.
         assert not any(slug in text for slug in WARNING_TEXT)
-        assert any(label.lower() in text
-                   for label, _ in WARNING_TEXT.values())
+        assert WARNING_TEXT[W_DROPPED_FRAME][0].lower() in text
 
-    def test_roi_framing_is_only_suggested_for_low_snr(self, loaded):
-        """low-snr is the one flag where framing genuinely is implicated: too
-        little of the screen inside the box leaves the step in the noise."""
-        from core.edges import W_LOW_SNR
+    def test_flashes_with_no_reading_are_counted(self, loaded):
+        load_arrays(loaded, _no_reading_arrays())
+        assert loaded.quality_label.isVisible()
+        assert loaded.quality_label.text() == (
+            "2 of 4 flashes have no confident reading and are left out of "
+            "the statistics.")
 
-        text = self._load(loaded, _per_pair_flagged_arrays())
-        pairs = loaded.brightness_graph.get_pairs_for("rising", active="both")
-        has_low_snr = any(W_LOW_SNR in p.quality_warnings() for p in pairs)
-        assert ("too little of its screen" in text) == has_low_snr
+    def test_the_count_follows_the_pinned_direction(self, loaded):
+        load_arrays(loaded, _no_reading_arrays())
+        loaded._results_polarity = "rising"
+        loaded._update_results_table()
+        assert loaded.quality_label.text().startswith("1 of 2 flashes have no")
 
     def test_warning_column_marks_flagged_rows_with_a_tooltip(self, loaded):
-        orig, disp = _per_pair_flagged_arrays()
-        loaded.brightness_graph.set_data(orig, disp, in_point=0)
-        loaded._results_polarity = "both"
-        loaded._update_results_table()
+        from core.timing import W_DROPPED_FRAME
 
-        pairs = loaded.brightness_graph.get_pairs_for("rising", active="both")
-        flagged = [i for i, p in enumerate(pairs) if not p.is_clean()]
-        assert flagged, "expected the drifting signal to flag at least one pair"
-        item = loaded._rise_results_model.item(flagged[0], loaded._warn_col)
+        load_arrays(loaded, _multi_pair_arrays(), dropped_gaps=FLAGGING_GAP)
+        item = loaded._rise_results_model.item(0, loaded._warn_col)
         assert item.text() == "⚠"
+        assert loaded._rise_results_model.item(1, loaded._warn_col).text() == ""
 
-        # Explains what was seen rather than naming the check that fired:
-        # "unsteady-level" tells a reader of the code what happened and tells a
-        # user of the app nothing.
+        # Explains what was seen rather than naming the check that fired.
         tip = item.toolTip()
-        assert "unsteady-level" not in tip
-        label, explanation = WARNING_TEXT[W_UNSTEADY_LEVEL]
+        assert W_DROPPED_FRAME not in tip
+        label, explanation = WARNING_TEXT[W_DROPPED_FRAME]
         assert tip.startswith(label)
         assert explanation in tip
 
+    def test_a_no_reading_row_carries_the_detectors_reason(self, loaded):
+        load_arrays(loaded, _no_reading_arrays())
+        pair = loaded.brightness_graph.get_pairs_for("rising", active="both")[1]
+        assert pair.note
+        item = loaded._rise_results_model.item(1, loaded._warn_col)
+        assert item.text() == "⚠"
+        tip = item.toolTip()
+        assert tip.startswith(WARNING_TEXT[W_NO_READING][0])
+        assert pair.note in tip
+
     def test_tooltip_lists_every_flag_on_its_own_line(self, loaded):
-        pair = LatencyPair(
-            10, 13, "rising",
-            orig_edge=TransitionEdge(
-                anchor_frame=10, first_frame=10, full_frame=10,
-                baseline=20.0, plateau=220.0, polarity="rising",
-                snr=1.0, crossings=3,
-                warnings=(W_LOW_SNR, W_AMBIGUOUS_EDGE)),
+        from core.timing import W_DROPPED_FRAME
+
+        pair = Measurement(
+            "rising", Point(10, 10), Point(13, 13),
+            span_warnings=(W_DROPPED_FRAME, "not-a-known-slug"),
         )
         model = loaded._rise_results_model
         loaded._populate_results_model(model, [pair], 240.0, set())
         tip = model.item(0, loaded._warn_col).toolTip()
         assert len(tip.splitlines()) == 2
-        assert tip.splitlines()[0].startswith(WARNING_TEXT[W_LOW_SNR][0])
-        assert tip.splitlines()[1].startswith(WARNING_TEXT[W_AMBIGUOUS_EDGE][0])
+        assert tip.splitlines()[0].startswith(WARNING_TEXT[W_DROPPED_FRAME][0])
+        # A slug with no text is shown raw rather than dropped.
+        assert tip.splitlines()[1] == "not-a-known-slug"
 
     def test_every_warning_slug_has_human_text(self):
-        """A slug with no entry falls through to the UI raw. Keyed by the
-        imported constants so a rename breaks the import, but a NEW slug added
-        to core.edges would still slip through — this catches that."""
-        import core.edges as edges
+        """A slug with no entry falls through to the UI raw. These two are
+        every slug a Measurement can carry."""
+        from core.timing import W_DROPPED_FRAME
 
-        slugs = {v for k, v in vars(edges).items()
-                 if k.startswith("W_") and isinstance(v, str)}
-        assert slugs == set(WARNING_TEXT), "a warning slug has no human text"
+        assert set(WARNING_TEXT) == {W_NO_READING, W_DROPPED_FRAME}
+
+
+class TestNoReadingRows:
+    """A flash with no confident reading keeps its row, shows that it has no
+    number, and takes no part in the statistics or in Exclude."""
+
+    def test_the_row_shows_a_dash_and_no_reading(self, loaded):
+        load_arrays(loaded, _no_reading_arrays())
+        model = loaded._rise_results_model
+        assert model.rowCount() == 2
+        row = _row(model, 1)
+        assert row[COL_ORIG_FIRST] == "15"
+        assert row[COL_DISP_FIRST] == "—"
+        assert row["First (ms)"] == "no reading"
+
+    def test_its_exclude_cell_has_no_checkbox(self, loaded):
+        load_arrays(loaded, _no_reading_arrays())
+        model = loaded._rise_results_model
+        assert model.item(0, loaded._exclude_col).isCheckable()
+        assert not model.item(1, loaded._exclude_col).isCheckable()
+
+    def test_the_summary_skips_it(self, loaded):
+        load_arrays(loaded, _no_reading_arrays())
+        fps = loaded.reader.fps_effective
+        read = loaded.brightness_graph.get_pairs_for("rising", active="both")[0]
+        expected = f"{read.first_delta_ms(fps):.1f} ms"
+        assert [loaded._rise_summary_model.item(0, c).text() for c in range(1, 5)] == [expected] * 4
+
+    def test_a_panel_with_only_unread_flashes_shows_the_placeholder(self, loaded):
+        orig, _ = _no_reading_arrays()
+        load_arrays(loaded, (orig, np.full(len(orig), 20.0)))
+        assert loaded._rise_results_model.rowCount() == 2
+        assert [loaded._rise_summary_model.item(0, c).text() for c in range(1, 5)] == ["--.- ms"] * 4
+
+    def test_exclude_flagged_leaves_it_alone(self, loaded):
+        load_arrays(loaded, _no_reading_arrays())
+        # Nothing with a reading is flagged, so there is nothing to exclude.
+        assert not loaded.rise_exclude_flagged_btn.isEnabled()
+        loaded.rise_panel._on_exclude_flagged()
+        assert loaded._rise_excluded == set()
+
+    def test_exclude_flagged_takes_the_flagged_reading_and_not_the_unread(self, loaded):
+        # Gap 5 lies between frames 5 and 6: the rising flash 5 -> 7 spans it.
+        load_arrays(loaded, _no_reading_arrays(), dropped_gaps=(5,))
+        assert loaded.rise_exclude_flagged_btn.isEnabled()
+        loaded.rise_exclude_flagged_btn.click()
+        assert loaded._rise_excluded == {0}
+        assert not loaded.rise_exclude_flagged_btn.isEnabled()
+
+    def test_the_pairs_label_counts_them_apart(self, loaded):
+        load_arrays(loaded, _no_reading_arrays())
+        assert loaded.pairs_label.text() == "2 pairs  |  2 no confident reading"
+
+    def test_the_pairs_label_without_any(self, loaded):
+        load_arrays(loaded, _multi_pair_arrays())
+        assert loaded.pairs_label.text() == "6 pairs"
+
+    def test_the_unmatched_buttons_walk_them(self, loaded, qtbot):
+        analyze(loaded, qtbot)   # enables the buttons
+        load_arrays(loaded, _no_reading_arrays())
+        loaded.show_frame(0)
+        qtbot.mouseClick(loaded.next_unmatched_button, Qt.MouseButton.LeftButton)
+        assert loaded.timeline.current_frame == 15
+        qtbot.mouseClick(loaded.next_unmatched_button, Qt.MouseButton.LeftButton)
+        assert loaded.timeline.current_frame == 20
+        qtbot.mouseClick(loaded.prev_unmatched_button, Qt.MouseButton.LeftButton)
+        assert loaded.timeline.current_frame == 15
+
+    def test_the_playhead_on_one_tints_no_row(self, loaded):
+        load_arrays(loaded, _no_reading_arrays())
+        seen = []
+        loaded.brightness_graph.playhead_pair_changed.connect(seen.append)
+        loaded.brightness_graph.set_frame(5)
+        loaded.brightness_graph.set_frame(15)
+        assert seen[-1] is None
+
+
+class TestDetectionWarnings:
+    """What the detector could not read is said once, on the completion
+    notice."""
+
+    def test_no_source_transitions(self, loaded):
+        flat = np.full(60, 20.0)
+        finish(loaded, flat, flat, 0)
+        text = loaded.message_label.text()
+        assert text.startswith("Warning: no transitions of the source were found")
+        assert "Analysis complete" in text
+
+    def test_most_flashes_of_a_direction_unread(self, loaded):
+        orig, _ = _no_reading_arrays()
+        finish(loaded, orig, np.full(len(orig), 20.0), 0)
+        text = loaded.message_label.text()
+        assert text.startswith("Warning: ")
+        assert "have no confident reading" in text
+        assert "must each be longer than the latency" in text
+
+    def test_a_clean_clip_has_no_warning(self, loaded):
+        finish(loaded, *_multi_pair_arrays(), 0)
+        assert loaded.message_label.text().startswith("Analysis complete")
+
+    def test_an_edit_does_not_bring_it_back(self, loaded):
+        orig, _ = _no_reading_arrays()
+        finish(loaded, orig, np.full(len(orig), 20.0), 0)
+        loaded._post_message("something newer")
+        loaded.brightness_graph.set_manual_edits([])
+        assert loaded.message_label.text() == "something newer"
 
 
 class TestExcludeFlagged:
     def _load_flagged(self, win):
-        orig, disp = _per_pair_flagged_arrays()
-        win.brightness_graph.set_data(orig, disp, in_point=0)
-        win._results_polarity = "both"
-        win._update_results_table()
-        return win.brightness_graph.get_pairs_for("rising", active="both")
+        load_arrays(win, _multi_pair_arrays(), dropped_gaps=FLAGGING_GAP)
+        pairs = win.brightness_graph.get_pairs_for("rising", active="both")
+        assert [p.is_clean() for p in pairs] == [False, True, True]
+        return pairs
 
     def test_button_disabled_when_nothing_is_flagged(self, loaded, qtbot):
         analyze(loaded, qtbot)
@@ -1357,43 +1365,13 @@ class TestExcludeFlagged:
         assert not loaded.rise_exclude_flagged_btn.isEnabled()
 
 
-class TestEdgeSensitivityControl:
-    def test_disabled_until_a_file_is_loaded(self, window):
-        assert not window.edge_sigma_spin.isEnabled()
-
-    def test_enabled_after_analysis(self, loaded, qtbot):
-        analyze(loaded, qtbot)
-        assert loaded.edge_sigma_spin.isEnabled()
-
-    def test_changing_it_reaches_the_graph(self, loaded, qtbot):
-        analyze(loaded, qtbot)
-        loaded.edge_sigma_spin.setValue(7.5)
-        assert loaded.brightness_graph._sigma_k == pytest.approx(7.5)
-
-    def test_cli_value_is_applied(self, loaded):
-        args = SimpleNamespace(
-            fps=None, direction=None, roi_original=None, roi_display=None,
-            min_delta=None, min_spacing=None, max_latency=None, edge_sigma=5.5,
-            in_point=None, out_point=None,
-        )
-        loaded.apply_cli_args(args)
-        assert loaded.edge_sigma_spin.value() == pytest.approx(5.5)
-
-    def test_appears_in_the_generated_cli_command(self, loaded, qtbot):
-        analyze(loaded, qtbot)
-        loaded.edge_sigma_spin.setValue(4.5)
-        assert "--edge-sigma 4.5" in loaded._build_cli_command()
-
-
 # --------------------------------------------------- manual transition editing
 #
 # The review loop is the deliverable, so there is a test per binding: analyze,
 # walk the transitions with the arrow keys, correct what is wrong, and have the
 # corrections outlive every parameter change and the app itself.
 #
-# The synthetic clip's transitions are instantaneous, so first-light and
-# fully-lit coincide on every one of them — which makes it exactly the footage
-# the push rule (core.manual.set_frame) exists for.
+# A marker is one point: the first frame that shows the change.
 
 SHIFT = Qt.KeyboardModifier.ShiftModifier
 
@@ -1481,39 +1459,42 @@ class TestNudging:
     def test_shift_right_moves_the_marker_and_the_reported_latency(self, loaded, qtbot):
         reviewed(loaded, qtbot)
         target = loaded.brightness_graph.selection()
-        before_frames = loaded.brightness_graph.resolved_frames(target)
+        before_frames = loaded.brightness_graph.point_for(target).frame
         before_ms = loaded._rise_results_model.item(0, 5).text()
 
         qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)
 
-        after = loaded.brightness_graph.resolved_frames(target)
-        assert after[0] == before_frames[0] + 1
+        after = loaded.brightness_graph.point_for(target).frame
+        assert after == before_frames + 1
         assert loaded._rise_results_model.item(0, 5).text() != before_ms
 
     def test_the_playhead_follows_the_marker(self, loaded, qtbot):
         reviewed(loaded, qtbot)
         qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)
         target = loaded.brightness_graph.selection()
-        moved = loaded.brightness_graph.resolved_frames(target)[0]
+        moved = loaded.brightness_graph.point_for(target).frame
         assert loaded.timeline.current_frame == moved
 
-    def test_a_coincident_transition_moves_as_one(self, loaded, qtbot):
-        """first == full on every transition in this clip, so nudging
-        first-light right has to carry fully-lit with it or the key is dead."""
+    def test_shift_up_and_down_do_nothing(self, loaded, qtbot):
+        """They chose between a transition's two points when it had two. They
+        must not fall through to plain Up/Down and walk the selection away."""
         reviewed(loaded, qtbot)
         target = loaded.brightness_graph.selection()
-        first, full = loaded.brightness_graph.resolved_frames(target)
-        assert first == full
-        qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)
-        assert loaded.brightness_graph.resolved_frames(target) == (first + 1, full + 1)
-        assert "pushed" in loaded.message_label.text()
-
-    def test_shift_down_and_up_switch_ends(self, loaded, qtbot):
-        reviewed(loaded, qtbot)
+        frame = loaded.timeline.current_frame
         qtbot.keyClick(loaded, Qt.Key.Key_Down, SHIFT)
-        assert loaded.brightness_graph.selection().which == "full"
         qtbot.keyClick(loaded, Qt.Key.Key_Up, SHIFT)
-        assert loaded.brightness_graph.selection().which == "first"
+        assert loaded.brightness_graph.selection() == target
+        assert loaded.timeline.current_frame == frame
+
+    def test_a_display_marker_nudges_too(self, loaded, qtbot):
+        reviewed(loaded, qtbot)
+        qtbot.keyClick(loaded, Qt.Key.Key_Down)
+        target = loaded.brightness_graph.selection()
+        assert target.roi == "display"
+        before = loaded.brightness_graph.point_for(target).frame
+        qtbot.keyClick(loaded, Qt.Key.Key_Left, SHIFT)
+        point = loaded.brightness_graph.point_for(target)
+        assert (point.frame, point.auto, point.manual) == (before - 1, before, True)
 
     def test_m_snaps_the_marker_to_the_playhead(self, loaded, qtbot):
         """The fast path when a marker is badly placed: scrub to the frame that
@@ -1522,7 +1503,7 @@ class TestNudging:
         target = loaded.brightness_graph.selection()
         loaded.show_frame(loaded.timeline.current_frame - 3)
         qtbot.keyClick(loaded, Qt.Key.Key_M)
-        assert loaded.brightness_graph.resolved_frames(target)[0] == loaded.timeline.current_frame
+        assert loaded.brightness_graph.point_for(target).frame == loaded.timeline.current_frame
 
     def test_nudging_with_nothing_selected_only_says_so(self, loaded, qtbot):
         analyze(loaded, qtbot)
@@ -1540,10 +1521,10 @@ class TestNudging:
     def test_reset_restores_the_measured_frames(self, loaded, qtbot):
         reviewed(loaded, qtbot)
         target = loaded.brightness_graph.selection()
-        before = loaded.brightness_graph.resolved_frames(target)
+        before = loaded.brightness_graph.point_for(target).frame
         qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)
         loaded._reset_selected()
-        assert loaded.brightness_graph.resolved_frames(target) == before
+        assert loaded.brightness_graph.point_for(target).frame == before
         assert loaded._manual_edits == []
 
     def test_reset_all_discards_everything(self, loaded, qtbot):
@@ -1596,6 +1577,18 @@ class TestDeleteTransition:
         assert len(g.get_pairs()) == before
         assert loaded._manual_edits == []
 
+    def test_delete_on_a_display_marker_only_says_what_to_do(self, loaded, qtbot):
+        reviewed(loaded, qtbot)
+        qtbot.keyClick(loaded, Qt.Key.Key_Down)
+        assert loaded.brightness_graph.selection().roi == "display"
+        before = list(loaded.brightness_graph.get_pairs())
+        qtbot.keyClick(loaded, Qt.Key.Key_Delete)
+        assert loaded.brightness_graph.get_pairs() == before
+        assert loaded._manual_edits == []
+        text = loaded.message_label.text()
+        assert "Move it" in text and "Exclude" in text
+        assert loaded.edit_panel.delete_btn.text() != "Restore"
+
     def test_a_deleted_transition_stays_selected_so_it_can_be_undone(self, loaded, qtbot):
         reviewed(loaded, qtbot)
         qtbot.keyClick(loaded, Qt.Key.Key_Delete)
@@ -1629,11 +1622,12 @@ class TestOriginalIsCalledOriginal:
 
 
 class TestEditPanelReadout:
-    def test_the_panel_shows_both_ends_and_the_automatic_value(self, loaded, qtbot):
+    def test_the_panel_shows_the_frame_and_the_automatic_value(self, loaded, qtbot):
         reviewed(loaded, qtbot)
+        assert "auto" not in loaded.edit_panel.first_label.text()
         qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)
         assert "first-light" in loaded.edit_panel.first_label.text()
-        assert "fully-lit" in loaded.edit_panel.full_label.text()
+        assert not hasattr(loaded.edit_panel, "full_label")
         # The automatic frame is shown beside the chosen one, which is what
         # makes Reset a meaningful offer.
         assert "auto" in loaded.edit_panel.first_label.text()
@@ -1645,15 +1639,15 @@ class TestEditPanelReadout:
     def test_the_panel_buttons_do_what_the_keys_do(self, loaded, qtbot):
         reviewed(loaded, qtbot)
         target = loaded.brightness_graph.selection()
-        before = loaded.brightness_graph.resolved_frames(target)
+        before = loaded.brightness_graph.point_for(target).frame
         loaded.edit_panel.nudge_fwd_btn.click()
-        assert loaded.brightness_graph.resolved_frames(target)[0] == before[0] + 1
+        assert loaded.brightness_graph.point_for(target).frame == before + 1
 
 
 class TestExclusionsSurviveANudge:
     def test_a_nudge_keeps_the_exclude_ticks(self, loaded, qtbot):
-        """Pairing keys on anchors, which nudging never touches, so the
-        positional exclusion indices still mean what they meant. Clearing them
+        """A flash is known by the detector's frames, which nudging never
+        touches, so the positional exclusion indices still mean what they meant. Clearing them
         on every keypress would make the two features unusable together."""
         reviewed(loaded, qtbot)
         loaded._rise_results_model.item(0, loaded._exclude_col).setCheckState(
@@ -1663,7 +1657,7 @@ class TestExclusionsSurviveANudge:
         assert loaded._rise_excluded == {0}
 
     def test_a_deletion_clears_them(self, loaded, qtbot):
-        """A deletion genuinely re-pairs, so a position no longer means what it
+        """A deletion removes a flash, so a position no longer means what it
         did and the ticks have to go."""
         reviewed(loaded, qtbot)
         loaded._rise_results_model.item(0, loaded._exclude_col).setCheckState(
@@ -1684,7 +1678,7 @@ class TestSidecar:
         state = load_session(loaded.reader.metadata.path)
         assert state is not None
         assert state.roi_original == (ROI_ORIG.x, ROI_ORIG.y, ROI_ORIG.width, ROI_ORIG.height)
-        assert state.min_spacing == loaded.spacing_spin.value()
+        assert state.fps == loaded.fps_spin.value()
 
     def test_manual_edits_are_written(self, loaded, qtbot):
         reviewed(loaded, qtbot)
@@ -1696,58 +1690,46 @@ class TestSidecar:
     def test_reopening_restores_settings_and_edits(self, loaded, qtbot, synth_video):
         reviewed(loaded, qtbot)
         qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)
-        loaded.spacing_spin.setValue(4)
+        loaded.fps_spin.setValue(48.0)
         loaded._save_sidecar()
         edits = list(loaded._manual_edits)
 
         loaded.open_file(synth_video)
         assert loaded._manual_edits == edits
-        assert loaded.spacing_spin.value() == 4
+        assert loaded.fps_spin.value() == 48.0
         assert loaded.frame_view.get_roi("original") == ROI_ORIG
         # Restoring must not start a decode pass on its own.
         assert loaded._extractor is None
         assert loaded.brightness_graph.get_pairs() == []
 
-    def test_a_restored_threshold_survives_the_auto_computation(self, loaded, qtbot, synth_video):
-        """A saved Min Δ is a decision, not a default: the auto-compute at the
-        end of extraction must not overwrite it."""
-        analyze(loaded, qtbot)
-        loaded.delta_spin.setValue(33)
-        loaded._save_sidecar()
-
-        loaded.open_file(synth_video)
-        loaded.frame_view.set_roi("original", ROI_ORIG)
-        loaded.frame_view.set_roi("display", ROI_DISP)
-        analyze(loaded, qtbot)
-        assert loaded.delta_spin.value() == 33
-
     def test_a_cli_flag_beats_the_sidecar_and_omitted_ones_come_from_it(
         self, loaded, qtbot, synth_video
     ):
         analyze(loaded, qtbot)
-        loaded.delta_spin.setValue(33)
-        loaded.spacing_spin.setValue(7)
+        loaded.fps_spin.setValue(48.0)
+        loaded.timeline.set_in_point(7)
         loaded._save_sidecar()
 
         loaded.open_file(synth_video)
-        loaded.apply_cli_args(cli_args(min_delta=41))
-        assert loaded.delta_spin.value() == 41   # the flag the user typed
-        assert loaded.spacing_spin.value() == 7  # the one they didn't
+        loaded.apply_cli_args(cli_args(fps=120.0))
+        assert loaded.fps_spin.value() == 120.0   # the flag the user typed
+        assert loaded.timeline.in_point == 7      # the one they didn't
 
     def test_no_sidecar_neither_reads_nor_writes(self, window, qtbot, synth_video):
         window.open_file(synth_video)
         window.frame_view.set_roi("original", ROI_ORIG)
         window.frame_view.set_roi("display", ROI_DISP)
         analyze(window, qtbot)
+        window.timeline.set_in_point(4)
         window._save_sidecar()
-        assert sidecar_path_for(synth_video).exists()
+        assert load_session(synth_video).in_point == 4
 
         window.set_sidecar_enabled(False)
-        window.spacing_spin.setValue(9)
         window.open_file(synth_video)
-        assert window.spacing_spin.value() == 9   # not overwritten by the file
+        assert window.timeline.in_point == 0      # the file's 4 was not read
+        window.timeline.set_in_point(9)
         window._save_sidecar()
-        assert load_session(synth_video).min_spacing != 9
+        assert load_session(synth_video).in_point == 4   # and nothing written
 
     def test_an_unwritable_location_is_reported_not_raised(self, loaded, qtbot, monkeypatch):
         """A read-only card or a vanished network share must not interrupt a
@@ -1790,71 +1772,49 @@ class TestEditPanelEdgeCases:
         assert loaded._selection_info() is not None
         assert loaded.edit_panel.title_label.text() != "No transition selected"
 
-    def test_switching_ends_on_a_deleted_transition_does_not_crash(self, loaded, qtbot):
-        reviewed(loaded, qtbot)
-        qtbot.keyClick(loaded, Qt.Key.Key_Delete)
-        qtbot.keyClick(loaded, Qt.Key.Key_Down, SHIFT)
-        qtbot.keyClick(loaded, Qt.Key.Key_Up, SHIFT)
-        assert loaded.brightness_graph.selection() is not None
-
-
-def _false_read_arrays():
-    """Source steps at 95. Display steps at 100 (+180, the real transition) and
-    again at 103 (+8, a false read). At Min DeltaBrightness 6 both display steps
-    are detected; at 9 and above, and at the auto value of 19, only the real
-    one is."""
-    orig = np.concatenate([np.full(95, 20.0), np.full(105, 200.0)])
-    disp = np.concatenate([np.full(100, 20.0), np.full(3, 200.0), np.full(97, 208.0)])
-    return orig, disp
+def _three_flash_arrays(shift=0):
+    """Source: dark 10, bright 10, three times over, moved `shift` frames
+    later; the display three frames behind it. Rising at 10, 30, 50."""
+    orig = np.array(([20.0] * 10 + [220.0] * 10) * 3 + [20.0] * 10)
+    return np.roll(orig, shift), np.roll(orig, shift + 3)
 
 
 class TestManualEditStaysOnItsTransition:
-    """Regression: with a false read deleted three frames after a real display
-    transition, re-running the analysis or moving Min DeltaBrightness away and
-    back moved the deletion onto the real transition."""
+    """A deleted flash stays deleted, and stays the same flash, when the clip
+    is analyzed again."""
 
-    DELETED = [ManualEdit("display", "rising", 103, deleted=True)]
+    DELETED = [ManualEdit("original", "rising", 30, deleted=True)]
 
     def _reviewed(self, win):
-        win.delta_spin.setValue(6)
-        win._on_extract_finished(*_false_read_arrays(), 0)
+        finish(win, *_three_flash_arrays(), 0)
         g = win.brightness_graph
-        assert g._rise_disp_frames == [100, 103]
-        assert g.select_frame(103)
+        assert self._pairs(win) == [(10, 13), (30, 33), (50, 53)]
+        assert g.select_frame(30)
         win._delete_selected()
         assert win._manual_edits == self.DELETED
-        assert self._pairs(win) == [(95, 100)]
+        assert self._pairs(win) == [(10, 13), (50, 53)]
         return g
 
     @staticmethod
     def _pairs(win):
         return [
-            (p.orig_frame, p.disp_frame)
+            (p.orig_first_frame(), p.disp_first_frame())
             for p in win.brightness_graph.get_pairs_for("rising")
         ]
 
     def test_reanalysis_keeps_the_edit(self, loaded, qtbot):
         g = self._reviewed(loaded)
-        loaded._on_extract_finished(*_false_read_arrays(), 0)
+        finish(loaded, *_three_flash_arrays(), 0)
         assert loaded._manual_edits == self.DELETED
         assert g.get_manual_edits() == self.DELETED
-        assert self._pairs(loaded) == [(95, 100)]
+        assert self._pairs(loaded) == [(10, 13), (50, 53)]
 
-    def test_delta_away_and_back_keeps_the_edit(self, loaded, qtbot):
+    def test_the_controller_follows_a_transition_that_moved(self, loaded, qtbot):
         g = self._reviewed(loaded)
-        loaded.delta_spin.setValue(9)
-        assert self._pairs(loaded) == [(95, 100)]
-        loaded.delta_spin.setValue(6)
-        assert loaded._manual_edits == self.DELETED
-        assert g.get_manual_edits() == self.DELETED
-        assert self._pairs(loaded) == [(95, 100)]
-
-    def test_typing_a_delta_digit_by_digit_keeps_the_edit(self, loaded, qtbot):
-        self._reviewed(loaded)
-        for value in (2, 25, 6):
-            loaded.delta_spin.setValue(value)
-            assert loaded._manual_edits == self.DELETED
-        assert self._pairs(loaded) == [(95, 100)]
+        finish(loaded, *_three_flash_arrays(shift=2), 0)
+        moved = [ManualEdit("original", "rising", 32, deleted=True)]
+        assert loaded._manual_edits == moved == g.get_manual_edits()
+        assert self._pairs(loaded) == [(12, 15), (52, 55)]
 
     def test_opening_a_file_resets_the_previous_anchors(self, loaded, qtbot, synth_video):
         self._reviewed(loaded)
@@ -1873,80 +1833,15 @@ class TestAnalysisIsOnePass:
     def test_pairs_updated_fires_once_per_analysis(self, loaded, qtbot):
         loaded._results_polarity = "both"
         fired = self._count(loaded)
-        loaded._on_extract_finished(*_multi_pair_arrays(), 0)
+        finish(loaded, *_multi_pair_arrays(), 0)
         assert len(fired) == 1
         assert loaded._rise_results_model.rowCount() == 3
-
-    def test_pairs_updated_fires_once_with_user_set_parameters(self, loaded, qtbot):
-        loaded.delta_spin.setValue(6)
-        loaded.max_latency_spin.setValue(12)
-        fired = self._count(loaded)
-        loaded._on_extract_finished(*_false_read_arrays(), 0)
-        assert len(fired) == 1
-        assert loaded.brightness_graph.get_delta() == 6.0
-        assert loaded.brightness_graph.get_max_latency() == 12
-        assert loaded.max_latency_spin.value() == 12
-
-    def test_auto_values_are_unchanged(self, loaded, qtbot):
-        """Auto delta is 10% of the range, rounded; auto max latency is half
-        the original period at that delta."""
-        orig, disp = _multi_pair_arrays()
-        loaded._on_extract_finished(orig, disp, 0)
-        g = loaded.brightness_graph
-        expected_delta = float(int(round(max(
-            5.0, 0.1 * (max(orig.max(), disp.max()) - min(orig.min(), disp.min()))))))
-        assert g.get_delta() == expected_delta
-        assert loaded.delta_spin.value() == int(expected_delta)
-        rises = g._rise_orig_frames
-        period = (rises[-1] - rises[0]) / (len(rises) - 1)
-        assert g.get_max_latency() == round(0.5 * period)
-        assert loaded.max_latency_spin.value() == g.get_max_latency()
-        assert loaded._delta_user_set is False
-        assert loaded._max_latency_user_set is False
-
-    def test_cli_values_outrank_user_set_ones_once(self, loaded, qtbot):
-        loaded.delta_spin.setValue(30)
-        loaded.max_latency_spin.setValue(12)
-        loaded._cli_args = SimpleNamespace(min_delta=6, max_latency=4)
-        loaded._on_extract_finished(*_false_read_arrays(), 0)
-        g = loaded.brightness_graph
-        assert (g.get_delta(), g.get_max_latency()) == (6.0, 4)
-        assert (loaded.delta_spin.value(), loaded.max_latency_spin.value()) == (6, 4)
-        assert loaded._cli_args.min_delta is None
-        assert loaded._cli_args.max_latency is None
 
 
 class TestOutOfRangeSettings:
     """A value a spinbox cannot show must not be the one analysis runs at."""
 
-    def test_cli_values_past_the_spinbox_range_run_at_what_is_shown(self, loaded, qtbot):
-        """Regression: --min-delta 300 detected at 300 while the spinbox showed
-        255, and --max-latency 20000 paired at 20000 while it showed 9999; the
-        sidecar then saved the displayed values, so a reopen measured
-        differently from the session that wrote it."""
-        loaded.apply_cli_args(cli_args(min_delta=300, max_latency=20000))
-        text = loaded.message_label.text()
-        assert "--min-delta 300 is out of range and was clamped to 255" in text
-        assert "--max-latency 20000 is out of range and was clamped to 9999" in text
-
-        loaded._on_extract_finished(*_multi_pair_arrays(), 0)
-        g = loaded.brightness_graph
-        assert (g.get_delta(), g.get_max_latency()) == (255.0, 9999)
-        assert (loaded.delta_spin.value(), loaded.max_latency_spin.value()) == (255, 9999)
-
-    def test_a_raw_cli_namespace_is_clamped_at_analysis_too(self, loaded, qtbot):
-        loaded._cli_args = SimpleNamespace(min_delta=0, max_latency=-5)
-        loaded._on_extract_finished(*_multi_pair_arrays(), 0)
-        g = loaded.brightness_graph
-        assert (g.get_delta(), g.get_max_latency()) == (1.0, 0)
-        assert (loaded.delta_spin.value(), loaded.max_latency_spin.value()) == (1, 0)
-
     @pytest.mark.parametrize("flag, value, shown, spin", [
-        ("min_delta", 300, "255", "delta_spin"),
-        ("min_delta", 0, "1", "delta_spin"),
-        ("min_spacing", 50000, "9999", "spacing_spin"),
-        ("edge_sigma", 99.0, "20.0", "edge_sigma_spin"),
-        ("max_latency", -3, "0", "max_latency_spin"),
         ("fps", 50000.0, "20000.0", "fps_spin"),
         ("fps", 0.0, "1.0", "fps_spin"),
     ])
@@ -1960,20 +1855,19 @@ class TestOutOfRangeSettings:
         assert str(getattr(loaded, spin).value()) == shown
 
     def test_a_clamped_saved_value_is_not_blamed_on_the_command_line(self, loaded):
-        loaded._apply_settings(cli_args(min_spacing=50000), source="sidecar")
+        loaded._apply_settings(cli_args(fps=50000.0), source="sidecar")
         text = loaded.message_label.text()
-        assert "the saved min-spacing 50000 is out of range and was clamped to 9999" in text
-        assert "--min-spacing" not in text
+        assert "the saved fps 50000.0 is out of range and was clamped to 20000.0" in text
+        assert "--fps" not in text
 
     def test_in_range_values_produce_no_warning(self, loaded):
-        loaded.apply_cli_args(cli_args(
-            fps=239.76, min_delta=22, min_spacing=6, edge_sigma=2.5, max_latency=120))
+        loaded.apply_cli_args(cli_args(fps=239.76, in_point=3, out_point=30))
         assert "Warning" not in loaded.message_label.text()
         assert "clamped" not in loaded.message_label.text()
 
     def test_a_value_too_big_for_a_c_int_is_clamped_not_raised(self, loaded):
-        loaded.apply_cli_args(cli_args(min_delta=10**20, fps=float("inf")))
-        assert loaded.delta_spin.value() == 255
+        loaded.apply_cli_args(cli_args(in_point=10**20, fps=float("inf")))
+        assert loaded.timeline.in_point < loaded.timeline.out_point
         assert loaded.fps_spin.value() == 20000.0
 
     def test_a_nan_fps_is_ignored_and_reported(self, loaded):
@@ -1995,11 +1889,11 @@ class TestSidecarFlush:
         """Regression: closeEvent never flushed the debounce timer."""
         analyze(loaded, qtbot)
         loaded._save_sidecar()
-        loaded.spacing_spin.setValue(5)
+        loaded.fps_spin.setValue(48.0)
         assert _pending(loaded)
-        assert load_session(synth_video).min_spacing != 5
+        assert load_session(synth_video).fps != 48.0
         loaded.close()
-        assert load_session(synth_video).min_spacing == 5
+        assert load_session(synth_video).fps == 48.0
         assert not _pending(loaded)
 
     def test_closing_with_nothing_pending_writes_nothing(self, loaded, qtbot, synth_video):
@@ -2017,7 +1911,7 @@ class TestSidecarFlush:
         shutil.copyfile(synth_video, other)
         reviewed(loaded, qtbot)
         qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)
-        loaded.spacing_spin.setValue(2)
+        loaded.fps_spin.setValue(48.0)
         edits = list(loaded._manual_edits)
         assert edits and _pending(loaded)
         assert not sidecar_path_for(synth_video).exists()
@@ -2027,7 +1921,7 @@ class TestSidecarFlush:
         def check():
             state = load_session(synth_video)
             assert state is not None
-            assert state.min_spacing == 2
+            assert state.fps == 48.0
             assert state.manual_edits == edits
             # The old clip's state, not the cleared state of the teardown.
             assert state.roi_original == (
@@ -2044,9 +1938,9 @@ class TestSidecarFlush:
         self, loaded, qtbot, synth_video
     ):
         analyze(loaded, qtbot)
-        loaded.spacing_spin.setValue(3)
+        loaded.fps_spin.setValue(48.0)
         loaded.open_file(synth_video)
-        assert loaded.spacing_spin.value() == 3
+        assert loaded.fps_spin.value() == 48.0
         assert loaded.frame_view.get_roi("original") == ROI_ORIG
         qtbot.wait(700)
         assert load_session(synth_video).roi_original is not None
@@ -2057,72 +1951,6 @@ class TestSidecarFlush:
             "ui.main_window.QMessageBox.warning", lambda *a, **k: None)
         loaded.open_file("/nonexistent/nope.mp4")
         assert _pending(loaded) and loaded._analyzed_once
-
-
-class TestAutoThresholdsStayAuto:
-    def test_auto_thresholds_are_saved_as_unset(self, loaded, qtbot, synth_video):
-        """Regression: an auto-computed Min Δ / Max Latency was saved as a
-        number, which a reopen restored as a user decision and pinned."""
-        analyze(loaded, qtbot)
-        loaded._save_sidecar()
-        state = load_session(synth_video)
-        assert state.min_delta is None and state.max_latency is None
-
-        loaded.open_file(synth_video)
-        assert loaded._delta_user_set is False
-        assert loaded._max_latency_user_set is False
-
-    def test_a_reopened_auto_session_recomputes_like_the_original(self, loaded, qtbot, synth_video):
-        analyze(loaded, qtbot)
-        loaded._save_sidecar()
-        loaded.open_file(synth_video)
-        # Different data on the second analysis: a pinned threshold would keep
-        # the first session's numbers.
-        orig, disp = _multi_pair_arrays()
-        loaded._on_extract_finished(orig * 0.5, disp * 0.5, 0)
-        g = loaded.brightness_graph
-        assert g.get_delta() == float(int(round(g.auto_delta(orig * 0.5, disp * 0.5))))
-        assert g.get_max_latency() == 6   # half the 12-frame period
-        assert loaded._delta_user_set is False
-
-    def test_user_set_thresholds_are_still_saved_and_restored_pinned(
-        self, loaded, qtbot, synth_video
-    ):
-        analyze(loaded, qtbot)
-        loaded.delta_spin.setValue(33)
-        loaded.max_latency_spin.setValue(4)
-        loaded._save_sidecar()
-        state = load_session(synth_video)
-        assert (state.min_delta, state.max_latency) == (33, 4)
-
-        loaded.open_file(synth_video)
-        assert loaded._delta_user_set and loaded._max_latency_user_set
-        analyze(loaded, qtbot)
-        assert (loaded.delta_spin.value(), loaded.max_latency_spin.value()) == (33, 4)
-
-    def test_cli_thresholds_are_saved_pinned(self, loaded, qtbot, synth_video):
-        loaded.apply_cli_args(cli_args(min_delta=41, max_latency=7))
-        analyze(loaded, qtbot)
-        loaded._save_sidecar()
-        state = load_session(synth_video)
-        assert (state.min_delta, state.max_latency) == (41, 7)
-
-    def test_a_sidecar_from_an_older_build_still_loads_pinned(self, loaded, synth_video):
-        """Older sidecars always carry numbers and no fingerprint; they keep
-        meaning what they meant."""
-        sidecar_path_for(synth_video).write_text(
-            json.dumps({"version": SIDECAR_VERSION, "min_delta": 20, "max_latency": 9}),
-            encoding="utf-8",
-        )
-        loaded.open_file(synth_video)
-        assert loaded._delta_user_set and loaded._max_latency_user_set
-        assert (loaded.delta_spin.value(), loaded.max_latency_spin.value()) == (20, 9)
-
-    def test_show_cli_still_prints_the_auto_values_in_effect(self, loaded, qtbot):
-        analyze(loaded, qtbot)
-        cmd = loaded._build_cli_command()
-        assert f"--min-delta {loaded.delta_spin.value()}" in cmd
-        assert f"--max-latency {loaded.max_latency_spin.value()}" in cmd
 
 
 def _rewrite_sidecar(video_path, **changes):
@@ -2139,7 +1967,7 @@ class TestSidecarBelongsToTheFootage:
     def _saved_review(self, win, qtbot):
         reviewed(win, qtbot)
         qtbot.keyClick(win, Qt.Key.Key_Right, SHIFT)
-        win.spacing_spin.setValue(4)
+        win.fps_spin.setValue(48.0)
         # The debounce has fired: nothing is pending, so the open_file that
         # follows has nothing to flush over the file the test is about to edit.
         win._sidecar_timer.stop()
@@ -2158,14 +1986,13 @@ class TestSidecarBelongsToTheFootage:
         """Regression: a different video with the same filename silently
         inherited the old ROIs and frame-numbered manual edits."""
         self._saved_review(loaded, qtbot)
-        foreign = _rewrite_sidecar(synth_video, clip={"size_bytes": 1}, min_spacing=77)
+        foreign = _rewrite_sidecar(synth_video, clip={"size_bytes": 1}, fps=77.0)
 
         loaded.open_file(synth_video)
         assert loaded._manual_edits == []
         assert loaded.frame_view.get_roi("original") is None
         assert loaded.frame_view.get_roi("display") is None
-        assert loaded.spacing_spin.value() != 77
-        assert loaded._delta_user_set is False
+        assert loaded.fps_spin.value() != 77.0
         # Opening alone neither touches the file nor creates a backup.
         assert sidecar_path_for(synth_video).read_text(encoding="utf-8") == foreign
         assert not backup_path_for(synth_video).exists()
@@ -2188,7 +2015,7 @@ class TestSidecarBelongsToTheFootage:
         self, loaded, qtbot, synth_video
     ):
         self._saved_review(loaded, qtbot)
-        foreign = _rewrite_sidecar(synth_video, clip={"size_bytes": 1}, min_spacing=77)
+        foreign = _rewrite_sidecar(synth_video, clip={"size_bytes": 1}, fps=77.0)
         backup_path_for(synth_video).write_text("an older backup", encoding="utf-8")
 
         loaded.open_file(synth_video)
@@ -2200,17 +2027,17 @@ class TestSidecarBelongsToTheFootage:
         assert backup_path_for(synth_video).read_text(encoding="utf-8") == foreign
         state = load_session(synth_video)
         assert belongs_to(state, loaded._clip_fingerprint())
-        assert state.min_spacing != 77 and state.manual_edits == []
+        assert state.fps != 77.0 and state.manual_edits == []
         assert loaded._sidecar_is_foreign is False
 
         # Later saves belong to this footage and leave the backup alone.
-        loaded.spacing_spin.setValue(8)
+        loaded.fps_spin.setValue(64.0)
         loaded._save_sidecar()
         assert backup_path_for(synth_video).read_text(encoding="utf-8") == foreign
 
         loaded.open_file(synth_video)
         assert loaded._sidecar_is_foreign is False
-        assert loaded.spacing_spin.value() == 8
+        assert loaded.fps_spin.value() == 64.0
 
     def test_failing_to_move_it_aside_is_reported_and_overwrites_nothing(
         self, loaded, qtbot, synth_video, monkeypatch
@@ -2242,6 +2069,162 @@ class TestSidecarBelongsToTheFootage:
         loaded._save_sidecar()
         assert sidecar_path_for(synth_video).read_text(encoding="utf-8") == foreign
         assert not backup_path_for(synth_video).exists()
+
+
+def _write_0_2_sidecar(win, synth_video, **overrides):
+    """Put a 0.2.x sidecar for the synthetic clip beside it and return its
+    text. The clip's source rises at 10 and falls at 25; the display follows
+    three frames later.
+
+    Its edits: the Display rising marker moved from 13 to 12; the Original
+    falling marker, which 0.2.x anchored a frame late at 26, moved to 24; and
+    one deleted Display transition."""
+    clip = win._clip_fingerprint()
+    payload = json.loads(sidecar_0_2_text(
+        clip={"frame_count": clip.frame_count, "width": clip.width,
+              "height": clip.height, "size_bytes": clip.size_bytes},
+        edits=[
+            {"roi": "display", "polarity": "rising", "anchor_frame": 13,
+             "first_frame": 12, "full_frame": 12, "deleted": False},
+            {"roi": "original", "polarity": "falling", "anchor_frame": 26,
+             "first_frame": 24, "full_frame": 27, "deleted": False},
+            {"roi": "display", "polarity": "falling", "anchor_frame": 28,
+             "first_frame": None, "full_frame": None, "deleted": True},
+        ],
+    ))
+    payload.update(
+        fps=48.0, direction="both", in_point=2, out_point=38,
+        roi_original=[ROI_ORIG.x, ROI_ORIG.y, ROI_ORIG.width, ROI_ORIG.height],
+        roi_display=[ROI_DISP.x, ROI_DISP.y, ROI_DISP.width, ROI_DISP.height],
+    )
+    payload.update(overrides)
+    text = json.dumps(payload, indent=2)
+    sidecar_path_for(synth_video).write_text(text, encoding="utf-8")
+    return text
+
+
+class TestSidecarFromVersion02:
+    """A sidecar written by 0.2.x: what still applies is restored, what does
+    not is named, and the file is kept as .bak once this version saves."""
+
+    def test_what_still_applies_is_restored(self, window, synth_video):
+        window.open_file(synth_video)
+        _write_0_2_sidecar(window, synth_video)
+        window.open_file(synth_video)
+        assert window.fps_spin.value() == 48.0
+        assert window.frame_view.get_roi("original") == ROI_ORIG
+        assert window.frame_view.get_roi("display") == ROI_DISP
+        assert window.polarity_combo.currentData() == "both"
+        assert (window.timeline.in_point, window.timeline.out_point) == (2, 38)
+        # Restoring starts no analysis.
+        assert window._extractor is None
+        assert window.brightness_graph.get_pairs() == []
+
+    def test_the_notice_says_what_was_ignored_and_dropped(self, window, synth_video):
+        window.open_file(synth_video)
+        _write_0_2_sidecar(window, synth_video)
+        window.open_file(synth_video)
+        text = window.message_label.text()
+        assert text.startswith(
+            "Warning: Min Spacing, Edge Sensitivity, Max Latency are no longer "
+            "used and were ignored; 1 deleted transition was dropped")
+        assert "Restored settings from synth.mp4.latency.json (2 manual edits)" in text
+        assert "will be kept as synth.mp4.latency.json.bak" in text
+        assert MESSAGE_COLORS["warning"] in window.message_label.styleSheet()
+
+    def test_a_setting_that_was_automatic_is_not_named(self, window, synth_video):
+        window.open_file(synth_video)
+        _write_0_2_sidecar(window, synth_video, max_latency=None, min_delta=14)
+        window.open_file(synth_video)
+        text = window.message_label.text()
+        assert "Min ΔBrightness, Min Spacing, Edge Sensitivity are no longer" in text
+        assert "Max Latency" not in text
+
+    def test_with_nothing_to_report_it_is_a_plain_notice(self, window, synth_video):
+        window.open_file(synth_video)
+        _write_0_2_sidecar(
+            window, synth_video, min_delta=None, min_spacing=None,
+            edge_sigma=None, max_latency=None, manual_edits=[])
+        window.open_file(synth_video)
+        text = window.message_label.text()
+        assert text.startswith("Restored settings from synth.mp4.latency.json. ")
+        assert "will be kept as synth.mp4.latency.json.bak" in text
+        assert "Warning" not in text
+
+    def test_opening_alone_leaves_the_file_as_it_was(self, window, synth_video):
+        window.open_file(synth_video)
+        old = _write_0_2_sidecar(window, synth_video)
+        window.open_file(synth_video)
+        window._save_sidecar()   # nothing analyzed yet: writes nothing
+        assert sidecar_path_for(synth_video).read_text(encoding="utf-8") == old
+        assert not backup_path_for(synth_video).exists()
+
+    def test_moved_markers_are_rebound_on_the_first_analyze(self, window, qtbot, synth_video):
+        window.open_file(synth_video)
+        _write_0_2_sidecar(window, synth_video)
+        window.open_file(synth_video)
+        analyze(window, qtbot)
+        # The Original falling edit was anchored at 26 by 0.2.x; this
+        # detector's frame for that transition is 25, and the edit follows.
+        assert window._manual_edits == [
+            ManualEdit("display", "rising", 13, first_frame=12, full_frame=12),
+            ManualEdit("original", "falling", 25, first_frame=24, full_frame=27),
+        ]
+        rise = window.brightness_graph.get_pairs_for("rising")[0]
+        fall = window.brightness_graph.get_pairs_for("falling")[0]
+        assert (rise.orig_first_frame(), rise.disp_first_frame()) == (10, 12)
+        assert (fall.orig_first_frame(), fall.disp_first_frame()) == (24, 28)
+        for model in (window._rise_results_model, window._fall_results_model):
+            assert model.item(0, window._manual_col).text() == "✎"
+
+    def test_the_old_file_is_kept_as_bak_before_the_first_save(
+        self, window, qtbot, synth_video
+    ):
+        window.open_file(synth_video)
+        old = _write_0_2_sidecar(window, synth_video)
+        backup_path_for(synth_video).write_text("an older backup", encoding="utf-8")
+        window.open_file(synth_video)
+        assert window._sidecar_is_old
+        analyze(window, qtbot)
+        window._sidecar_timer.stop()
+        window._save_sidecar()
+
+        assert backup_path_for(synth_video).read_text(encoding="utf-8") == old
+        raw = json.loads(sidecar_path_for(synth_video).read_text(encoding="utf-8"))
+        assert raw["version"] == SIDECAR_VERSION == 2
+        assert raw["detector"] == "v1"
+        assert "min_spacing" not in raw
+        assert len(raw["manual_edits"]) == 2
+        assert window._sidecar_is_old is False
+
+        # Later saves are this version's own and leave the backup alone.
+        window.fps_spin.setValue(64.0)
+        window._save_sidecar()
+        assert backup_path_for(synth_video).read_text(encoding="utf-8") == old
+
+        window.open_file(synth_video)
+        assert window._sidecar_is_old is False
+        assert window.fps_spin.value() == 64.0
+        assert "no longer used" not in window.message_label.text()
+        assert ".bak" not in window.message_label.text()
+
+    def test_failing_to_move_it_aside_overwrites_nothing(
+        self, window, qtbot, synth_video, monkeypatch
+    ):
+        window.open_file(synth_video)
+        old = _write_0_2_sidecar(window, synth_video)
+        window.open_file(synth_video)
+        analyze(window, qtbot)
+        window._sidecar_timer.stop()
+
+        def boom(*_args, **_kwargs):
+            raise OSError("read-only file system")
+
+        monkeypatch.setattr("ui.main_window.set_aside_session", boom)
+        window._save_sidecar()
+        assert "Could not save settings" in window.message_label.text()
+        assert sidecar_path_for(synth_video).read_text(encoding="utf-8") == old
+        assert window._sidecar_is_old is True   # the next save tries again
 
 
 class _Clock:
@@ -2295,11 +2278,11 @@ class TestMessageLine:
         restore notice, and that by the frame readout."""
         self._saved_review(loaded, qtbot)
         _rewrite_sidecar(
-            synth_video, roi_original=[5000, 5000, 100, 100], min_spacing=50000)
+            synth_video, roi_original=[5000, 5000, 100, 100], fps=50000.0)
         loaded.open_file(synth_video)
         text = loaded.message_label.text()
         assert "the saved roi-original extends outside the video frame" in text
-        assert "the saved min-spacing 50000 is out of range and was clamped to 9999" in text
+        assert "the saved fps 50000.0 is out of range and was clamped to 20000.0" in text
         assert "Restored settings from synth.mp4.latency.json" in text
         assert text.index("extends outside") < text.index("Restored settings")
         assert loaded._message_level == "warning"
@@ -2318,16 +2301,16 @@ class TestMessageLine:
         loaded.open_file(synth_video)
         assert loaded.message_label.text() == ""
 
-    def test_the_debounced_save_does_not_replace_the_push_notice(self, loaded, qtbot):
+    def test_the_debounced_save_does_not_replace_the_nudge_notice(self, loaded, qtbot):
         """Regression: 500 ms after a nudge, "Settings saved to ..." replaced
-        the notice saying the other end had been pushed along."""
+        the notice saying where the marker had been moved to."""
         reviewed(loaded, qtbot)
         qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)
-        assert "pushed" in loaded.message_label.text()
+        assert "first-light" in loaded.message_label.text()
         assert loaded._sidecar_timer.isActive()
         qtbot.waitUntil(lambda: not loaded._sidecar_timer.isActive(), timeout=3000)
         assert sidecar_path_for(loaded.reader.metadata.path).exists()   # it did save
-        assert "pushed" in loaded.message_label.text()
+        assert "first-light" in loaded.message_label.text()
         assert "Settings saved" not in loaded.message_label.text()
 
     def test_the_save_confirmation_shows_when_nothing_recent_is_on_the_line(self, loaded, qtbot):
@@ -2374,7 +2357,7 @@ class TestMessageLine:
         reviewed(loaded, qtbot)
         loaded._post_message("Warning: check the ROI overlay", "warning")
         qtbot.keyClick(loaded, Qt.Key.Key_Right, SHIFT)
-        assert "pushed" in loaded.message_label.text()
+        assert "first-light" in loaded.message_label.text()
 
     def test_select_a_marker_first_shows_straight_after_an_error(self, loaded, qtbot):
         analyze(loaded, qtbot)
@@ -2386,7 +2369,7 @@ class TestMessageLine:
         loaded._post_message("Warning: check the ROI overlay", "warning")
         orig, disp = _multi_pair_arrays()
         loaded._extraction_requested = len(orig)
-        loaded._on_extract_finished(orig, disp, 0)
+        finish(loaded, orig, disp, 0)
         assert "Analysis complete" in loaded.message_label.text()
 
     def test_one_progress_update_replaces_the_previous_one(self, loaded):
@@ -2401,12 +2384,12 @@ class TestMessageLine:
         self._saved_review(loaded, qtbot)
         _rewrite_sidecar(synth_video, roi_original=[5000, 5000, 100, 100])
         loaded.open_file(synth_video)
-        loaded.apply_cli_args(cli_args(min_spacing=50000))
+        loaded.apply_cli_args(cli_args(fps=50000.0))
         text = loaded.message_label.text()
-        assert "--min-spacing 50000 is out of range and was clamped to 9999" in text
+        assert "--fps 50000.0 is out of range and was clamped to 20000.0" in text
         assert "the saved roi-original extends outside the video frame" in text
         assert "Restored settings from synth.mp4.latency.json" in text
-        assert (text.index("--min-spacing") < text.index("the saved roi-original")
+        assert (text.index("--fps") < text.index("the saved roi-original")
                 < text.index("Restored settings"))
         assert text.count("Warning:") == 1
         assert loaded._message_level == "warning"
@@ -2417,9 +2400,9 @@ class TestMessageLine:
         self._saved_review(loaded, qtbot)
         _rewrite_sidecar(synth_video, clip={"size_bytes": 1})
         loaded.open_file(synth_video)
-        loaded.apply_cli_args(cli_args(min_spacing=50000))
+        loaded.apply_cli_args(cli_args(fps=50000.0))
         text = loaded.message_label.text()
-        assert text.index("--min-spacing 50000") < text.index("different footage")
+        assert text.index("--fps 50000.0") < text.index("different footage")
 
     def test_cli_args_without_warnings_leave_the_restore_warning_alone(
         self, loaded, qtbot, synth_video
@@ -2428,7 +2411,7 @@ class TestMessageLine:
         _rewrite_sidecar(synth_video, roi_original=[5000, 5000, 100, 100])
         loaded.open_file(synth_video)
         before = loaded.message_label.text()
-        loaded.apply_cli_args(cli_args(min_spacing=6))
+        loaded.apply_cli_args(cli_args(fps=60.0))
         assert loaded.message_label.text() == before
 
     def test_a_later_cli_warning_is_not_merged_with_a_replaced_restore_warning(
@@ -2438,9 +2421,9 @@ class TestMessageLine:
         _rewrite_sidecar(synth_video, roi_original=[5000, 5000, 100, 100])
         loaded.open_file(synth_video)
         loaded._post_message("something else since")
-        loaded.apply_cli_args(cli_args(min_spacing=50000))
+        loaded.apply_cli_args(cli_args(fps=50000.0))
         text = loaded.message_label.text()
-        assert "--min-spacing 50000" in text
+        assert "--fps 50000.0" in text
         assert "Restored settings" not in text
 
     def test_a_newer_warning_or_error_always_shows(self, loaded):
@@ -2454,7 +2437,7 @@ class TestMessageLine:
         """Regression: "Analysis stopped early" was gone on the next frame
         step, or 500 ms later when the first save reported itself."""
         loaded._extraction_requested = 500
-        loaded._on_extract_finished(*_multi_pair_arrays(), 0)
+        finish(loaded, *_multi_pair_arrays(), 0)
         assert "Analysis stopped early" in loaded.message_label.text()
         assert loaded._message_level == "warning"
         loaded.timeline.step(1)
@@ -2469,13 +2452,13 @@ class TestMessageLine:
         assert _readout_is_intact(loaded)
         orig, disp = _multi_pair_arrays()
         loaded._extraction_requested = len(orig)
-        loaded._on_extract_finished(orig, disp, 0)
+        finish(loaded, orig, disp, 0)
         assert "Analysis complete" in loaded.message_label.text()
 
     def test_progress_does_not_block_a_stopped_early_warning(self, loaded):
         loaded._on_extract_progress(5, 10)
         loaded._extraction_requested = 500
-        loaded._on_extract_finished(*_multi_pair_arrays(), 0)
+        finish(loaded, *_multi_pair_arrays(), 0)
         assert "Analysis stopped early" in loaded.message_label.text()
 
     def test_cancel_removes_a_leftover_progress_counter(self, loaded):
@@ -2597,37 +2580,6 @@ class TestCrashHandlerIsInstalledByMain:
         assert order == ["app", "hook", "window"]
 
 
-class TestUnusedCliValue:
-    """A --min-delta / --max-latency value applies to the first analysis. It
-    used to stay pending through anything that happened before that analysis."""
-
-    def test_a_spinbox_edit_outranks_a_cli_value_not_yet_used(self, loaded, qtbot):
-        loaded._cli_args = SimpleNamespace(min_delta=41, max_latency=7)
-        loaded.delta_spin.setValue(50)        # signals live: a user edit
-        loaded.max_latency_spin.setValue(9)
-        assert loaded._cli_args.min_delta is None
-        assert loaded._cli_args.max_latency is None
-        analyze(loaded, qtbot)
-        assert loaded.delta_spin.value() == 50
-        assert loaded.brightness_graph.get_delta() == 50.0
-        assert loaded.max_latency_spin.value() == 9
-        assert loaded.brightness_graph.get_max_latency() == 9
-
-    def test_the_auto_button_outranks_a_cli_max_latency_not_yet_used(self, loaded):
-        loaded._cli_args = SimpleNamespace(min_delta=None, max_latency=7)
-        loaded._on_max_latency_auto_clicked()
-        assert loaded._cli_args.max_latency is None
-
-    def test_a_cli_value_not_yet_used_does_not_follow_to_another_clip(
-            self, loaded, synth_video):
-        loaded._cli_args = SimpleNamespace(min_delta=41, max_latency=7)
-        loaded.open_file(synth_video)
-        assert loaded._cli_args.min_delta is None
-        assert loaded._cli_args.max_latency is None
-        assert not loaded._delta_user_set
-        assert not loaded._max_latency_user_set
-
-
 class TestResultsPolarityWhileAnalyzing:
     def test_the_previous_run_keeps_its_polarity_until_new_results_arrive(
             self, loaded, qtbot):
@@ -2669,7 +2621,7 @@ class TestFrameTimingWarnings:
             win.fps_spin.setValue(fps_field)
         win._pending_results_polarity = "both"
         win._extraction_requested = len(orig)
-        win._on_extract_finished(orig, disp, 0, None, timestamps)
+        finish(win, orig, disp, 0, None, timestamps)
         return orig
 
     def test_no_timestamps_leaves_the_completion_message_as_it_was(self, loaded):
@@ -2739,16 +2691,17 @@ class TestFrameTimingWarnings:
         assert "dropped" not in text
         assert "Analysis complete" in text
 
-    def test_reanalysis_with_changed_parameters_does_not_repost(self, loaded):
+    def test_running_the_pipeline_again_does_not_repost(self, loaded):
         orig, _ = _multi_pair_arrays()
         self._finish(loaded, _timestamps(len(orig), 120.0, {20: 3.0}), fps_field=120.0)
         loaded._post_message("Something newer")
-        loaded.spacing_spin.setValue(loaded.spacing_spin.value() + 1)
-        loaded.edge_sigma_spin.setValue(loaded.edge_sigma_spin.value() + 0.5)
+        # Not a user action, so it posts nothing itself; it re-runs the
+        # pipeline the way an edit does.
+        loaded._edits.load([])
         assert loaded.message_label.text() == "Something newer"
 
     def test_pair_spanning_a_dropped_frame_is_flagged_in_the_table(self, loaded):
-        from core.edges import W_DROPPED_FRAME
+        from core.timing import W_DROPPED_FRAME
 
         orig, _ = _multi_pair_arrays()
         baseline = [(p.orig_first_frame(), p.disp_first_frame(), p.first_delta_frames())
@@ -2780,8 +2733,8 @@ class TestFrameTimingWarnings:
         assert model.item(1, loaded._warn_col).text() == ""
         assert "dropped frame" in loaded.quality_label.text()
 
-    def test_flag_survives_a_parameter_change_and_goes_with_the_data(self, loaded):
-        from core.edges import W_DROPPED_FRAME
+    def test_flag_survives_a_pipeline_rerun_and_goes_with_the_data(self, loaded):
+        from core.timing import W_DROPPED_FRAME
 
         orig, _ = _multi_pair_arrays()
         self._finish(loaded, None)
@@ -2789,7 +2742,7 @@ class TestFrameTimingWarnings:
             "rising", active="both")[0].orig_first_frame()
         self._finish(loaded, _timestamps(len(orig), 120.0, {gap_index: 2.0}),
                      fps_field=120.0)
-        loaded.edge_sigma_spin.setValue(loaded.edge_sigma_spin.value() + 0.5)
+        loaded._edits.load([])
         pairs = loaded.brightness_graph.get_pairs_for("rising", active="both")
         assert W_DROPPED_FRAME in pairs[0].quality_warnings()
 

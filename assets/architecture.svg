@@ -56,19 +56,19 @@
 <title>detect</title>
 <path fill="#1e2228" stroke="#6d7686" stroke-width="1.5" d="M230.68,-287.98C230.68,-287.98 92.5,-287.98 92.5,-287.98 86.5,-287.98 80.5,-281.98 80.5,-275.98 80.5,-275.98 80.5,-246.82 80.5,-246.82 80.5,-240.82 86.5,-234.82 92.5,-234.82 92.5,-234.82 230.68,-234.82 230.68,-234.82 236.68,-234.82 242.68,-240.82 242.68,-246.82 242.68,-246.82 242.68,-275.98 242.68,-275.98 242.68,-281.98 236.68,-287.98 230.68,-287.98"/>
 <text xml:space="preserve" text-anchor="middle" x="161.59" y="-265.55" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.00" fill="#e6e9ee">transition detection</text>
-<text xml:space="preserve" text-anchor="middle" x="161.59" y="-249.05" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.00" fill="#e6e9ee">core/detection.py</text>
+<text xml:space="preserve" text-anchor="middle" x="161.59" y="-249.05" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.00" fill="#e6e9ee">core/detect_v1.py</text>
 </g>
 <g id="edge5" class="edge">
 <title>extractor&#45;&gt;detect</title>
 <path fill="none" stroke="#6d7686" stroke-width="1.4" d="M161.59,-351.62C161.59,-335.83 161.59,-315.5 161.59,-298.24"/>
 <polygon fill="#6d7686" stroke="#6d7686" stroke-width="1.4" points="164.39,-298.6 161.59,-290.6 158.79,-298.6 164.39,-298.6"/>
-<text xml:space="preserve" text-anchor="middle" x="212.97" y="-315.83" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.00" fill="#98a1b0">brightness arrays</text>
+<text xml:space="preserve" text-anchor="middle" x="212.97" y="-315.83" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.00" fill="#98a1b0">per-frame ROI data</text>
 </g>
 <g id="node6" class="node">
 <title>pair</title>
 <path fill="#1e2228" stroke="#6d7686" stroke-width="1.5" d="M216.43,-170.57C216.43,-170.57 106.75,-170.57 106.75,-170.57 100.75,-170.57 94.75,-164.57 94.75,-158.57 94.75,-158.57 94.75,-129.41 94.75,-129.41 94.75,-123.41 100.75,-117.41 106.75,-117.41 106.75,-117.41 216.43,-117.41 216.43,-117.41 222.43,-117.41 228.43,-123.41 228.43,-129.41 228.43,-129.41 228.43,-158.57 228.43,-158.57 228.43,-164.57 222.43,-170.57 216.43,-170.57"/>
-<text xml:space="preserve" text-anchor="middle" x="161.59" y="-148.14" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.00" fill="#e6e9ee">pair_transitions</text>
-<text xml:space="preserve" text-anchor="middle" x="161.59" y="-131.64" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.00" fill="#e6e9ee">core/latency.py</text>
+<text xml:space="preserve" text-anchor="middle" x="161.59" y="-148.14" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.00" fill="#e6e9ee">measurements</text>
+<text xml:space="preserve" text-anchor="middle" x="161.59" y="-131.64" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.00" fill="#e6e9ee">core/analysis.py</text>
 </g>
 <g id="edge6" class="edge">
 <title>detect&#45;&gt;pair</title>

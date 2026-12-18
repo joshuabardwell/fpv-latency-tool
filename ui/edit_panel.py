@@ -7,15 +7,9 @@ no edits, reads nothing from the graph, and makes no decisions —
 ManualEditController assembles the info and applies the results, so the panel can be tested by
 handing it a value and reading the labels back.
 
-Two things it shows that nothing else can:
-
-- **Both frame numbers at once.** Nudging pushes the other end when the two
-  would cross (see core.manual.set_frame), and on an instantaneous transition
-  first-light and fully-lit sit on the SAME frame, where the graph can only draw
-  one triangle. Without both numbers here, a push would be invisible and a
-  coincident pair indistinguishable.
-- **What the algorithm said**, beside what the user chose. That is what makes
-  Reset a meaningful offer rather than a button whose effect you have to guess.
+It shows the marker's frame and, beside it, **what the detector said** when
+the user has moved it. That is what makes Reset a meaningful offer rather than
+a button whose effect you have to guess.
 """
 
 from dataclasses import dataclass
@@ -33,7 +27,6 @@ from ui import focus, palette
 
 _DIM = "#888888"
 _ACTIVE = palette.css(palette.SELECTION)   # the graph's selection ring
-_EDITED = palette.css(palette.MANUAL)      # the graph's manual-marker outline
 
 
 @dataclass(frozen=True)
@@ -42,11 +35,8 @@ class SelectionInfo:
 
     roi: str                       # "original" | "display"
     polarity: str                  # "rising" | "falling"
-    which: str                     # "first" | "full" — the active end
-    first_frame: int
-    full_frame: int
-    auto_first: int | None         # None when the transition could not be
-    auto_full: int | None          # characterized automatically at all
+    frame: int                     # where the marker is
+    auto: int                      # where the detector put it
     deleted: bool
     has_edit: bool                 # this transition carries a manual edit
     position: int                  # 1-based; 0 when it is not a navigation stop
@@ -54,12 +44,8 @@ class SelectionInfo:
     edit_count: int                # edits across the whole clip
 
     @property
-    def first_edited(self) -> bool:
-        return self.auto_first is not None and self.auto_first != self.first_frame
-
-    @property
-    def full_edited(self) -> bool:
-        return self.auto_full is not None and self.auto_full != self.full_frame
+    def edited(self) -> bool:
+        return self.auto != self.frame
 
 
 def roi_label(roi: str) -> str:
@@ -94,10 +80,7 @@ class TransitionEditPanel(QGroupBox):
 
         frames = QHBoxLayout()
         self.first_label = QLabel("")
-        self.full_label = QLabel("")
         frames.addWidget(self.first_label)
-        frames.addSpacing(16)
-        frames.addWidget(self.full_label)
         frames.addStretch()
         outer.addLayout(frames)
 
@@ -112,8 +95,9 @@ class TransitionEditPanel(QGroupBox):
         self.nudge_fwd_btn.setToolTip("Move this marker one frame later (Shift+→)")
         self.set_btn.setToolTip("Move this marker to the current frame (M)")
         self.delete_btn.setToolTip(
-            "Drop this transition from pairing entirely (Delete).\n"
-            "Use it on a false read so the real transition beside it can be matched."
+            "Leave this flash out of the results entirely (Delete).\n"
+            "Works on an Original marker. To drop a Display reading, tick\n"
+            "Exclude on its row."
         )
         self.reset_btn.setToolTip("Restore this transition to what the algorithm measured")
         self.reset_all_btn.setToolTip("Discard every manual edit on this clip")
@@ -149,7 +133,6 @@ class TransitionEditPanel(QGroupBox):
             self.title_label.setStyleSheet(f"color: {_DIM};")
             self.first_label.setText("Click a marker on the graph, or press ↑/↓")
             self.first_label.setStyleSheet(f"color: {_DIM};")
-            self.full_label.setText("")
             self.count_label.setText(self._count_text(edit_count))
             for btn in self._all_buttons():
                 btn.setEnabled(False)
@@ -166,14 +149,8 @@ class TransitionEditPanel(QGroupBox):
         self.title_label.setText(title)
         self.count_label.setText(self._count_text(info.edit_count))
 
-        self.first_label.setText(
-            self._end_text("first-light", info.first_frame, info.auto_first, info.which == "first")
-        )
-        self.full_label.setText(
-            self._end_text("fully-lit", info.full_frame, info.auto_full, info.which == "full")
-        )
-        self.first_label.setStyleSheet(self._end_style(info.which == "first", info.first_edited))
-        self.full_label.setStyleSheet(self._end_style(info.which == "full", info.full_edited))
+        self.first_label.setText(self._frame_text(info.frame, info.auto))
+        self.first_label.setStyleSheet(f"color: {_ACTIVE}; font-weight: bold;")
 
         for btn in self._all_buttons():
             btn.setEnabled(True)
@@ -194,15 +171,8 @@ class TransitionEditPanel(QGroupBox):
         return f"{count} manual edit" + ("" if count == 1 else "s")
 
     @staticmethod
-    def _end_text(name: str, frame: int, auto: int | None, active: bool) -> str:
-        marker = "▸ " if active else "   "
-        text = f"{marker}{name}  {frame}"
-        if auto is not None and auto != frame:
+    def _frame_text(frame: int, auto: int) -> str:
+        text = f"▸ first-light  {frame}"
+        if auto != frame:
             text += f"  (auto {auto})"
         return text
-
-    @staticmethod
-    def _end_style(active: bool, edited: bool) -> str:
-        if active:
-            return f"color: {_ACTIVE}; font-weight: bold;"
-        return f"color: {_EDITED};" if edited else f"color: {_DIM};"

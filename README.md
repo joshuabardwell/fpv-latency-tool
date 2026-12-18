@@ -1,6 +1,6 @@
 # FPV Latency Tool — Glass-to-Glass Latency Analyzer
 
-Measures glass-to-glass latency by analyzing a video that captures two screens side by side: the original signal source and the delayed display (e.g. FPV goggles). The tool detects light/dark transitions in each screen's region, pairs them, and reports the timing offset.
+Measures glass-to-glass latency by analyzing a video that captures two screens side by side: the original signal source and the delayed display (e.g. FPV goggles). The tool finds each light/dark transition of the source, then the first frame in which the display shows a change caused by it, and reports the timing offset.
 
 ![A camera films the signal source and the FPV goggles at once; the tool finds the flash transition in each screen region and converts the frame offset into milliseconds](assets/measurement-concept.svg)
 
@@ -9,26 +9,34 @@ Measures glass-to-glass latency by analyzing a video that captures two screens s
 - **Video scrubbing** — frame-indexed seek with playhead, in/out point markers, play/pause
 - **ROI selection** — click-and-drag rectangles over each screen; live mean-brightness readout updates as you scrub
 - **Brightness extraction** — runs in a background thread; progress bar with cancel
-- **Derivative-based transition detection** — finds rising and falling edges via per-frame brightness change; configurable min ΔBrightness, min spacing, and max latency window
+- **Transition detection with no settings** — for each flash of the source, the tool finds the first frame the source changes and the first frame the display shows any change caused by it. It reads each region's brightness, colour and a coarse picture of where in the region the change is, so a display that lights from one edge is read where the change starts. There are no thresholds to set
 - **First-pixel latency** — the delay from the frame light first appears at the source to the frame it first appears on the display. It is the only latency the tool reports
-- **Transition pairing** — greedy nearest-following match; unmatched transitions highlighted red on the graph
-- **Measurement-quality warnings** — flags transitions whose measurement can't be trusted (low contrast, motion mid-transition, a baseline that isn't level); warns rather than hiding, with an "Exclude Flagged" button when you agree. It also reports whether an ROI's baseline or contrast varies across the clip, but as information rather than a warning: that's normal when the device under test has auto-exposure (its AE opens up through each dark stretch), and the measurements compensate for it. The tool never guesses *why* a baseline moved — framing, changing light, a nudged camera and AE all look identical in the signal
-- **Results table** — original frame, display frame, and first-pixel latency in ms; click a row to jump to that frame; CSV export carries it in frames and ms, plus any warnings
+- **"No confident reading" instead of a guess** — a flash the display shows no clear response to is listed with no latency, marked red on the graph and left out of the statistics. The *Unmatched* buttons jump between these
+- **Measurement warnings** — a measurement with a dropped camera frame between its two frames gets a ⚠, and the "Exclude Flagged" button leaves those out when you agree
+- **Results table** — original frame, display frame, and first-pixel latency in ms; click a row to jump to that frame; CSV export carries it in frames and ms, plus any warnings and the name of the detector that produced the numbers
 - **FPS verification** — measure the test pattern's periodicity and cross-check against the known period to compute the true frame rate
-- **Manual transition editing** — the first pass is a starting point, not the last word. Walk the transitions with Up/Down, check each against the video, and nudge a marker a frame at a time (or drop it onto the playhead) when it's wrong. A false read can be deleted outright so the real transition beside it gets matched instead. Your corrections outrank the algorithm and survive every parameter change
-- **Per-clip settings file** — after the first analysis, every parameter, both ROIs, the in/out points and all your manual corrections are saved to `<video>.latency.json` beside the footage, and restored when you reopen the clip. Any CLI flag you pass overrides the saved value; the ones you leave out come from the file. Turn it off with `--no-sidecar`
+- **Manual transition editing** — the first pass is a starting point, not the last word. Walk the transitions with Up/Down, check each against the video, and nudge a marker a frame at a time (or drop it onto the playhead) when it's wrong. A flash that should not be measured can be deleted outright. Your corrections outrank the algorithm and are kept when the clip is analyzed again
+- **Per-clip settings file** — after the first analysis, the FPS, direction, both ROIs, the in/out points and all your manual corrections are saved to `<video>.latency.json` beside the footage, and restored when you reopen the clip. Any CLI flag you pass overrides the saved value; the ones you leave out come from the file. Turn it off with `--no-sidecar`
 - **CLI parameters** — pre-fill settings from the command line for reproducible runs; "Show CLI Options" dialog copies the full command
 
-> **Detection limitation:** transitions are found where a *single*
-> frame-to-frame brightness step exceeds the Min ΔBrightness threshold. A slow
-> fade spread over several frames (e.g. LCD pixel response) can be missed even
-> though the total change is large — lower the threshold or use a test pattern
-> with a hard edge. See DESIGN.md for details.
+> **What the detector needs from the test pattern:** the source's on time and
+> its off time must each be longer than the latency you are measuring. The
+> tool stops looking for the display's response to one flash when the source
+> changes again, so with a faster pattern most flashes come back as "no
+> confident reading", or a response is credited to the wrong flash.
 >
-> More generally, no threshold reads every clip correctly: settings tuned
-> for clean footage produce false edges on noisy footage and vice versa.
-> That is why the markers are editable — see *Reviewing and correcting
-> transitions* below.
+> **Falling (light → dark) readings are not yet validated.** The detector has
+> been checked frame by frame against labelled footage for dark → light
+> transitions only. Falling transitions go through the same rules and are
+> reported, but nothing has confirmed them against hand-checked frames.
+>
+> **Numbers can differ from 0.2.x.** This version has a different detector.
+> The same clip can report different frames and different milliseconds than
+> 0.2.x did, and the CSV names the detector in its last column so files from
+> the two are not mixed up.
+>
+> No detector reads every clip correctly. That is why the markers are
+> editable — see *Reviewing and correcting transitions* below.
 
 ## Download
 
@@ -61,9 +69,9 @@ The measurement is only as good as the clip. What works:
 **Test pattern.** A full-screen, hard-edged black↔white flash with a known
 period — 1 Hz is a good default. Enter that period in the *Known period* field
 and the tool cross-checks your camera's real frame rate. Record 10+ flash
-cycles so the mean/min/max latency is statistics, not a single sample. A hard
-edge matters: detection triggers on a single frame-to-frame brightness step,
-so a pattern that fades misses (see the note above).
+cycles so the mean/min/max latency is statistics, not a single sample. Keep
+the white time and the black time each longer than the latency you expect
+(see the note above); at 1 Hz that covers anything under half a second.
 
 **Camera.** Any phone with a slow-motion mode (120/240 fps) or an action cam
 (GoPro: 120/240 fps modes) works. Each frame is `1000 / fps` ms of measurement
@@ -99,7 +107,7 @@ without glare.
 |---|---|---|
 | OLED | best | near-instant pixel response, clean hard edges |
 | fast IPS | good | a few ms response, still a clear step |
-| VA | usable | slow response smears the edge over frames — lower *Min ΔBrightness* if transitions go undetected |
+| VA | usable | slow response smears the edge over frames; the first frame of the change is still what is read |
 | LCD/QLED with local dimming | usable | **disable local dimming** — backlight zones fade slowly and blur the edge |
 
 Set the monitor bright enough that the dark/light states are clearly separated
@@ -115,10 +123,6 @@ python main.py [file]
                [--roi-original x,y,w,h]
                [--roi-display  x,y,w,h]
                [--direction    both|rising|falling]
-               [--min-delta    INT]
-               [--min-spacing  INT]
-               [--max-latency  INT]
-               [--edge-sigma   FLOAT]
                [--in-point     INT]
                [--out-point    INT]
                [--no-sidecar]
@@ -129,19 +133,30 @@ actually typed is applied on top — so the command line overrides the saved
 session one setting at a time. `--no-sidecar` ignores the file entirely and
 writes nothing.
 
+`--min-delta`, `--min-spacing`, `--max-latency` and `--edge-sigma` set
+detection controls that no longer exist. They are still accepted so an old
+command keeps working, they do nothing, and the tool says so on the message
+line and on stderr.
+
+A settings file written by 0.2.x is read: FPS, ROIs, direction and in/out
+points are restored, markers you moved are kept and re-attached on the first
+Analyze, and the four old detection settings and any deleted transitions are
+left out. The message line says what was left out. The old file is kept as
+`<video>.latency.json.bak` when the new one is first saved.
+
 ## Reviewing and correcting transitions
 
 Automatic detection gets most transitions right and some of them wrong, and
-which ones depends on the footage. Rather than hiding that behind more
-thresholds, the tool lets you check its work and fix it.
+which ones depends on the footage. The tool lets you check its work and fix
+it.
 
 After Analyze, walk the clip:
 
 1. **Down** jumps to the next transition and selects its marker. The
-   *Transition Editing* panel under the graph shows which transition it is, both
-   of its measured frames, and how far through the clip you are.
+   *Transition Editing* panel under the graph shows which transition it is, its
+   frame, and how far through the clip you are.
 2. **Left / Right** step one frame at a time. Look at the video: is the frame
-   before the first-light marker really dark? These keys never move the marker,
+   before the marker really unchanged? These keys never move the marker,
    only the playhead, so you can step around freely.
 3. Fix what's wrong:
 
@@ -150,20 +165,25 @@ After Analyze, walk the clip:
 | right | **Down** — on to the next one |
 | off by a frame or two | **Shift+←** / **Shift+→** |
 | off by a lot | scrub to the frame that's actually right, then **M** |
-| the wrong end | **Shift+↓** for fully-lit, **Shift+↑** for first-light |
-| not a real transition | **Delete** — it drops out of pairing and the real transition beside it gets matched instead. **Delete** again to bring it back |
+| on a flash that should not be measured | select its **Original** marker and press **Delete** — the flash leaves the results. **Delete** again to bring it back |
+| a Display reading you don't trust | move it to the right frame, or tick **Exclude** on its row. A Display marker cannot be deleted |
 
 Every one of those has a button in the panel if you'd rather use the mouse, and
 clicking a marker on the graph (or a row in the results table) selects it.
 
-A marker you've placed is outlined in white on the graph, its pair gets a ✎ in
+Each transition has one marker: the first frame that shows the change. A
+marker you've placed is outlined in white on the graph, its pair gets a ✎ in
 the results table, and the panel shows the automatic value beside yours so
-**Reset** means something. A deleted transition stays visible as a grey ×.
+**Reset** means something. A deleted flash stays visible as a grey ×.
 
-Your corrections outrank the algorithm: changing Edge Sensitivity, Min
-ΔBrightness or anything else re-measures every transition *except* the ones
-you've placed by hand. They're saved beside the clip, so closing the app and
-reopening the file picks the review back up where you left it.
+A flash with no confident reading has a red Original marker and no Display
+marker. Its row shows "no reading". It cannot be given a Display frame by
+hand in this version.
+
+Your corrections outrank the algorithm, and moving a marker never changes any
+other measurement. They're saved beside the clip, so closing the app and
+reopening the file picks the review back up where you left it, and analyzing
+the clip again keeps them.
 
 ## Keyboard shortcuts
 
@@ -176,9 +196,8 @@ reopening the file picks the review back up where you left it.
 | I / O | Set in / out point at playhead |
 | Home / End | Jump to in / out point |
 | Shift+← / Shift+→ | Move the selected marker one frame |
-| Shift+↑ / Shift+↓ | Select first-light / fully-lit |
 | M | Move the selected marker to the playhead |
-| Delete | Delete the selected transition / restore it |
+| Delete | Delete the selected Original transition and its flash / restore it |
 | Esc | Clear the selection (cancels analysis while one is running) |
 | Ctrl+Z | Undo last ROI change |
 | F1 / ? | Show this help |
@@ -198,13 +217,15 @@ fpv-latency-tool/
 ├── assets/                   # README diagrams (SVG)
 ├── .github/workflows/        # CI: tests + binaries on all 3 OSes
 ├── core/
-│   ├── detection.py          # derivative-based transition detection (which)
-│   ├── edges.py              # transition extent + quality checks (how far)
+│   ├── analysis.py           # measurements: detector output + manual edits
+│   ├── detect_v1.py          # the detector Analyze runs
+│   ├── detection.py          # 0.2.x detector, kept for reference scoring only
+│   ├── edges.py              # 0.2.x detector, kept for reference scoring only
 │   ├── export.py             # CSV export
-│   ├── extractor.py          # QThread brightness extraction worker
-│   ├── latency.py            # LatencyPair dataclass + pairing algorithm
+│   ├── extractor.py          # QThread worker: per-frame data for each ROI
+│   ├── latency.py            # 0.2.x detector, kept for reference scoring only
 │   ├── manual.py             # user-placed transitions, overriding detection
-│   ├── roi.py                # ROI dataclass: pixel coords + mean_brightness()
+│   ├── roi.py                # ROI dataclass: pixel coords, per-frame statistics
 │   ├── session.py            # <video>.latency.json per-clip settings file
 │   └── video_io.py           # VideoReader: frame-accurate seeking, metadata
 ├── ui/
@@ -216,11 +237,10 @@ fpv-latency-tool/
 │   ├── focus.py              # keyboard-focus rules for every control
 │   ├── frame_image.py        # video frame to QPixmap
 │   ├── main_window.py        # main window: controls, layout, wiring
-│   ├── overridable_setting.py # auto / user-set / CLI value of a parameter
 │   ├── results_panel.py      # one direction's summary, pair table, exclusions
 │   ├── roi_frame_view.py     # click-drag ROI overlay on the video frame
 │   ├── timeline.py           # playhead + in/out handle widget
-│   ├── warning_text.py       # wording of the measurement-quality warnings
+│   ├── warning_text.py       # wording of the measurement warnings
 │   └── zoom_bar.py           # graph zoom/pan bar above the timeline
 └── tests/                    # pytest suite (runs headless, see conftest.py)
 ```

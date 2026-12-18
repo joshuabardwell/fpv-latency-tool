@@ -8,9 +8,9 @@ the invariants each module relies on, and the known limitations of the method.
 A camera films two screens at once: the **original** signal source and the
 **display** under test (e.g. FPV goggles showing the same feed through the radio
 link). A blinking test pattern produces light/dark transitions on both screens.
-The tool detects each transition in both regions and pairs them; the frame
-offset between an original transition and its display counterpart, divided by
-the capture frame rate, is the glass-to-glass latency.
+The tool finds each transition of the original, then the first frame in which
+the display shows any change caused by it; the frame offset between the two,
+divided by the capture frame rate, is the glass-to-glass latency.
 
 Accuracy is bounded by the capture frame rate: at 240 fps each frame is ~4.2 ms,
 so that is the measurement granularity. The capture camera's fps must be known
@@ -23,30 +23,36 @@ which is why the FPS is user-confirmable and cross-checkable (see below).
 main.py                   entry point (delegates to ui.main_window.main)
 core/
   video_io.py             VideoReader: frame-accurate random access + metadata
-  roi.py                  ROI dataclass: pixel rect, clipping, mean brightness
-  extractor.py            BrightnessExtractor: QThread, sequential brightness pass
-  detection.py            derivative-based transition detection (pure NumPy)
-  edges.py                TransitionEdge: measures each transition's extent
-                          (first-light / fully-lit) + quality checks
-  latency.py              LatencyPair + pair_transitions (greedy matching)
+  roi.py                  ROI dataclass: pixel rect, clipping, and stats():
+                          the mean, colour mean and 8 x 8 thumbnail of one
+                          frame's ROI, the one function the extractor and the
+                          reference library both reduce a frame with
+  extractor.py            BrightnessExtractor: QThread, one sequential pass
+                          that fills a RoiSeries per ROI
+  detect_v1.py            detector v1, the one Analyze runs: finds the
+                          source's transitions, then the display's first
+                          change after each, from the ROI mean, colour and
+                          8 x 8 thumbnail. Scored against the reference library
+  analysis.py             Measurement / Analysis: the detector's flashes with
+                          the manual edits and the dropped-frame flags applied.
+                          What the results tables, banner, CSV and graph read
   timing.py               frame-timing report from per-frame timestamps:
                           usual interval, dropped-frame gaps, container-rate
                           mismatch, low rate; warnings only
-  manual.py               ManualEdit: the user's own placement of a transition,
-                          overriding detection; bound to a transition, not a
-                          list position, so it survives parameter changes
-  session.py              <video>.latency.json sidecar: every parameter plus
+  manual.py               ManualEdit: the user's own placement of a marker, or
+                          deletion of a flash; bound to a transition, not a
+                          list position, so it survives a new analysis
+  session.py              <video>.latency.json sidecar: the settings plus
                           every manual edit, read/written per clip
-  export.py               CSV export of latency pairs (stdlib csv)
+  export.py               CSV export of the measurements (stdlib csv)
+  detection.py            the 0.2.x detector (locate, characterize, pair).
+  edges.py                Not used by the app; kept so reference_score.py
+  latency.py              --detector v0 can still score it
   view_range.py            pure clamp/center/zoom/pan math for graph zoom
   tracking.py             follows an ROI's rectangle through a clip as the
                           camera moves: per-frame offset, confidence and a
                           lost flag; matches the surround, never the ROI's
                           own pixels. Not used by the app yet
-  detect_v1.py            detector v1: finds the source's transitions, then
-                          the display's first change after each, from the
-                          ROI mean, colour and 8 x 8 thumbnail. Scored against
-                          the reference library; not used by the app yet
   reference.py            reader and scorer for the reference library
   reference_synth.py      generates the synthetic reference clips, one per
                           kind of display behaviour, with exact truth; nothing
@@ -66,14 +72,14 @@ ui/
                           Exclude checkboxes and buttons; built twice
   edit_controller.py      ManualEditController: owns the manual edits and
                           applies each editing action to the selected marker
-  overridable_setting.py  OverridableSetting: auto / user-set / one-shot CLI
-                          value, used for Min ΔBrightness and Max Latency
   cli.py                  argparse definition, start-up sequence (run), and
                           formatting the Show CLI Options command
-  warning_text.py         labels and explanations for core.edges' warning slugs
+  warning_text.py         labels and explanations for the warning slugs a
+                          measurement can carry
   frame_image.py          BGR frame to QPixmap
   roi_frame_view.py       RoiFrameView: frame display + click-drag ROI overlay
-  brightness_graph.py     BrightnessGraphWidget: traces, detection, pair markers
+  brightness_graph.py     BrightnessGraphWidget: traces, the one detector
+                          run per analysis, markers
   timeline.py             TimelineWidget: playhead + draggable in/out handles
   zoom_bar.py              ZoomBarWidget: graph zoom/pan bar above the timeline
   track.py                what the timeline and the zoom bar share: track
@@ -93,20 +99,18 @@ importable without a GUI. `ui/` depends on `core/`, never the other way around.
 
 `BrightnessGraphWidget` handles four series, (original | display) x (rising |
 falling). `ui/brightness_graph.py` describes them once, in three small tables:
-`_SIGNALS` (per ROI: data array, edges, marker colour), `_DIRECTIONS` (per
-polarity: pairs, excluded indices, triangle symbol, unmatched overlay) and
-`_SERIES` (the four combinations: anchors, unmatched anchors, triangle item,
-midpoint item). Each entry holds the *names* of the widget attributes, which
-remain the storage (`_rise_pairs`, `_sc_rise_orig`, `_orig_edges`, ...).
-Drawing, hit-testing, the click-to-select index, navigation and the polarity
-filter iterate the tables through `_visible_series()` (original before display,
-rising before falling within a signal) or `_visible_series_by_polarity()`
-(rising before falling, original before display within a polarity). Two orders
-exist because sites that break ties by visit order have always differed:
-`_rebuild_marker_index` uses the first, `_hit_test_any_marker` the second.
-`_redetect`'s per-ROI and pairing steps are written out by name, since
-`core.manual`, `core.edges` and `pair_transitions` each take a specific pair of
-series.
+`_SIGNALS` (per ROI: the mean trace, marker colour, which end of a measurement
+it is), `_DIRECTIONS` (per polarity: that polarity's measurements, excluded
+indices, triangle symbol, the red no-reading overlay) and `_SERIES` (the four
+combinations: the triangle item, and the points drawn on it). Each entry holds
+the *names* of the widget attributes, which remain the storage (`_rise_pairs`,
+`_sc_rise_orig`, `_orig_data`, ...). Drawing, hit-testing, the click-to-select
+index, navigation and the polarity filter iterate the tables through
+`_visible_series()` (original before display, rising before falling within a
+signal) or `_visible_series_by_polarity()` (rising before falling, original
+before display within a polarity). Two orders exist because sites that break
+ties by visit order have always differed: `_rebuild_marker_index` uses the
+first, `_hit_test_any_marker` the second.
 
 ## Data flow
 
@@ -122,26 +126,29 @@ series.
 3. **Extraction** — Analyze starts a `BrightnessExtractor` thread. It opens its
    *own* `cv2.VideoCapture` (never shares the GUI reader across threads), seeks
    to the in point once and reads sequentially — one forward pass, no per-frame
-   seeking. Output: two float32 arrays (mean gray brightness per frame per ROI).
+   seeking. Each frame's two ROIs are reduced by `ROI.stats`, the same function
+   `scripts/reference_extract.py` calls, so the app's detector is fed exactly
+   what the reference library stores (`tests/test_extractor.py` pins the
+   arrays bit for bit). Output: one `RoiSeries` per ROI (mean gray brightness,
+   colour mean, 8 x 8 colour thumbnail, per frame; `lost` is None because the
+   app's ROIs are fixed rectangles), sent as
+   `extraction_done(original, display, first_frame, timestamps)`.
    If the file ends before the metadata-reported frame count (common), the
    frames extracted so far are delivered and the message line says so.
-4. **Detection** — `BrightnessGraphWidget.set_data` stores the arrays and runs
-   `core.detection`: `np.diff` against a delta threshold, consecutive
-   over-threshold frames collapsed to the steepest step. An analysis is one
-   pass: MainWindow settles Min ΔBrightness and Max Latency (CLI one-shot, then
-   user-set, then auto; one `OverridableSetting` each, see "The settings
-   sidecar") and passes both to `set_data`, which emits
-   `pairs_updated` once. An auto Max Latency is requested with
-   `AUTO_MAX_LATENCY` and derived inside that pass, from the original anchors
-   detected at the final delta and before pairing. Detection re-runs live
-   when the user changes Min ΔBrightness, Min Spacing, or Max Latency.
-   `core.manual` then re-binds the user's edits onto the fresh anchors and
-   removes the transitions they deleted, before characterization; their moved
-   frames are applied after it (see "Manual transition editing" below).
-5. **Pairing** — `pair_transitions` greedily matches each original transition to
-   the nearest display transition at or after it (same polarity: rising with
-   rising, falling with falling), one-to-one, optionally capped by Max Latency.
-   A same-frame match counts as zero latency. Unmatched transitions render red.
+4. **Detection** — `MainWindow` passes both series to
+   `BrightnessGraphWidget.set_data(original, display, in_point,
+   dropped_gaps=...)`. It draws the two `mean` traces and calls
+   `core.detect_v1.detect` once (see "Detector v1"). The result is a list of
+   `Flash`: one per transition of the source, with the display's first frame
+   or none. The graph keeps that list. There are no detection settings.
+5. **Measurements** — `core.analysis.build` turns the kept flashes into
+   `Measurement` objects: frames made absolute, the manual edits applied
+   (see "Manual transition editing"), and `dropped-frame` set on a measurement
+   that spans a dropped-frame gap. It runs after detection and again each time
+   the edits change, always on the same flashes; a nudge, delete or reset
+   never runs the detector. A flash with no display frame is kept as a
+   measurement with no reading: it has a row and a red Original marker, and
+   no latency. `set_data` emits `pairs_updated` once.
 6. **Results** — pairs feed the rise/fall results tables, the mean/min/max
    summary, CSV export, and the FPS verification row (measured
    original-pattern period vs. user-entered known period → computed true
@@ -149,12 +156,13 @@ series.
    from the Mean/Min/Max/Median summary and from the CSV's `Excluded` column
    flag, without hiding the row from the normal table view. Exclude state,
    the per-direction "Show Excluded" filter, and "Clear All" are all
-   independent between the rise and fall panels. Exclusion has no identity
-   across a redetect — pairs are keyed only by their position in the current
-   list, not a stable id — so it is dropped whenever the list of pairs itself
-   changes, and unconditionally on a new Analyze run (see "Exclusions are now
-   cleared by the pairs changing" below; a manual nudge provably cannot change
-   the pairs, and deliberately keeps them). Each direction is one
+   independent between the rise and fall panels. A row with no reading shows
+   a dash for its Display frame and "no reading" for its latency, has no
+   Exclude checkbox, and is skipped by the summary and by Exclude Flagged.
+   Exclusions are positions in the current list, not a stable id, so they are
+   dropped whenever the list of flashes itself changes, and unconditionally on
+   a new Analyze run (see "Exclusions are cleared by the flashes changing"
+   below; a manual nudge cannot change the list, and keeps them). Each direction is one
    `ResultsPanel` (`ui/results_panel.py`), which owns its widgets, its exclude
    set and its Show Excluded flag and reads its pairs through a callable
    MainWindow gives it. MainWindow keeps what spans both panels: the pinned
@@ -164,7 +172,7 @@ series.
    emit `refresh_requested`, which MainWindow answers with
    `_update_results_table` (both panels, the graph, the banner).
    `BrightnessGraphWidget.set_excluded_pairs()` is a pure rendering hint
-   (mutes the matched marker/connector color for excluded pairs) and must
+   (mutes the marker/connector color for excluded pairs) and must
    never emit `pairs_updated`, or it would immediately clear the sets it was
    just given. The results tables sit behind a `QSortFilterProxyModel`
    (first use of a proxy model in this codebase) so the "Show Excluded"
@@ -177,7 +185,8 @@ series.
    Excluded filter turns off (`ResultsPanel._sync_controls`, which every route
    ends in): the button is disabled with nothing excluded, so a filter left
    on would show an empty table the user could not get out of.
-   The playhead landing on a matched frame also tints that pair's row (not
+   The playhead landing on a marker of a flash that has a reading also tints
+   that pair's row (not
    the Exclude column, to avoid the same reentrance) and scrolls it into
    view, via a second, playhead-only signal (`playhead_pair_changed`) kept
    deliberately separate from the existing hover-aware ring highlight
@@ -190,7 +199,7 @@ series.
    re-resolves the highlighted pair fresh against the current table on every
    call (from
    either the signal or the end of `_update_results_table`), so it
-   self-heals regardless of which fires first around a redetect.
+   self-heals regardless of which fires first around a rebuild.
 
 ## Threading model
 
@@ -297,7 +306,57 @@ entirely while
 the cursor/line would stay frozen at wherever the mouse was *before* the
 drag started until an incidental future move.
 
-## Detection algorithm and its limits
+## Detection and what is reported
+
+Analyze runs detector v1 (`core/detect_v1.py`, described under "Detector v1").
+It is the function `scripts/reference_score.py --detector v1` scores against
+the reference library, called on arrays produced by the same `ROI.stats`, so a
+change to the detector shows in the scorer before it shows in the app.
+
+    first-pixel latency = display first frame - source first frame
+
+That is the only metric. Both frames are the first one that shows the change.
+The 0.2.x releases also drew a "fully lit" frame for each transition; v1 has
+no such point and the graph draws one marker per transition.
+
+**No reading.** Where the detector finds no change of the display it can
+attribute to a flash, the flash is reported with no display frame and the
+detector's reason (`Flash.note`). The app keeps it visible rather than
+dropping it: slug `no-reading` in the ⚠ column and the CSV, the reason as the
+tooltip, a red Original marker the Unmatched buttons walk, and a banner line
+"N of M flashes have no confident reading and are left out of the
+statistics". It is never in Mean/Min/Max/Median.
+
+**Warnings.** Per measurement: `no-reading`, and `dropped-frame` (see
+"Frame-accuracy caveats"). Per clip, on the completion notice only
+(`core.analysis.detection_warnings` after the three timing warnings): no
+transitions of the source were found; or more than half of one direction's
+flashes, and at least two, have no reading. The second names the usual cause:
+the source's on time and its off time must each be longer than the latency,
+because the detector stops looking for a response at the source's next
+transition. The per-transition checks of 0.2.x (`low-snr`, `ambiguous-edge`,
+`slow-ramp`, `unsteady-level`) and its per-signal banner sentences are gone
+with the code that produced them.
+
+**Cost.** `detect` runs on the GUI thread inside `set_data`, after extraction
+has finished. On synthetic data it takes about 1.1 s per 10,000 frames, so a
+long range freezes the window for that long once per Analyze. Moving it to the
+extractor thread is possible (the series are complete there) and has not been
+done.
+
+**Zero latency reads as no reading.** A display trace identical to the
+source's, frame for frame, gives no reading under v1. A real display is
+always at least a frame behind a 240 fps camera's view of the source, so this
+matters to synthetic test data only.
+
+## The 0.2.x detector (not used by the app)
+
+`core/detection.py`, `core/edges.py` and `core/latency.py` are the detector the
+app ran through 0.2.x. Nothing in `ui/` imports them now. They stay, with their
+tests, so `scripts/reference_score.py --detector v0` can keep scoring that
+detector beside v1. The rest of this section describes them as they are, and
+records what was learned from real footage while they were in use; where it
+mentions settings or warnings in the window, those were the 0.2.x window's.
 
 Detection runs in **two stages**, deliberately kept in separate modules:
 
@@ -308,10 +367,8 @@ Detection runs in **two stages**, deliberately kept in separate modules:
 2. **Characterize** (`core/edges.py`) — *how far each one extends*. Given the
    anchor, walk outward to find first-light and fully-lit.
 
-The anchor is not drawn and is not reported. It is the most robust point on the
-curve for matching, but it is not the reported metric: on an asymmetric ramp
-the steepest step sits early, so the single number this tool used to report
-was not the first-pixel latency.
+The anchor is the most robust point on the curve for matching, but it is not
+the first-pixel frame: on an asymmetric ramp the steepest step sits early.
 
 ### The source light is not always an LED
 
@@ -335,22 +392,17 @@ is noise, not signal. It would optimise for one source at the others' expense.
 The same applies to ramp length: a multi-frame rise is a property of the source,
 not a defect, and must not be treated as bad data on its own.
 
-### The reported metric
+### The metric it reported
 
     first-pixel latency = display first_frame - source first_frame
 
-First-pixel latency is the only metric reported. Where either end could not be
-characterized it falls back to the anchor delta rather than mixing an edge
-frame against an anchor frame. For an instantaneous transition first = anchor,
-so a square-wave clip measures exactly as it did when the tool reported the
-anchor delta.
-
-Full-frame latency (display `full_frame` minus source `first_frame`) and the
-average of the two were reported through 0.2.x and then removed from the
-results table, the summary and the CSV. Full-frame is only meaningful when the
-whole frame is inside the Display ROI, which a user's framing does not
-guarantee, and it varies with the display's frame rate. `TransitionEdge` still
-measures `full_frame`, and the graph and manual editing still show it.
+Where either end could not be characterized it fell back to the anchor delta
+rather than mixing an edge frame against an anchor frame. Full-frame latency
+(display `full_frame` minus source `first_frame`) and the average of the two
+were reported through 0.2.x and then removed: full-frame is only meaningful
+when the whole frame is inside the Display ROI, which a user's framing does
+not guarantee, and it varies with the display's frame rate. `TransitionEdge`
+still measures `full_frame`.
 
 ### Baseline drift, and why there is no detrending
 
@@ -417,7 +469,7 @@ matter within one transition is flagged instead.
 
 Per transition (`TransitionEdge.warnings`): `low-snr`, `ambiguous-edge`,
 `slow-ramp`, `unsteady-level`. Per pair (`LatencyPair.span_warnings`):
-`dropped-frame` (see "Frame-accuracy caveats"). Per signal (`SignalQuality`):
+`dropped-frame`. Per signal (`SignalQuality`):
 `unstable_baseline`, `inconsistent_amplitude`, each comparing transitions
 against each other — baselines **within a polarity only**, since on a square
 wave a rising transition's baseline is the dark level and a falling one's is
@@ -496,7 +548,7 @@ first guesses that still need tuning against real footage.
 
 ### Limits of the locate stage
 
-These are properties of stage 1 and are unchanged:
+These are properties of stage 1:
 
 - A slow multi-frame fade (LCD pixel response, exposure blending) where no
   single step crosses delta is **missed entirely**, even if the cumulative
@@ -514,18 +566,6 @@ These are properties of stage 1 and are unchanged:
   dropping Min Δ to chase a dim transition could start detecting AE hunting as
   transitions. The tell is transitions appearing at implausibly regular
   intervals through a stretch where nothing flashed.
-- Delta is auto-computed on new data (10 % of the combined brightness range,
-  min 5) only while the spinbox is untouched — a user-set or CLI threshold
-  survives re-analysis.
-- Min Spacing suppresses double-triggers on noisy edges; Max Latency bounds the
-  pairing search window so a missed display transition doesn't chain-shift all
-  later pairs. Max Latency auto-computes to half the mean Original Period
-  after analysis (0/"unlimited" if fewer than 2 original transitions were
-  detected), following the same auto/user/CLI-override pattern as delta. An
-  "Auto" button next to the spinbox recomputes and re-applies that value
-  on demand; the click itself counts as a user edit, so it's a one-time
-  snap rather than a standing auto mode.
-
 ## ROI tracking (not yet used by the app)
 
 `core/tracking.py` follows a rectangle's target through a clip. The analysis
@@ -614,13 +654,16 @@ Limits:
   better than the next-best place, but a target lost among stripes may stay
   lost.
 
-## Detector v1 (not yet used by the app)
+## Detector v1
 
-`core/detect_v1.py` is a second detector, written against the reference
-library. The app does not call it: an analysis still runs `detection.py`,
-`edges.py` and `latency.py`, and every number the app reports is unchanged.
-Its one user is `scripts/reference_score.py --detector v1`.
-`reference/README.md` has its results beside the 0.2.x detector's.
+`core/detect_v1.py` is the detector Analyze runs. It was written against the
+reference library and is scored there by
+`scripts/reference_score.py --detector v1`; `reference/README.md` has its
+results beside the 0.2.x detector's. The app adds nothing to it:
+`BrightnessGraphWidget.set_data` calls `detect(original, display)` on the two
+series the extractor delivers, and `tests/test_analysis.py` checks that what
+`core.analysis.build` hands the UI equals what the scorer scores, on every
+recorded and synthetic clip.
 
 What it answers: for each transition of the source, the first frame in which
 the display shows any change caused by it. A display that changes in stages is
@@ -755,140 +798,107 @@ Limits that are known:
 
 ## Manual transition editing
 
-Detection and characterization are heuristics, and across real-world footage the
-conclusion was that neither can be made reliable on noisy signals by tuning
-alone: parameters that read a clean clip correctly produce false edges on a
-dirty one, and the fix is not more knobs. The tool makes a first pass; the user
-walks the transitions, checks each against the video, and corrects what is
-wrong. **A user decision outranks any automatic value and survives every
-parameter change.**
+A detector is a first pass. The user walks the transitions, checks each against
+the video, and corrects what is wrong. **A user decision outranks any automatic
+value and survives a new analysis of the clip.**
 
-`core/manual.py` holds the whole concept, Qt-free and NumPy-free. `core/edges.py`
-and `core/detection.py` know nothing about it — with no edits present the
-pipeline produces exactly the numbers it produced before manual editing existed,
-which is what keeps identical footage and settings reproducible.
+`core/manual.py` holds the record of a correction (`ManualEdit`), what the
+selection points at (`EditTarget`) and how a correction finds its transition
+again (`rebind`), Qt-free and NumPy-free. `core/analysis.py` applies the
+corrections. `core/detect_v1.py` knows nothing about them: with no edits the
+measurements are exactly the detector's flashes.
 
-### Where the two kinds of edit are applied, and why not together
+### One point per marker, and what an edit does
 
-    find_rising/find_falling -> apply_min_spacing
-      -> rebind -> delete_anchors        <- deletions, BEFORE characterization
-      -> characterize_signal
-      -> apply_overrides                 <- moved frames, AFTER characterization
-      -> pair_transitions
+A marker is one point: the first frame that shows the change. `ManualEdit`
+keeps the fields it had in 0.2.x (`roi, polarity, anchor_frame, first_frame,
+full_frame, deleted`) so a sidecar of either version reads the same way.
+`first_frame` is the point; `core.manual.place` writes `full_frame` equal to
+it and nothing reads `full_frame`. `anchor_frame` is the frame the detector
+reported for that transition.
 
-**Deletions must come first.** `characterize_signal` bounds each transition's
-search window at the midpoints to its *neighbouring anchors*, so a noise blip
-located as a transition truncates the window of the real transition beside it —
-the survivor's fully-lit scan stops mid-ramp. Deleting the blip any later would
-leave that damage in place. `tests/test_manual.py` pins this with a synthetic
-ramp whose measured `full_frame` moves once the blip beside it is deleted.
+`core.analysis.build(flashes, in_point, frame_count, edits=..., prev_detected=...,
+dropped_gaps=...)` applies the edits to the flashes the graph kept from
+detection:
 
-**Overrides must come last,** where they cannot disturb anything upstream.
-`anchor_frame` is never touched and pairing keys on anchors, so nudging a marker
-changes the reported milliseconds and nothing else — it can never silently
-re-pair a transition. Deleting one removes an anchor and therefore does re-pair,
-which is exactly what it is for: greedy `pair_transitions` matches the *first*
-following display transition, so a false read beside a real one steals its match
-until the false read is gone.
+- **A moved point.** An Original or a Display edit with a `first_frame` sets
+  the frame that marker is reported at, clamped to the analysed range.
+  Nudge (Shift+Left/Right), M (set to playhead) and Reset work on both kinds
+  of marker. The detector's frame stays in `Point.auto`; the reported frame
+  is `Point.frame`.
+- **A deleted flash.** An Original edit with `deleted` removes its flash from
+  the measurements, and the graph draws a grey × where its marker was.
+- **Delete on a Display marker does nothing to the data.** The controller
+  posts a message saying to move the marker or tick Exclude on its row. A
+  Display edit that carries `deleted` (none is written by this version) is
+  ignored by `build`.
+- **A flash with no reading cannot be given a Display point.** It has no
+  Display marker to select. Its Original marker can still be moved or deleted.
+
+Edits are applied after detection and never feed back into it, so an edit
+changes the reported frames and milliseconds of its own flash and nothing
+else. `BrightnessGraphWidget.set_manual_edits` calls `_rebuild`, which calls
+`build`; `detect` is called from `set_data` only.
 
 ### Identity: an edit is bound to a transition, not to a position
 
-Exclusions are positions in a list and have no identity across a redetect. Manual
-edits cannot work that way — a review pass is too much work to lose to a slider
-nudge — so `rebind` re-resolves each edit onto the current anchors before
-anything reads it. The edit's recorded `anchor_frame` is rewritten to whatever it
-bound to, so a series of small parameter changes *tracks* the transition instead
-of drifting out of the window.
+Exclusions are positions in a list. Manual edits cannot work that way, because
+a review pass is too much work to lose to analysing the clip again with a
+slightly different range or ROI. `rebind` re-binds each edit onto the frames
+the detector reports now, before `build` reads it, and the edit's recorded
+`anchor_frame` is rewritten to whatever it bound to.
 
-The match is by **continuity with the previous detection pass**, not by
-proximity alone. `rebind` receives the anchors the previous pass detected for the
-same ROI and polarity (the graph's `_detected_anchors`, taken before deletions so
-a deleted transition still counts as detected). The claimants for the new anchors
-are every previously detected anchor, edited or not, plus every edit whose
-`anchor_frame` was not among them (a dormant edit). Claimants take anchors
+The match is by **continuity with the previous analysis**, not by proximity
+alone. `rebind` receives the frames the previous build's detection reported
+for the same ROI and polarity (`Analysis.detected`, taken before deletions so
+a deleted flash still counts as detected). The claimants for the new frames
+are every previously detected frame, edited or not, plus every edit whose
+`anchor_frame` was not among them (a dormant edit). Claimants take frames
 one-to-one, nearest first, within `REBIND_WINDOW_FRAMES`. At equal distance a
-previously detected anchor outranks a dormant edit, then the lower anchor frame
-wins, then the lower claimant frame, so the result never depends on the order the
-user made the edits in. An edit on a previously detected anchor moves to whatever
-that anchor claimed; a dormant edit moves to what it claimed itself.
+previously detected frame outranks a dormant edit, then the lower frame wins,
+then the lower claimant frame, so the result never depends on the order the
+user made the edits in. An edit on a previously detected frame moves to
+whatever that frame claimed; a dormant edit moves to what it claimed itself.
 
-Proximity alone was not enough. With a false read deleted at frame 103 and the
-real transition at 100, any pass that stopped detecting 103 left the edit as the
-only claimant for 100, three frames away and inside the window. The edit moved to
-100 and stayed there, so the real transition was deleted and the false read came
-back. Under continuity 100 is claimed by its own predecessor at distance 0 and
-the edit stays dormant at 103 until 103 is detected again.
+Proximity alone was not enough in 0.2.x, where a deletion on a false read
+three frames from a real transition moved onto the real one as soon as the
+false read stopped being detected. Under continuity the real transition is
+claimed by its own predecessor at distance 0 and the edit stays dormant.
 
-The previous-pass anchors are emptied by `clear_data`, which `open_file` calls
+The previous detection is emptied by `clear_data`, which `open_file` calls
 before it loads the next clip's edits, so nothing carries from one clip to
-another. On the first pass after that there are no predecessors, every edit is a
-dormant claimant, and the match is by proximity. Re-running Analyze on the same
-clip does not clear them.
+another. On the first build after that there are no predecessors, every edit
+is a dormant claimant, and the match is by proximity. That is also how edits
+from a 0.2.x sidecar attach: each was bound to the 0.2.x detector's frame for
+its transition, which lies within a few frames of this detector's. Re-running
+Analyze on the same clip does not clear the previous detection.
 
-Anchors do not move at all when Edge Sensitivity or Max Latency change — neither
-reaches `core/detection.py` — and move a frame or two under Min ΔBrightness or
-Min Spacing, since the steepest step stays where it is and only the run collapsed
-around it grows.
+An edit that finds no frame is left **dormant, not discarded**: its transition
+is not being detected in this analysis, and an analysis that finds it again
+brings the user's decision back. A dormant deletion draws nothing — a cross
+where detection found nothing would claim something was removed that was
+never there.
 
-An edit that finds no anchor is left **dormant, not discarded**: its transition
-is not currently being detected, but raising Min Δ and lowering it again must
-bring the user's decision back rather than silently losing it. A dormant deletion
-draws nothing — a cross where detection found nothing this pass would claim
-something was removed that was never there.
+`BrightnessGraphWidget` owns the rebinding (it holds the flashes) and hands the
+updated list back through `manual_edits_rebound`. `ManualEditController`
+(`ui/edit_controller.py`), which owns the authoritative list and applies every
+editing action, must only **store** what arrives there; calling
+`set_manual_edits` in response would re-enter the rebuild that produced it —
+the same non-reentrancy rule that governs `set_excluded_pairs`.
 
-`BrightnessGraphWidget` owns the rebinding (it is where the anchor lists live)
-and hands the updated list back through `manual_edits_rebound`.
-`ManualEditController` (`ui/edit_controller.py`), which owns the authoritative
-list and applies every editing action, must only **store** what arrives there; calling
-`set_manual_edits` in response would re-enter the redetect that produced it — the
-same non-reentrancy rule that already governs `set_excluded_pairs`.
+### Exclusions are cleared by the flashes changing, not by the signal firing
 
-### Nudging pushes; it does not block
+`_on_pairs_rebuilt` compares a signature of the pair lists —
+`Measurement.key`, which is `(original.auto, display.auto)`, per flash, per
+direction — and clears both exclusion sets only when that changed.
 
-`_characterize_one` clamps both frames to the anchor, so on an instantaneous
-transition — the normal shape for an LED source — `first_frame == full_frame`.
-`_edge_frames` collapses them into a set and `_populate_mid` draws no midpoint
-dot, so the graph shows **one** triangle there.
-
-Blocking at `first <= full` would therefore make "nudge first-light right" and
-"nudge fully-lit left" dead keys on the most ordinary transition there is.
-Instead `set_frame` pushes: raising first-light past fully-lit carries fully-lit
-along, and vice versa. On a coincident marker that moves the whole transition,
-which is what someone looking at a single triangle means by nudging it. The edit
-panel shows both frame numbers at all times so a push is never invisible, and the
-message line names it (the save that follows 500 ms later does not replace the
-notice; see *The message line*).
-
-**Both ends are pinned once either is touched.** Leaving the untouched end
-tracking the algorithm would let it move on its own at the next parameter change,
-which is not something "the user's decision is authoritative" can be allowed to
-mean. Reset restores both together.
-
-### Which warnings survive an override
-
-`slow-ramp` and `ambiguous-edge` are dropped; `low-snr` and `unsteady-level` are
-kept. The first two describe how confident the *automatic reading* was about
-*where the edge lay*, and that reading no longer exists once a person has said
-where it is — leaving them would be crying wolf about a question already
-answered. The last two describe the signal itself and are just as true
-afterwards. The ✎ column is what tells a reader a human placed the point; it sits
-beside ⚠ rather than replacing it, because a pair can carry both and they answer
-different questions.
-
-### Exclusions are now cleared by the pairs changing, not by the signal firing
-
-`_on_pairs_rebuilt` used to clear both exclusion sets on every `pairs_updated`.
-It now compares a signature of the pair list — `(orig_frame, disp_frame)` per
-pair, per direction — and clears only when that actually changed.
-
-This is required, not a tidy-up: a nudge re-runs the pipeline but provably cannot
-re-pair anything, so the old rule would have wiped the user's Exclude ticks on
-every keypress and made the two features unusable together. A deletion, a
-threshold change that moves anchors, and a fresh Analyze all still clear —
-Analyze unconditionally, by resetting the signature at click time, since it is an
-explicit "start this measurement over" even when the pairs come out identical. It
-also fixes an existing wart: changing Edge Sensitivity used to clear exclusions
-despite pairing being unchanged.
+The key is built from the detector's frames, which a nudge never touches. A
+nudge rebuilds the measurements and fires `pairs_updated`, and keying the
+signature on the reported frames instead would wipe the user's Exclude ticks
+on every keypress. A deletion changes the list and clears them. A fresh
+Analyze clears them unconditionally, by resetting the signature at click
+time, since it is an explicit "start this measurement over" even when the
+flashes come out identical.
 
 ### Selection is independent of the playhead
 
@@ -898,42 +908,45 @@ either side of a marker to judge it must not cost the user their hold on it, so
 plain Left/Right stay pure playhead stepping and are the verification keys.
 
 An `EditTarget` is `(roi, polarity, anchor_frame, which)`. It addresses the
-transition by anchor rather than by the frame its marker sits on, because nudging
-moves the marker and a selection that lost track of its transition the moment it
-moved would be useless.
+transition by the detector's frame rather than by the frame its marker sits
+on, because nudging moves the marker and a selection that lost track of its
+transition the moment it moved would be useless. `which` is always `"first"`.
 
 Up/Down select the marker they land on. Without that, every transition would need
 a mouse trip to the graph before it could be nudged, which breaks the one flow
 the feature exists for. Clicking a marker selects it (reusing the snap that
 click-to-seek already does), clicking bare graph clears the selection, and
-clicking a results row selects that pair's marker.
+clicking a results row selects that pair's marker. Shift+Up/Down, which chose
+between a transition's two points in 0.2.x, are accepted and do nothing, so a
+habitual press does not fall through to Up/Down and walk the selection away.
 
 Hit-testing stays **X-first**, for the reason given under Graph zoom/pan: the
 real cursor is blanked while the hover line shows, so the user cannot aim by Y. Y
 is used only to break a tie between markers on the *same* frame on the two
-traces, which are far apart vertically. Where `first == full` the two ends are
-indistinguishable by position, so a click selects first-light and Shift+↑/↓ is
-how the other end is reached — vertical keys choose *which* point, horizontal
-keys *move* it.
+traces, which are far apart vertically.
 
-A deleted transition stays drawn (a dim grey ×) and stays selectable. A deletion
-the user cannot see is one they cannot check, and one they cannot select is one
-they cannot undo. It is excluded from pairing, from Up/Down navigation and from
-the unmatched list. Because Up/Down skip it, a click is the only way back to it
-once the selection has moved on, so the × is a hover and click-snap target like
-a live marker (`_hit_test_any_marker`); the matched-pair ring hit-test ignores
-it. Drawing, hit-testing and the click-to-select index all read
-`_visible_deleted()`, which leaves out a × in a hidden polarity and one whose
-draw frame (a `first_frame` pinned before the in/out range changed) is outside
-the analysed range. `_apply_polarity` redraws it too, so the × follows a
-Direction change at once instead of waiting for the next redetect.
+A deleted flash stays drawn (a dim grey × on the Original trace) and stays
+selectable. A deletion the user cannot see is one they cannot check, and one
+they cannot select is one they cannot undo. It is left out of the results, of
+Up/Down navigation and of the no-reading list. Because Up/Down skip it, a
+click is the only way back to it once the selection has moved on, so the × is
+a hover and click-snap target like a live marker (`_hit_test_any_marker`); the
+pair ring hit-test ignores it. Drawing, hit-testing and the click-to-select
+index all read `_visible_deleted()`, which leaves out a × in a hidden polarity
+and one whose draw frame (a `first_frame` set before the in/out range changed)
+is outside the analysed range. `_apply_polarity` redraws it too, so the ×
+follows a Direction change at once.
+
+The pair ring, the connector highlight and the results-row tint apply to
+flashes with a reading. A flash with no reading is reached through the
+Unmatched buttons and by clicking its marker or row.
 
 ## The settings sidecar
 
 `<video>.latency.json`, written beside the clip. `core/session.py`.
 
-A review pass is real work, so it is saved, along with every analysis parameter,
-and restored when the clip is reopened. `SessionState` carries the **same field
+A review pass is real work, so it is saved, along with the settings, and
+restored when the clip is reopened. `SessionState` carries the **same field
 names as the argparse namespace** built in `ui/cli.py`, so a restored session and a
 command line are applied by one code path (`MainWindow._apply_settings`) and
 cannot drift apart in what they mean. That is also what makes the precedence rule
@@ -969,22 +982,37 @@ list reads as no edits. NaN and infinities (JSON spells one as `1e999`) are
 rejected there and never reach the app. A settings file is a convenience, and no
 convenience gets to stop a measurement tool from opening footage.
 
-`min_delta` and `max_latency` are saved only when the user (or the command line)
-chose them; an auto-computed one is saved as `null`, so a reopened session
-recomputes it exactly as the original did. A restored number sets the existing
-*user-set* flags, or the auto-computation when extraction finishes would replace
-the saved value. Sidecars from before this rule always carry numbers and keep
-loading as pinned.
+### Versions
 
-Both parameters follow one rule, implemented once in `OverridableSetting`
-(`ui/overridable_setting.py`) and instantiated per spinbox. `resolve(auto)`
-returns the value an analysis runs at: a pending one-shot value (the command
-line's, clamped to the spinbox range, consumed by that analysis and from then
-on a user choice), else the spinbox value if `user_set`, else the automatic
-value. A spinbox edit or the Auto button (`user_edited()`) and opening a clip
-(`reset()`) both drop a one-shot no analysis has used. `saved_value()` is what
-the sidecar stores: the number if `user_set`, otherwise `None`. `apply_cli_args` hands the one-shot values over and leaves
-the argparse namespace as it was parsed.
+The file written is `"version": 2`. It holds `detector` (`"v1"`, the detector
+the edits were made against), `fps`, `roi_original`, `roi_display`,
+`direction`, `in_point`, `out_point`, `manual_edits` and `clip`.
+
+Version 1 is what 0.2.x wrote. It has no `detector` and carries four detection
+settings this version has no use for: `min_delta`, `min_spacing`,
+`edge_sigma`, `max_latency`. `load_session` reads both versions. From a
+version 1 file:
+
+- FPS, both ROIs, the direction and the in/out points are restored.
+- The four settings are not read. The ones the file held a value for are
+  listed in `SessionState.ignored_settings` (0.2.x wrote `null` for a
+  threshold it computed itself, and that is not reported).
+- Moved markers are kept. On the first Analyze `rebind` attaches each to this
+  detector's transition within `REBIND_WINDOW_FRAMES` of the 0.2.x frame, and
+  the row shows the ✎ mark. One with no transition that near stays dormant.
+- Deletions are dropped and counted in `SessionState.dropped_deletions`. In
+  0.2.x deleting a transition made the pairing match around it; here a
+  deletion removes a whole flash, so carrying one over would remove a
+  measurement the user never asked to remove.
+
+The restore notice names the ignored settings and the number of dropped
+deletions, at warning level, and says the file will be kept. The file is left
+untouched until this session has something to save and is then moved to
+`<video>.latency.json.bak` (`set_aside_session`, replacing an older backup)
+before the version 2 file is written, so opening the clip in 0.2.x again only
+needs the `.bak` renamed back.
+
+### Tied to the footage
 
 The sidecar records which footage it was written for: `clip` holds the frame
 count, width, height and file size in bytes — metadata the app already has plus
@@ -1007,6 +1035,16 @@ The per-pair Exclude checkboxes are deliberately **not** persisted. They have no
 stable identity (see above), and giving them one is a separate redesign rather
 than something to bolt on here.
 
+### The command line
+
+`--min-delta`, `--min-spacing`, `--edge-sigma` and `--max-latency` are still
+accepted, with any value, so a saved 0.2.x command keeps starting the app.
+They are hidden from `--help` and do nothing. When one is given,
+`ui.cli.legacy_flags_message` names it ("--min-delta, --max-latency are no
+longer used and were ignored"); `ui.cli.run` prints that to stderr and
+`apply_cli_args` adds it to the message line. Show CLI Options no longer
+writes them.
+
 ## The message line
 
 The row under the timeline holds two labels. `status_label` is the frame/time
@@ -1024,8 +1062,8 @@ whatever its level, except the two kinds nobody asked for. Those are dropped if
 any other message was posted within `MESSAGE_HOLD_S` (6 s):
 
 - `routine`, the debounced "Settings saved to …". It trails every edit by half
-  a second, so without this it replaced the notice for the edit that caused it,
-  the "pushed" notice above in particular. A save *failure* is an error and
+  a second, so without this it replaced the notice for the edit that caused it
+  (where a nudged marker went, for one). A save *failure* is an error and
   always shows.
 - `progress`, the "Analyzing… n / m frames" counter. It arrives many times a
   second and would replace a warning before it could be read. One counter
@@ -1034,7 +1072,7 @@ any other message was posted within `MESSAGE_HOLD_S` (6 s):
   `_hide_analysis_progress` removes a counter left behind when a run ends with
   no message of its own (Cancel).
 
-Feedback for something the user just did (a nudge or push notice, a delete,
+Feedback for something the user just did (a nudge notice, a delete,
 restore or reset, "Select a transition marker first", "Analysis complete", the
 export confirmation) is never dropped, even straight after a warning or an
 error. A key press that appears to do nothing is worse than a warning that is
@@ -1178,18 +1216,17 @@ the file and the reason, with the session left as it was.
   sets it, and no latency or frame count is adjusted for a dropped frame.
   `MainWindow._on_extract_finished` puts the clip-level phrases
   (`clip_warnings`) in front of the completion notice as one warning-level
-  message, once per Analyze; a parameter change that re-runs detection does
+  message, once per Analyze; an edit that rebuilds the measurements does
   not post it again. The rate-mismatch phrase is left out when the FPS field
   already agrees with the frame spacing, and the low-rate phrase when the FPS
   field holds a rate above the limit. The gap indices go to
-  `BrightnessGraphWidget.set_data`, and every pairing pass calls
-  `core.latency.flag_dropped_frames`, which sets `LatencyPair.span_warnings`
-  to `dropped-frame` on each pair with a gap between its Original and Display
-  first-pixel frames. `quality_warnings()` appends it after the two edges'
-  flags, so the ⚠ column, its tooltip, the banner, Exclude Flagged and the CSV
-  pick it up with no further code. It is a field of the pair and not of a
-  `TransitionEdge` because it describes the span between two transitions;
-  graph markers, which are styled per edge, do not show it.
+  `BrightnessGraphWidget.set_data`, and every `core.analysis.build` sets
+  `Measurement.span_warnings` to `dropped-frame` on each measurement with a
+  gap between its Original and Display frames as reported (so moving a marker
+  across a gap changes the flag). `quality_warnings()` returns it, so the ⚠
+  column, its tooltip, the banner, Exclude Flagged and the CSV pick it up
+  with no further code. Graph markers do not show it. The slug's constant
+  lives in `core/timing.py`.
 - `CAP_PROP_POS_FRAMES` seeks can be approximate on long-GOP codecs. Latency
   *deltas* are immune (both ROIs come from the same frames), but absolute frame
   labels can be offset if the initial seek lands wrong.
