@@ -1,6 +1,6 @@
 <svg
  viewBox="0.00 0.00 358.00 763.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" role="img" aria-labelledby="dotsvg-title">
-<title id="dotsvg-title">Data flow: video file through VideoReader, ROI selection, brightness extraction, transition detection and pairing, to the results table and CSV export</title>
+<title id="dotsvg-title">Data flow: video file through VideoReader, ROI selection, per-frame ROI data extraction, transition detection and the measurements built from it, to the graph, results table and CSV export</title>
 <g id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(4 759.37)">
 <title>G</title>
 <polygon fill="#14161a" stroke="none" points="-4,4 -4,-759.37 353.63,-759.37 353.63,4 -4,4"/>

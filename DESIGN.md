@@ -48,8 +48,8 @@ core/
                           every manual edit, read/written per clip
   export.py               CSV export of the measurements (stdlib csv)
   detection.py            the 0.2.x detector (locate, characterize, pair).
-  edges.py                Not used by the app; kept so reference_score.py
-  latency.py              --detector v0 can still score it
+  edges.py                Not used by the app; kept as the comparison baseline
+  latency.py              reference_score.py --detector v0 scores
   view_range.py            pure clamp/center/zoom/pan math for graph zoom
   tracking.py             follows an ROI's rectangle through a clip as the
                           camera moves: per-frame offset, confidence and a
@@ -68,6 +68,11 @@ scripts/
                           follows the ROIs and stores where they were
   reference_score.py      score a detector against every reference clip,
                           recorded then synthetic
+  build.sh,               local PyInstaller builds (see BUILDING.md)
+  build-windows.ps1
+manual_testing/
+  make_smoke_clip.py      writes a small synthetic clip with a known latency,
+                          for trying the app by hand
 ui/
   main_window.py          MainWindow: layout, wiring and the top-level flow
                           (open, analyze, sidecar, message line, CSV export)
@@ -162,8 +167,9 @@ first, `_hit_test_any_marker` the second.
    frame is kept as a measurement with no reading: it has a row and a red
    Original marker, and no latency, until the user places a Display point on
    it. `set_data` emits `pairs_updated` once.
-6. **Results** — pairs feed the rise/fall results tables, the mean/min/max
-   summary, CSV export, and the FPS verification row (measured
+6. **Results** — pairs feed the rise/fall results tables, the
+   Mean/Min/Max/Median summary, CSV export (see "CSV export"), and the FPS
+   verification row (measured
    original-pattern period vs. user-entered known period → computed true
    fps). Each results row has a manual Exclude checkbox that drops that pair
    from the Mean/Min/Max/Median summary and from the CSV's `Excluded` column
@@ -322,268 +328,24 @@ drag started until an incidental future move.
 
 ## Detection and what is reported
 
-Analyze runs detector v1 (`core/detect_v1.py`, described under "Detector v1").
-It is the function `scripts/reference_score.py --detector v1` scores against
-the reference library, called on arrays produced by the same `ROI.stats`, so a
-change to the detector shows in the scorer before it shows in the app.
+Analyze runs detector v1 (`core/detect_v1.py`). It is the function
+`scripts/reference_score.py --detector v1` scores against the reference
+library, called on arrays produced by the same `ROI.stats`, so a change to the
+detector shows in the scorer before it shows in the app.
 
     first-pixel latency = display first frame - source first frame
 
-That is the only metric. Both frames are the first one that shows the change.
-The 0.2.x releases also drew a "fully lit" frame for each transition; v1 has
-no such point and the graph draws one marker per transition.
+That is the only metric. Both frames are the first one that shows the change,
+and the graph draws one marker per transition. There are no detection
+settings.
 
-**No reading.** Where the detector finds no change of the display it can
-attribute to a flash, the flash is reported with no display frame and the
-detector's reason (`Flash.note`). The app keeps it visible rather than
-dropping it: slug `no-reading` in the ⚠ column and the CSV, the reason as the
-tooltip, a red Original marker the Unmatched buttons walk, and a banner line
-"N of M flashes have no confident reading and are left out of the
-statistics". It is never in Mean/Min/Max/Median, unless the user places its
-Display point by hand (see "A Display point placed on a flash with no
-reading"); the slug is then `placed-by-hand`.
+The sections that follow take an analysis in the order its data moves: "ROI
+tracking" (optional; it decides which pixels extraction reads), "Detector v1",
+"Manual transition editing" (what `core.analysis.build` does with the
+detector's flashes), "Warnings", "CSV export" and "The settings sidecar".
+"Known limits" lists what the method cannot do, and "The 0.2.x detector"
+describes the comparison baseline the scorer still runs.
 
-**Warnings.** Per measurement: `no-reading` or, in its place,
-`placed-by-hand`; `dropped-frame` (see "Frame-accuracy caveats"); and
-`tracking-lost`, which only an analysis with Track ROIs on can carry (see
-"Tracking in the app"). Per clip, on the completion notice only
-(`core.analysis.detection_warnings` after the three timing warnings): no
-transitions of the source were found; or more than half of one direction's
-flashes, and at least two, have no reading. The second names the usual cause:
-the source's on time and its off time must each be longer than the latency,
-because the detector stops looking for a response at the source's next
-transition. The per-transition checks of 0.2.x (`low-snr`, `ambiguous-edge`,
-`slow-ramp`, `unsteady-level`) and its per-signal banner sentences are gone
-with the code that produced them.
-
-**Cost.** `detect` takes about 1.1 s per 10,000 frames on synthetic data. It
-runs in the extractor thread once the frames are in, so the window stays
-responsive; the progress bar sits at 100 % while it runs. It is not
-interruptible: Cancel during it takes effect when it returns, and the result
-is then dropped.
-
-**Zero latency reads as no reading.** A display trace identical to the
-source's, frame for frame, gives no reading under v1. A real display is
-always at least a frame behind a 240 fps camera's view of the source, so this
-matters to synthetic test data only.
-
-## The 0.2.x detector (not used by the app)
-
-`core/detection.py`, `core/edges.py` and `core/latency.py` are the detector the
-app ran through 0.2.x. Nothing in `ui/` imports them now. They stay, with their
-tests, so `scripts/reference_score.py --detector v0` can keep scoring that
-detector beside v1. The rest of this section describes them as they are, and
-records what was learned from real footage while they were in use; where it
-mentions settings or warnings in the window, those were the 0.2.x window's.
-
-Detection runs in **two stages**, deliberately kept in separate modules:
-
-1. **Locate** (`core/detection.py`) — *which* transitions exist. A per-frame
-   derivative threshold; a run of consecutive over-threshold steps collapses to
-   the frame of steepest change, the **anchor**. Pairing, Min Spacing and the
-   Original Period heuristic all key on anchors.
-2. **Characterize** (`core/edges.py`) — *how far each one extends*. Given the
-   anchor, walk outward to find first-light and fully-lit.
-
-The anchor is the most robust point on the curve for matching, but it is not
-the first-pixel frame: on an asymmetric ramp the steepest step sits early.
-
-### The source light is not always an LED
-
-Test setups vary: an LED bulb, some other kind of bulb, or a computer screen
-playing a test pattern. **Never tune detection to one of them.** Each has a
-different transition shape:
-
-- **LED** — near-instant; first-light and fully-lit are one or two frames apart.
-- **Incandescent/other bulb** — ramps slowly and *uniformly* across the whole
-  lit area.
-- **Screen** — lights progressively by scanline, so a small area is fully bright
-  while the rest is still dark.
-
-ROI **mean** brightness is the source-agnostic statistic, and that is why it
-stays. A high percentile or a lit-pixel fraction is tempting — it detects a
-screen's first scanline far more sensitively than a mean does, since a mean
-barely moves when 5% of the area lights. But on a bulb that brightens uniformly
-the same statistic fires the instant any single pixel crosses a threshold, which
-is noise, not signal. It would optimise for one source at the others' expense.
-
-The same applies to ramp length: a multi-frame rise is a property of the source,
-not a defect, and must not be treated as bad data on its own.
-
-### The metric it reported
-
-    first-pixel latency = display first_frame - source first_frame
-
-Where either end could not be characterized it fell back to the anchor delta
-rather than mixing an edge frame against an anchor frame. Full-frame latency
-(display `full_frame` minus source `first_frame`) and the average of the two
-were reported through 0.2.x and then removed: full-frame is only meaningful
-when the whole frame is inside the Display ROI, which a user's framing does
-not guarantee, and it varies with the display's frame rate. `TransitionEdge`
-still measures `full_frame`.
-
-### Baseline drift, and why there is no detrending
-
-Baseline, plateau and noise are all measured **locally**, per transition, from
-the flat runs immediately either side of it. Nothing is computed once globally
-and reused. Each transition calibrates against its own local levels.
-
-"Local" means local in **time**, not merely local to the neighbouring
-transitions, and the distinction is not academic. On real 240fps footage the
-gap between flashes ran to 276 frames, and that stretch drifted 143 levels end
-to end; a median over all of it is nothing like the level immediately before
-the transition. `LEVEL_WINDOW_FRAMES` caps each level's measurement window to
-the frames nearest the transition. `estimate_noise` chunks flat runs by the
-same window before taking residuals, for the same reason — measured in one
-pass over a whole drifting run, a display's sigma came out at 17 levels when
-its actual frame-to-frame scatter was well under one.
-
-**The band widens with the baseline's own wander** (`DRIFT_BAND_K` × the
-measured tilt), and this applies to the **first-light band only**. First-light
-is found by walking *backward* from the anchor, so it traverses the baseline
-and will run the entire length of any creep it cannot distinguish from signal.
-Real footage had a display's dark level climbing ~0.35 levels/frame for 20+
-frames before each flash; with a band sized only for frame-to-frame scatter the
-walk sailed straight through it and reported **0.00 ms latency**, which is
-physically impossible. Fully-lit is found by scanning *forward* and stops at
-the first qualifying frame, so it never traverses drift — widening its band
-buys no robustness and costs real precision, and doing so made a 4-frame
-synthetic ramp measure as 3.
-
-The drift term is self-calibrating: with no tilt it contributes nothing, so
-precision on clean footage is not sacrificed to robustness on drifting footage.
-
-Sigma takes the **larger** of the local and pooled estimates. Local alone keeps
-drift out, but a MAD over the dozen frames either side of one transition has
-high variance and tends to come out low, and under-estimating sigma is the
-dangerous direction — it narrows the band and reports first-light early. The
-pooled figure is scatter about each segment's own median, so using it as a
-floor costs no drift immunity.
-
-**Local sigma itself takes the larger of pre's and post's own MAD, computed
-separately — never one MAD pooled over both concatenated.** Pre (baseline) and
-post (plateau) can have genuinely different noise floors: on real 240fps
-footage of a flickering LED source, the dark baseline sat rock-steady while
-the lit plateau carried a few levels of real scatter (PWM flicker). Pooling
-let the quiet baseline's near-zero residuals drag the combined MAD down to
-~0.08 despite the plateau visibly bouncing several levels — sigma this
-underestimated let a too-tight band go uncrossed for several frames, delaying
-that transition's `full_frame` until noise happened to cross it by chance,
-which measured a 4-frame ramp on a source that reaches full brightness in 1-2
-frames. Taking each side's MAD separately fixed this without touching the
-pooled *global* floor above, which stays pooled across the whole signal — a
-tempting whole-signal "take the max across every chunk" alternative was tried
-and rejected, since one genuinely anomalous frame elsewhere in the clip (a
-spurious brightness spike mid-transition, unrelated to this fix) blew that
-estimate up to ~48 and made every band absurd. The dilution problem is local
-to one transition's own pre/post windows; fix it there.
-
-There is deliberately **no detrending**. For slow drift it is redundant given
-local baselines; for fast drift the data is genuinely corrupt and subtracting a
-trend would hide that behind a plausible-looking number. Drift fast enough to
-matter within one transition is flagged instead.
-
-### The dirty-data guard
-
-Per transition (`TransitionEdge.warnings`): `low-snr`, `ambiguous-edge`,
-`slow-ramp`, `unsteady-level`. Per pair (`LatencyPair.span_warnings`):
-`dropped-frame`. Per signal (`SignalQuality`):
-`unstable_baseline`, `inconsistent_amplitude`, each comparing transitions
-against each other — baselines **within a polarity only**, since on a square
-wave a rising transition's baseline is the dark level and a falling one's is
-the bright level.
-
-### The device under test moves its own baseline
-
-The Display ROI shows the *device under test's* image. If that device has
-auto-exposure — most FPV cameras do — its AE opens up through every dark
-stretch of the test pattern and closes when the light fires. Measured on real
-footage across one LED-off period, the display's level went
-34 → 43 → 90 → 126 → 91 → 104 before the next flash: AE opening, then hunting.
-
-That is the device working normally, not a defective recording, and the
-measurements came out **correct anyway** — the drift-aware band exists exactly
-for this. It is why `unstable_baseline` and `inconsistent_amplitude` describe
-signal *shape* and are never presented as errors. Framing, changing light, a
-nudged camera and AE on the device under test all produce an identical
-signature, so **nothing may assert a cause**; the tool reports what it measured
-and the person who set the shot up supplies the why.
-
-Two retractions worth recording, because both are easy to arrive at again:
-
-- **Do not judge "is this ROI framed correctly" with an absolute brightness
-  threshold.** Counting pixels above `dark + 40` said the reference clip's
-  Display ROI was 29% permanently bright and 25% permanently dark, implying
-  bad framing. It was an artifact — exposure and screen brightness vary, so an
-  absolute cutoff measures the wrong thing. Redone per-pixel, comparing each
-  pixel only against itself at two times, **89% of that ROI participates fully**
-  and the framing is fine.
-- **The recording camera's exposure was locked, and background patches away
-  from both screens swing *with* the light** (2.3 → 39/87/175), which is the
-  light illuminating the room — the opposite sign from AE compensation. Do not
-  re-diagnose the recording camera.
-
-### Which UI each level drives
-
-The two levels drive **different UI**, and the distinction matters: the ⚠
-column and Exclude Flagged key on per-transition flags; the banner keys on the
-per-signal verdict, and renders it as information rather than a warning unless
-some measurement is flagged too. A steadily drifting baseline flags the *signal* but flags
-no individual pair, because under pure drift every transition is still locally
-well-measured and its latency is genuinely fine. Drift mild relative to the
-step is absorbed by the adaptive band and raises no per-transition warning at
-all — the measurement is correct, so flagging it would be noise, and a warning
-that fires on every mild creep is one the user learns to ignore.
-
-`unsteady-level` compares the **tilt** of a level region (medians of its first
-and last quarters) against both a fraction of amplitude and a multiple of
-sigma. Peak-to-peak was the obvious first choice and is wrong: ptp grows with
-noise, so on real footage it called a perfectly flat but noisy display region
-drifting — flagging every pair of a good clip, which is precisely how a warning
-gets trained into being ignored. Both terms are needed; the sigma term is what
-separates a noisy level from a moving one.
-
-The guard warns and never suppresses. A flag is a prompt to look, not a
-verdict; Exclude Flagged is a button the user presses, and it reuses the
-existing exclusion sets rather than introducing a parallel mechanism.
-
-Two estimator subtleties worth not re-deriving:
-
-- The quality checks use **max-deviation-from-median, not MAD**, even though
-  MAD is used for noise. MAD is robust *to outliers*, and an outlier is exactly
-  what those checks exist to catch: one cycle at half amplitude among four good
-  ones leaves MAD at exactly zero.
-- `slow-ramp` measures the ramp against the **whole** gap to the neighbouring
-  transitions, not half of it. Half made the verdict depend on how much empty
-  space happened to surround a transition rather than on the transition itself.
-
-All the thresholds are named constants in `core/edges.py`. They have been
-calibrated against one real 240fps clip (4 transitions, LED source) plus
-synthetic cases, which is a start, not a validation — footage from a bulb or a
-screen source has not been tested at all, and those have very different
-transition shapes (see above). They are still
-first guesses that still need tuning against real footage.
-
-### Limits of the locate stage
-
-These are properties of stage 1:
-
-- A slow multi-frame fade (LCD pixel response, exposure blending) where no
-  single step crosses delta is **missed entirely**, even if the cumulative
-  change is large. Lower delta or a faster test pattern edge is the workaround.
-  Characterization cannot rescue this: it only measures transitions the locate
-  stage already found.
-- A step change in ROI composition — the display snapping into frame — is
-  detected as a genuine transition. Characterization now flags it, but does not
-  suppress it; rejecting non-transition steps would mean changing the locate
-  stage, which would move existing measurements.
-- **Lowering Min ΔBrightness far enough can make auto-exposure look like a
-  transition.** On the reference footage the device under test's AE moved the
-  display 25–39 levels over ten frames. That is only ~3 levels per frame, so a
-  per-frame derivative at the Min Δ of 20 in use never saw it — but someone
-  dropping Min Δ to chase a dim transition could start detecting AE hunting as
-  transitions. The tell is transitions appearing at implausibly regular
-  intervals through a stretch where nothing flashed.
 ## ROI tracking
 
 `core/tracking.py` follows a rectangle's target through a clip. It has two
@@ -805,13 +567,16 @@ leg, so an ROI drawn late in a long range costs up to one more decode of
 that range. The progress counter counts every frame decoded in both passes,
 so its total is larger than the in/out range.
 
-**Not the same on every run, in the last place.** `cv2.magnitude`, which ends
-the tracker's edge image, does not return the same float32 bits on every
-call for the same input (OpenCV 5.0.0). The tracked offsets therefore differ
-by about one part in a million between two runs on the same file. The
-whole-pixel rectangle positions, which are all the extraction reads, come out
-the same unless an offset lies that close to a rounding threshold; no such
-case has been seen. With tracking off nothing of this applies.
+**A tracked run can differ by a pixel from the last one.** `cv2.magnitude`,
+which ends the tracker's edge image, does not return the same float32 bits on
+every call for the same input (OpenCV 5.0.0). The tracked offsets therefore
+differ by about one part in a million between two runs on the same file. The
+extraction reads whole-pixel rectangle positions, which come out the same
+unless an offset lies that close to a rounding threshold; where one does, the
+rectangle sits one pixel apart in the two runs and the values read from it
+differ. So a tracked analysis is not held to "identical footage and settings
+give identical numbers"; an untracked one is, and nothing of this applies to
+it.
 
 ## Detector v1
 
@@ -819,10 +584,16 @@ case has been seen. With tracking off nothing of this applies.
 reference library and is scored there by
 `scripts/reference_score.py --detector v1`; `reference/README.md` has its
 results beside the 0.2.x detector's. The app adds nothing to it:
-`BrightnessGraphWidget.set_data` calls `detect(original, display)` on the two
-series the extractor delivers, and `tests/test_analysis.py` checks that what
+`BrightnessExtractor` calls `detect(original, display)` on the two series it
+has just filled, and `tests/test_analysis.py` checks that what
 `core.analysis.build` hands the UI equals what the scorer scores, on every
 recorded and synthetic clip.
+
+**Cost.** `detect` takes about 1.1 s per 10,000 frames on synthetic data. It
+runs in the extractor thread once the frames are in, so the window stays
+responsive; the progress bar sits at 100 % while it runs. It is not
+interruptible: Cancel during it takes effect when it returns, and the result
+is then dropped.
 
 What it answers: for each transition of the source, the first frame in which
 the display shows any change caused by it. A display that changes in stages is
@@ -835,13 +606,15 @@ flag of a tracked ROI: the arrays a reference clip stores.
 
 The rules, in the order they are applied:
 
-1. **The source comes first.** Its dark and bright levels are the 1st and 99th
-   percentiles of its own trace. A transition is the trace reaching 50 % of
-   that range from below, or dropping under 30 % from above; the thresholds
-   sit low because a recorded source's bright level sinks to 65 % of its
-   highest within one clip. Nothing about the display enters this, so a dim
-   source beside a bright display is found. The
-   transition's frame is the first one that left the level the source was
+1. **The source comes first.** Only its ROI mean is read. Its dark and bright
+   levels are the 1st and 99th percentiles of that trace, so a level counts
+   once the source spends 1 % of the analysed frames there, and a source
+   whose range is under 10 noise standard deviations has no transitions. A
+   transition is the trace reaching 50 % of the range from below, or dropping
+   under 30 % from above; the thresholds sit low because a recorded source's
+   bright level sinks to 65 % of its highest within one clip. Nothing about
+   the display enters this, so a dim source beside a bright display is found.
+   The transition's frame is the first one that left the level the source was
    resting at: walking back from the crossing, a frame belongs to the
    transition while it is more than 6 noise standard deviations from the
    median of the 6 frames before it.
@@ -932,12 +705,23 @@ Limits that are known:
   is not seen. The detector then reports the next stage of the response, a
   wrong frame, and has no way to know.
 - A latency longer than the gap to the source's next transition cannot be
-  read: the response to one transition is then taken for the response to the
-  next. The 0.2.x detector has the same limit (Max Latency defaults to half
-  the period).
+  read, and the misreading is not flagged: the response to one transition is
+  taken for the response to the next, whatever its direction, since rule 5
+  counts a change of either sign. With on and off times of 10 frames and a
+  latency of 14, every flash but the first reads 4 frames. The test pattern's
+  on time and off time must each be longer than the latency. The per-clip
+  warning fires only when most flashes have no reading at all.
+- A level the source holds for under 1 % of the analysed frames is outside
+  the percentiles of rule 1. A source lit that briefly (one short flash in a
+  long in/out range) has no bright level and no transitions are found.
+- A source transition whose first frame follows a lost frame of the Original
+  ROI is left out altogether: it has no row.
 - The display is assumed never to respond in the frame the source first
   changes. One flash of `batch-002` shows a band of the display changing in
-  that frame.
+  that frame. For the same reason a display trace identical to the source's,
+  frame for frame, gives no reading; a real display is at least a frame
+  behind a 240 fps camera's view of the source, so that matters to synthetic
+  test data only.
 - Rule 7 cannot tell haze from a display whose first stage is a weak change
   of the whole screen and whose next stage arrives as a band. It reports the
   band, which is what the labelling standard asks for and is late for such a
@@ -954,6 +738,29 @@ Limits that are known:
   the jolts in the `moving-camera` clip do not.
 - Falling transitions go through the same rules but no clip labels them, so
   they are untested against truth.
+
+### What footage does, whatever the detector
+
+Learned from recorded clips before v1 existed, and still the constraints a
+change to the detector has to respect:
+
+- **The source is not always an LED.** An LED switches in a frame or two; a
+  bulb ramps slowly and evenly over its whole area; a screen lights by
+  scanline, so part of it is fully bright while the rest is dark. Never tune
+  to one of them. This is why the source is read from its ROI mean (rule 1):
+  a percentile or a lit-pixel count sees a screen's first scanline sooner and
+  fires on one noisy pixel of a bulb. A ramp of several frames is a property
+  of the source, not bad data.
+- **The device under test moves its own baseline.** The Display ROI shows
+  that device's picture, and a camera with auto-exposure opens up through
+  each dark stretch of the pattern and closes when the light fires. The level
+  before a flash therefore differs from flash to flash and creeps in between
+  (rule 3 exists for this). Framing, changing light, a nudged camera and
+  auto-exposure look the same in the data, so the tool reports what it
+  measured and never names a cause.
+- **Do not judge an ROI's framing by an absolute brightness threshold.**
+  Exposure and screen brightness vary from clip to clip; compare a pixel only
+  with itself at two times.
 
 ## Manual transition editing
 
@@ -999,7 +806,8 @@ detection:
 Edits are applied after detection and never feed back into it, so an edit
 changes the reported frames and milliseconds of its own flash and nothing
 else. `BrightnessGraphWidget.set_manual_edits` calls `_rebuild`, which calls
-`build`; `detect` is called from `set_data` only.
+`build` on the flashes `set_data` was given; nothing on this path calls
+`detect`.
 
 ### A Display point placed on a flash with no reading
 
@@ -1172,6 +980,75 @@ The pair ring, the connector highlight and the results-row tint apply to
 flashes with a reading. A flash with no reading is reached through the
 Unmatched buttons and by clicking its marker or row.
 
+## Warnings
+
+A warning never changes a frame or a latency and never excludes anything.
+Exclude Flagged is a button the user presses, and it fills the same exclusion
+sets the Exclude checkboxes do.
+
+**No reading.** Where the detector finds no change of the display it can
+attribute to a flash, the flash is reported with no display frame and the
+detector's reason (`Flash.note`). The app keeps it visible rather than
+dropping it: slug `no-reading` in the ⚠ column and the CSV, the reason as the
+tooltip, a red Original marker the Unmatched buttons walk, the pairs label
+"N pairs | K no confident reading", and a banner line "K of M flashes have no
+confident reading and are left out of the statistics." It is never in
+Mean/Min/Max/Median, unless the user places its Display point by hand (see "A
+Display point placed on a flash with no reading"); the slug is then
+`placed-by-hand`.
+
+**Per measurement.** `Measurement.quality_warnings()` returns the slugs:
+`no-reading` or, in its place, `placed-by-hand`; `dropped-frame` (see
+"Frame-accuracy caveats"); and `tracking-lost`, which only an analysis with
+Track ROIs on can carry (see "Tracking in the app"). The ⚠ column, its
+tooltip, the banner ("⚠ N of M pairs flagged: ...", counted over the flashes
+that have a reading), Exclude Flagged and the CSV's Warnings column all read
+that one method. `ui/warning_text.py` holds the label and sentence for each
+slug; text specific to one flash (`Measurement.warning_details`: the
+detector's reason, what tracking lost) replaces the general sentence. The CSV
+keeps the slugs.
+
+**Per clip**, on the completion notice only, posted once per Analyze as one
+warning-level message ahead of "Analysis complete": what tracking could not
+do (`core.tracking.clip_messages`, see "Tracking in the app"), then the
+frame-timing phrases (`core.timing.clip_warnings`, see "Frame-accuracy
+caveats"), then `core.analysis.detection_warnings`: no transitions of the
+source were found; or more than half of one direction's flashes, and at least
+two, have no reading. The last names the usual cause: the source's on time
+and its off time must each be longer than the latency, because the detector
+stops looking for a response at the source's next transition.
+
+The per-transition checks of 0.2.x (`low-snr`, `ambiguous-edge`, `slow-ramp`,
+`unsteady-level`) and its per-signal banner sentences are gone with the
+detector that produced them.
+
+## CSV export
+
+`core/export.py` writes one row per flash of the directions the results
+tables show (the polarity pinned at the last Analyze click), ordered by
+Original frame, with the stdlib `csv` module: UTF-8, `\n` line ends, minimal
+quoting. `tests/test_export.py` pins the bytes. The columns, in order:
+
+| Column | Holds |
+|---|---|
+| `#` | Row number, from 1 |
+| `Original 1st Pixel` | The Original frame as reported (the user's if the marker was moved) |
+| `Display 1st Pixel` | The Display frame as reported; empty for a flash with no reading |
+| `Direction` | `Dark→Light` or `Light→Dark`, the source's direction |
+| `First (frames)` | Display frame minus Original frame; empty with no reading |
+| `First (ms)` | The same at the FPS field's rate, to 2 decimals; empty with no reading |
+| `Warnings` | The measurement's warning slugs, joined with `;` |
+| `Excluded` | `Y` when the row's Exclude box is ticked, else `N`; always `N` with no reading |
+| `Detector` | `v1`, or `v1+tracking` when the analysis on screen tracked the ROIs |
+
+The latency columns are named `First` and not `Latency` so that a file from
+this version cannot be taken for one from a build whose `Latency` column was
+the steepest-step delta. `Detector` is on every row so that a file cannot be
+taken for one from the 0.2.x detector, which read the same footage
+differently. Deleted flashes have no row. Nothing in the file says that a
+marker was moved by hand; only a placed Display point shows, as
+`placed-by-hand`.
+
 ## The settings sidecar
 
 `<video>.latency.json`, written beside the clip. `core/session.py`.
@@ -1303,6 +1180,80 @@ None and the settings file decides. `--roi-original-frame N` and
 without its frame has none, whatever the settings file held for the ROI it
 replaces. A frame outside the video is ignored and named in the warning.
 Show CLI Options writes these flags only when tracking is on.
+
+## Known limits
+
+What the method cannot do. Each is described where it arises; this is the
+list to read before trusting a number from unusual footage.
+
+- **One frame is the precision.** A latency is a whole number of camera
+  frames: 4.2 ms at 240 fps, 8.3 ms at 120 fps, 33 ms at 30 fps.
+- **A flash shorter than the latency can be misread without a warning.** The
+  detector looks for the response to a source transition only until the
+  source's next transition. When the source's on time or off time is shorter
+  than the latency, each response falls in the next transition's window and
+  is credited to that transition: the rows have readings, the latency reads
+  short by the on or off time, and nothing is flagged. The per-clip warning
+  covers only the case where most flashes come back with no reading.
+  ("Detector v1", rule 8.)
+- **A source lit for under 1 % of the analysed frames is not found**, and
+  neither is one that is dark for under 1 % of them. The source's two levels
+  are the 1st and 99th percentiles of its trace, so a level it spends less
+  time at does not exist for the detector, and the analysis reports that no
+  transitions of the source were found. A single short flash in a long in/out
+  range is the usual case; narrowing the range fixes it. ("Detector v1",
+  rule 1.)
+- **Falling readings are not validated against labelled footage.** The
+  reference library labels rising transitions only. Falling ones go through
+  the same rules and are reported.
+- **A faint first change is read at a later stage**, with no flag, when it is
+  under 1 level of ROI mean or under 4.5 noise standard deviations. ("Detector
+  v1", limits.)
+- **The tracker needs visible, distinct surroundings and can slide without
+  flagging it.** It follows the edges around a rectangle. With a dark, plain
+  or repeating surround it loses the ROI or follows the wrong thing, and when
+  the surround is not fixed to the target the rectangle follows the surround
+  with the lost flag clear. The box drawn on the video is the check. ("ROI
+  tracking", limits, and "Tracking in the app".)
+- **Tracked runs can differ by a pixel between runs.** The tracker's offsets
+  are not bit-identical from one run to the next on the same file, so a
+  rectangle position that lies on a rounding threshold can come out one pixel
+  apart, and the values read from it then differ too. With Track ROIs off
+  the same file and settings give the same numbers every time. ("Tracking in
+  the app".)
+- **Frame timing is reported, never corrected.** A measurement that spans a
+  dropped frame reads short and carries `dropped-frame`. ("Frame-accuracy
+  caveats".)
+
+## The 0.2.x detector (comparison baseline)
+
+`core/detection.py`, `core/edges.py` and `core/latency.py` are the detector
+the app ran before 0.3.0. Nothing in `ui/` imports them. They stay, with their
+tests, for one purpose: `scripts/reference_score.py --detector v0` scores
+them beside v1, so the reference tables keep a fixed point to compare a
+detector against (`reference/README.md` has the tables; the baseline passes 4
+of the 16 reference displays).
+
+What it does, at the settings an untouched 0.2.x window used (`detect_v0` in
+the script): it reads the two ROI mean traces only. `core/detection.py`
+locates transitions in each trace separately with a per-frame derivative
+threshold, collapsing a run of over-threshold steps to the frame of steepest
+change. `core/edges.py` walks out from that frame to the first frame that
+leaves a noise band around the local baseline. `core/latency.py` pairs each
+source transition with the next unused display transition of the same
+direction, if it lies inside a maximum latency (half the source's mean
+period), and leaves the rest unmatched. It reported first-pixel latency;
+before 0.3.0 the app also reported a full-frame and an average latency built
+on `TransitionEdge.full_frame`, which the module still measures.
+
+Where it differs from v1, and why v1 replaced it: its threshold is shared by
+the two traces, so a dim source beside a bright display is missed; it sees
+only the ROI mean, so a stripe swap is invisible; a display that responds in
+stages is read at a later, steeper stage; and a display transition is found
+whether or not a source transition precedes it, which is where its stray
+markers come from. The reasoning behind its constants, and what was learned
+from footage while it was in use, is in the module docstrings and comments of
+the three files.
 
 ## The message line
 
@@ -1465,10 +1416,12 @@ the file and the reason, with the session left as it was.
   `CAP_PROP_POS_MSEC` after each `read()` in its one decode pass and delivers
   the array with the brightness data. `core/timing.py` (`analyze_timestamps`)
   takes the median interval as the usual one and reports: the rate it implies;
-  each interval over 1.5x the usual one as a dropped-frame gap, except the one
+  each interval over 1.75x the usual one as a dropped-frame gap (above 1.5x
+  on purpose: a timebase that cannot hold the frame interval stores
+  alternating intervals 1.5x apart with nothing lost), except the one
   between frames 0 and 1, which is long on nearly every phone file; whether the
   container rate is more than 0.5 % from the implied rate; and whether the
-  implied rate is 30 fps or lower. Timestamps that are missing, fewer than
+  implied rate is 30.5 fps or lower. Timestamps that are missing, fewer than
   four, not finite or not strictly increasing make the timing unknown, and
   unknown timing warns about nothing.
   The owner's decision is that the FPS field stays the user's: nothing here
