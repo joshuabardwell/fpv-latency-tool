@@ -120,7 +120,7 @@ scored.
 
 ## Synthetic clips
 
-The recorded clips cover two goggles. The synthetic clips cover display
+The recorded clips cover three test setups. The synthetic clips cover display
 behaviour that no recorded clip here shows, or shows only mixed with other
 effects: each isolates one behaviour, or one pairing that occurs together, and
 its true frames are exact because the clip is generated from them. They are not stored. `core/reference_synth.py`
