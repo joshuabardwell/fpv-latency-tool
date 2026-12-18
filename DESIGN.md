@@ -39,6 +39,10 @@ core/
                           every manual edit, read/written per clip
   export.py               CSV export of latency pairs (stdlib csv)
   view_range.py            pure clamp/center/zoom/pan math for graph zoom
+  tracking.py             follows an ROI's rectangle through a clip as the
+                          camera moves: per-frame offset, confidence and a
+                          lost flag; matches the surround, never the ROI's
+                          own pixels. Not used by the app yet
   reference.py            reader and scorer for the reference library
   reference_synth.py      generates the synthetic reference clips, one per
                           kind of display behaviour, with exact truth; nothing
@@ -47,7 +51,8 @@ reference/                recorded test footage reduced to per-frame data with
                           hand-checked truth, grouped by test setup; the
                           detector is scored against it (see reference/README.md)
 scripts/
-  reference_extract.py    reduce a video to a reference clip
+  reference_extract.py    reduce a video to a reference clip; --track
+                          follows the ROIs and stores where they were
   reference_score.py      score a detector against every reference clip,
                           recorded then synthetic
 ui/
@@ -516,6 +521,94 @@ These are properties of stage 1 and are unchanged:
   "Auto" button next to the spinbox recomputes and re-applies that value
   on demand; the click itself counts as a user edit, so it's a one-time
   snap rather than a standing auto mode.
+
+## ROI tracking (not yet used by the app)
+
+`core/tracking.py` follows a rectangle's target through a clip. The analysis
+does not call it: `BrightnessExtractor` still reads two fixed rectangles, and
+every number the app reports is unchanged. The one user is
+`scripts/reference_extract.py --track`, which stores the track in a format 2
+reference clip (`reference/README.md`).
+
+Why it exists: on a tripod the picture still creeps 40 to 70 px over a clip,
+and in handheld footage a goggle eyepiece moves by more than its own width in
+a second or two. A fixed rectangle then reads the wrong pixels.
+
+The constraint that shapes it: the content of an ROI is the signal being
+measured. It flips between dark and bright, or between a stripe pattern and
+its inverse, from one frame to the next. A tracker that matched the
+rectangle's own pixels would lose the target at each transition, or slide
+toward the part that had already changed and so move the measurement. So:
+
+- **Only the surround is matched.** The template is a frame-shaped region
+  around the ROI, with the ROI and a pad around it masked out of the
+  comparison. What the ROI's pixels do cannot change a score.
+- **Edge strength is matched, not brightness.** The gradient magnitude has no
+  sign, so a stripe pattern and its inverse look the same, and the normalised
+  score ignores an overall gain such as an exposure change.
+- **A changing surround is not searched.** A whole-screen flash redraws what
+  is around a patch of that screen; a lit eyepiece puts a glow on its rim. The
+  tracker sees this as a sudden fall in how like the previous frame the
+  surround is. On such a frame it moves the rectangle by its recent speed and
+  does not search (it "coasts"), and resumes when two consecutive frames agree.
+
+Per frame, in steady footage: the previous frame's surround is located in the
+new frame (precise, follows slow changes of focus, exposure and distance, but
+its errors add up), then the position is pulled gently toward where a stored
+template puts it. Stored templates are surrounds cut at known positions, the
+first on the frame the ROI was drawn on; they do not move, so they bound the
+drift. A surround no stored template matches is stored in turn, up to eight.
+
+Each ROI has its own tracker. The source and a display are separate objects
+at different distances from the camera, and they move differently in the
+picture when the camera does (in handheld sample footage a patch of the
+monitor left the frame while the eyepiece in front of it stayed well inside).
+One camera-motion estimate for the whole frame would fit neither.
+
+Matching runs on a grey frame reduced to about 640 px on its longer side.
+Measured at 1080 x 1920 on the development machine: about 0.9 ms a frame to
+reduce, 1.2 ms for the edge image (both shared by all ROIs), and about 2 ms per
+ROI to match (two masked template matches, one against the previous frame and
+one against a stored template; up to 4 ms for a large ROI). A whole-frame
+search, run only after the target is lost or jumps, costs several ms more.
+Decoding the same frame takes 5 to 7 ms.
+
+The track is a per-frame offset (fractional pixels), a confidence (the match
+score, 0 on coasted and lost frames) and a lost flag. `RoiTrack.positions`
+gives whole-pixel rectangle positions with hysteresis, so sub-pixel noise does
+not make the rectangle hop; on a scene that does not move it stays where it
+was drawn.
+
+Limits:
+
+- **Size is not tracked.** The rectangle keeps its drawn size and stays
+  centred on the target. If the camera backs away, a rectangle drawn to the
+  edge of its target takes in the edge.
+- **Lost means two things.** Less than 90 % of the rectangle is inside the
+  frame; or nothing could be matched for more than 12 frames, after which the
+  whole frame is searched for the stored templates. A target that returns
+  looking different (nearer, rotated) is not recognised and stays lost.
+- **A slid track is not flagged.** If the surround the tracker follows is not
+  rigidly attached to the target (a patch of a monitor with a goggle in front
+  of it), the rectangle follows the surround. Nothing detects that.
+- **Transitions cost a pixel or two.** The rectangle coasts through a changing
+  surround, and a new appearance is stored at the coasted position, so the
+  track can step by the prediction error there. In handheld sample footage
+  the change of step from one frame to the next has a median of 0.1 to 0.7 px
+  on transition frames against 0.1 to 0.3 px elsewhere, and a 95th percentile
+  of 1.7 to 4.9 px against 0.3 to 1.4 px. On the synthetic scenes of
+  tests/test_tracking.py, where the true path is known, the error stays under
+  2 px with flips and under 0.5 px without.
+- **Smeared frames are coasted through.** A camera jolt that blurs several
+  frames is followed only as far as the speed before it predicts; the stored
+  templates pull the track back afterwards if one still matches.
+- **A plain surround cannot be tracked.** With no edges around the ROI there
+  is nothing to match and every frame is flagged lost.
+- **Repeating patterns.** Stripes look the same one period along. Frame-to-
+  frame steps are far smaller than a period, so normal tracking is not
+  affected, and the whole-frame search refuses a match that is not clearly
+  better than the next-best place, but a target lost among stripes may stay
+  lost.
 
 ## Manual transition editing
 

@@ -51,6 +51,39 @@ thumbnail needs the footage again.
 - `original.roi`, `displays.<name>.roi`: `[x, y, width, height]` in frame pixels.
 - `truth`: see below.
 
+### Format 2: moving cameras
+
+A clip whose `format` is 2 may also hold the following. All of it is optional:
+a format 1 clip is read as a format 2 clip without it, and the two clips
+recorded as format 1 are stored and scored exactly as before.
+
+| Array | Type | Meaning |
+|---|---|---|
+| `*_track` | int32 x 2 | The (x, y) of the top-left corner of the ROI's rectangle on each frame. The size is the ROI's and never changes. |
+| `*_lost` | bool | True on frames where the tracker could not place the ROI: it was off the frame, hidden, or not found again. |
+| `timestamps_ms` | float64 | Each frame's presentation time in ms from the start of the recording, as the decoder reported it. |
+
+and in `<id>.json`:
+
+- `track.anchor`: the frame the ROIs were drawn on. `original.roi` and
+  `displays.<name>.roi` are the rectangles on that frame.
+
+When a clip has tracks, the camera moved during the recording and each ROI was
+followed from the anchor frame, forward and backward
+(`core/tracking.py`; `DESIGN.md` describes how). `*_mean`, `*_bgr` and `*_grid`
+are then taken from the rectangle where it was on each frame, so they describe
+the target and not a fixed patch of the picture.
+
+On a lost frame the rectangle stays where it was last placed and the three
+arrays are filled from there, so every array still has one entry per frame.
+Those entries are not measurements of the target. A detector or scorer must
+leave them out: `ReferenceClip.lost(key)` gives the flags (all False for an
+ROI without a track).
+
+The timestamps are there because the frames of a phone recording are not
+always evenly spaced and some are dropped (`core/timing.py`). They count from
+the start of the file and say nothing about when it was recorded.
+
 ## Truth
 
 `truth.edges` lists every flash that has been labelled:
@@ -174,6 +207,11 @@ detector that passes all of them still has to pass the recorded clips.
    ROIs and an empty truth (`{"status": "unlabelled", "polarities": [], "edges": []}`).
 3. Run `uv run python scripts/reference_extract.py VIDEO reference/<batch>/draft.json --crops <a folder outside the repo>`.
    It names the clip, writes the `.npz` and adds the ID to `batch.json`.
+   If the camera moves in the footage, add `--track FRAME`, where FRAME is the
+   frame the ROIs in the draft were drawn on (0 if omitted). The ROIs are then
+   followed through the clip and it is written as format 2. Check the lost
+   counts it prints, and look at the crops: a track that slid off its target
+   is not flagged as lost.
 4. Label the flashes from the frames (the crops are for building contact
    sheets) and write them into `truth`.
 5. Run `uv run pytest tests/test_reference.py`. It checks the files are
