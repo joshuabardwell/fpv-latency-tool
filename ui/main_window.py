@@ -105,6 +105,18 @@ LEGACY_SETTING_LABELS = {
 }
 # The two ROIs, as the settings name them and as the user reads them.
 ROI_LABELS = {"original": "Original", "display": "Display"}
+# What asked to track, while tracking is switched off (cli.TRACKING_ENABLED).
+_TRACK_FLAG = "--track"
+_TRACK_SAVED = "the saved Track ROIs setting"
+
+
+def _tracking_off_warning(what: str, plural: bool = False) -> str:
+    """The warning that a request to track was ignored."""
+    return (f"Track ROIs is turned off in this version: {what} "
+            f"{'were' if plural else 'was'} ignored and the ROIs are read where "
+            "they were drawn")
+
+
 # What the CSV's Detector cell gains when the analysis tracked the ROIs.
 TRACKING_SUFFIX = "+tracking"
 # Information and warning match the quality banner; red is for failures.
@@ -283,6 +295,9 @@ class MainWindow(QMainWindow):
             "Each ROI needs visible surroundings around it to follow.\n"
             "Makes Analyze slower."
         )
+        # Hidden while tracking is switched off (cli.TRACKING_ENABLED); it is
+        # then never ticked, so every analysis reads the drawn rectangles.
+        self.track_checkbox.setVisible(cli.TRACKING_ENABLED)
         roi_btns.addWidget(self.clear_rois_btn)
         roi_btns.addWidget(self.track_checkbox)
         roi_btns.addStretch()
@@ -1759,8 +1774,17 @@ class MainWindow(QMainWindow):
         legacy = cli.legacy_flags_message(args)
         warnings = self._apply_settings(args, extra_warnings=[legacy] if legacy else [])
         if warnings and still_shown:
+            opened = pending[0]
+            if (_tracking_off_warning(_TRACK_FLAG) in warnings
+                    and _tracking_off_warning(_TRACK_SAVED) in opened):
+                # Both asked to track: one sentence naming both.
+                warnings = [
+                    _tracking_off_warning(f"{_TRACK_FLAG} and {_TRACK_SAVED}", plural=True)
+                    if w == _tracking_off_warning(_TRACK_FLAG) else w
+                    for w in warnings]
+                opened = [w for w in opened if w != _tracking_off_warning(_TRACK_SAVED)]
             self._post_message(
-                self._warning_text(warnings + pending[0], pending[1]), "warning")
+                self._warning_text(warnings + opened, pending[1]), "warning")
         self._open_warning = None
 
     def _apply_settings(
@@ -1806,6 +1830,10 @@ class MainWindow(QMainWindow):
         # The tracking fields are read with getattr: a bundle from before
         # they existed has none, and says nothing about tracking.
         track = getattr(args, "track", None)
+        if track and not cli.TRACKING_ENABLED:
+            warnings.append(_tracking_off_warning(
+                _TRACK_FLAG if source == "cli" else _TRACK_SAVED))
+            track = None
         if track is not None:
             self.track_checkbox.setChecked(bool(track))
         oob: list[str] = []

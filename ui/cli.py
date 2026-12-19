@@ -18,6 +18,16 @@ import os
 import sys
 
 
+# Track ROIs is switched off. The tracker marks a goggle screen lost while it
+# is dark, so detector v1 then compares its first lit frames with frames from
+# before the previous transition and reads them 1 to 4 frames late; on plain
+# or dark surroundings it also slides without flagging it (TODO.md). The code
+# stays and its tests run with this set True. While False the window has no
+# Track ROIs checkbox, --track and the two drawing-frame flags are left out of
+# --help, and a request to track from a command line or a settings file is
+# ignored with a notice (MainWindow._apply_settings).
+TRACKING_ENABLED = False
+
 # Flags the 0.2.x detector had and detector v1 has no use for.
 LEGACY_FLAGS = ("--min-delta", "--min-spacing", "--edge-sigma", "--max-latency")
 
@@ -61,18 +71,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--direction",    choices=["both", "rising", "falling"])
     parser.add_argument("--in-point",     type=int,          metavar="FRAME")
     parser.add_argument("--out-point",    type=int,          metavar="FRAME")
+    # Still parsed while tracking is switched off, so a saved command line
+    # keeps starting the app; only their help is hidden.
+    def tracking_help(text: str) -> str:
+        return text if TRACKING_ENABLED else argparse.SUPPRESS
+
     # None when neither is given, so the saved setting stands.
     parser.add_argument(
         "--track", action=argparse.BooleanOptionalAction, default=None,
-        help="Follow each ROI as the camera moves (Track ROIs); --no-track turns it off",
+        help=tracking_help(
+            "Follow each ROI as the camera moves (Track ROIs); --no-track turns it off"),
     )
     parser.add_argument(
         "--roi-original-frame", type=int, metavar="FRAME",
-        help="The frame the Original ROI was drawn on, for --track",
+        help=tracking_help("The frame the Original ROI was drawn on, for --track"),
     )
     parser.add_argument(
         "--roi-display-frame", type=int, metavar="FRAME",
-        help="The frame the Display ROI was drawn on, for --track",
+        help=tracking_help("The frame the Display ROI was drawn on, for --track"),
     )
     # Settings of the 0.2.x detector. Still accepted, with any value, so a
     # saved command line keeps starting the app; they do nothing and are

@@ -3146,6 +3146,84 @@ class TestTrackingMessages:
         assert loaded.frame_view._shown == {}
 
 
+@pytest.fixture
+def tracking_enabled(monkeypatch):
+    """Track ROIs switched back on (ui.cli.TRACKING_ENABLED), so the code it
+    hides stays tested while it is off."""
+    monkeypatch.setattr("ui.cli.TRACKING_ENABLED", True)
+
+
+class TestTrackingSwitchedOff:
+    """While ui.cli.TRACKING_ENABLED is False nothing can turn tracking on."""
+
+    def test_the_switch_is_off(self):
+        from ui import cli
+
+        assert cli.TRACKING_ENABLED is False
+
+    def test_the_checkbox_is_hidden(self, window):
+        window.show()
+        assert window.isVisible()
+        assert not window.track_checkbox.isVisible()
+
+    def test_the_flags_still_parse_but_are_left_out_of_help(self):
+        from ui import cli
+
+        parser = cli.build_parser()
+        help_text = parser.format_help()
+        assert "--track" not in help_text and "-frame" not in help_text
+        args = parser.parse_args(
+            ["--track", "--roi-original-frame", "12", "--roi-display-frame", "0"])
+        assert args.track is True
+
+    def test_track_on_the_command_line_is_ignored_and_said(self, loaded):
+        loaded.apply_cli_args(cli_args(track=True))
+        assert not loaded.track_checkbox.isChecked()
+        assert loaded.message_label.text() == (
+            "Warning: Track ROIs is turned off in this version: --track was "
+            "ignored and the ROIs are read where they were drawn")
+
+    def test_no_track_says_nothing(self, loaded):
+        loaded.apply_cli_args(cli_args(track=False))
+        assert not loaded.track_checkbox.isChecked()
+        assert loaded.message_label.text() == ""
+
+    def test_a_settings_file_that_tracks_is_analysed_untracked(
+            self, window, synth_video, qtbot, tmp_path):
+        clip = tmp_path / "clip.mp4"
+        shutil.copy(synth_video, clip)
+        window.open_file(str(clip))
+        window.frame_view.set_roi("original", ROI_ORIG, frame=6)
+        window.frame_view.set_roi("display", ROI_DISP, frame=6)
+        analyze(window, qtbot)
+        window._save_sidecar()
+        # Or reopening flushes the pending save over the edited file.
+        window._sidecar_timer.stop()
+        sidecar = sidecar_path_for(clip)
+        raw = json.loads(sidecar.read_text(encoding="utf-8"))
+        raw.update(track=True, roi_original_frame=6, roi_display_frame=6)
+        sidecar.write_text(json.dumps(raw), encoding="utf-8")
+
+        window.open_file(str(clip))
+        assert not window.track_checkbox.isChecked()
+        text = window.message_label.text()
+        assert text.startswith("Warning: ")
+        assert ("Track ROIs is turned off in this version: the saved Track ROIs "
+                "setting was ignored") in text
+        # --track as well: one sentence names both, not two near-copies.
+        window.apply_cli_args(cli_args(track=True))
+        text = window.message_label.text()
+        assert text.count("Track ROIs is turned off") == 1
+        assert ("--track and the saved Track ROIs setting were ignored and the "
+                "ROIs are read where they were drawn") in text
+        assert text.endswith(f"Restored settings from {sidecar.name}")
+        analyze(window, qtbot)
+        assert window._tracks is None and not window._analysis_tracked
+        window._save_sidecar()
+        assert "track" not in json.loads(sidecar.read_text(encoding="utf-8"))
+
+
+@pytest.mark.usefixtures("tracking_enabled")
 class TestTrackingSettings:
     def test_the_command_line_has_no_tracking_flags_while_it_is_off(self, loaded, qtbot):
         loaded.frame_view.set_roi("original", ROI_ORIG, frame=3)
@@ -3186,6 +3264,12 @@ class TestTrackingSettings:
         args = cli.build_parser().parse_args(argv)
         assert args.track is True
         assert (args.roi_original_frame, args.roi_display_frame) == (3, 21)
+
+    def test_the_flags_have_help_when_it_is_on(self):
+        from ui import cli
+
+        help_text = cli.build_parser().format_help()
+        assert "--track" in help_text and "--roi-display-frame" in help_text
 
     def test_track_and_the_frames_are_applied(self, loaded):
         loaded.apply_cli_args(cli_args(
