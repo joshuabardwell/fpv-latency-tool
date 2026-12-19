@@ -7,15 +7,13 @@ no edits, reads nothing from the graph, and makes no decisions —
 ManualEditController assembles the info and applies the results, so the panel can be tested by
 handing it a value and reading the labels back.
 
-Two things it shows that nothing else can:
+It shows the marker's frame and, beside it, **what the detector said** when
+the user has moved it. That is what makes Reset a meaningful offer rather than
+a button whose effect you have to guess.
 
-- **Both frame numbers at once.** Nudging pushes the other end when the two
-  would cross (see core.manual.set_frame), and on an instantaneous transition
-  first-light and fully-lit sit on the SAME frame, where the graph can only draw
-  one triangle. Without both numbers here, a push would be invisible and a
-  coincident pair indistinguishable.
-- **What the algorithm said**, beside what the user chose. That is what makes
-  Reset a meaningful offer rather than a button whose effect you have to guess.
+"Place Display point" is the one button that does not act on the selected
+marker itself: with a flash that has no reading selected (through its Original
+marker), it gives that flash a Display point at the playhead.
 """
 
 from dataclasses import dataclass
@@ -33,7 +31,6 @@ from ui import focus, palette
 
 _DIM = "#888888"
 _ACTIVE = palette.css(palette.SELECTION)   # the graph's selection ring
-_EDITED = palette.css(palette.MANUAL)      # the graph's manual-marker outline
 
 
 @dataclass(frozen=True)
@@ -42,24 +39,22 @@ class SelectionInfo:
 
     roi: str                       # "original" | "display"
     polarity: str                  # "rising" | "falling"
-    which: str                     # "first" | "full" — the active end
-    first_frame: int
-    full_frame: int
-    auto_first: int | None         # None when the transition could not be
-    auto_full: int | None          # characterized automatically at all
+    frame: int                     # where the marker is
+    # Where the detector put it. None for a Display point the user placed on
+    # a flash the detector gave no reading for.
+    auto: int | None
     deleted: bool
     has_edit: bool                 # this transition carries a manual edit
     position: int                  # 1-based; 0 when it is not a navigation stop
     total: int
     edit_count: int                # edits across the whole clip
+    # The selected marker's flash has no reading, so a Display point can be
+    # placed on it.
+    can_place: bool = False
 
     @property
-    def first_edited(self) -> bool:
-        return self.auto_first is not None and self.auto_first != self.first_frame
-
-    @property
-    def full_edited(self) -> bool:
-        return self.auto_full is not None and self.auto_full != self.full_frame
+    def edited(self) -> bool:
+        return self.auto != self.frame
 
 
 def roi_label(roi: str) -> str:
@@ -74,6 +69,7 @@ class TransitionEditPanel(QGroupBox):
 
     nudge_requested = pyqtSignal(int)     # -1 / +1 frames
     set_to_playhead_requested = pyqtSignal()
+    place_display_requested = pyqtSignal()
     delete_toggled = pyqtSignal()
     reset_requested = pyqtSignal()
     reset_all_requested = pyqtSignal()
@@ -94,10 +90,7 @@ class TransitionEditPanel(QGroupBox):
 
         frames = QHBoxLayout()
         self.first_label = QLabel("")
-        self.full_label = QLabel("")
         frames.addWidget(self.first_label)
-        frames.addSpacing(16)
-        frames.addWidget(self.full_label)
         frames.addStretch()
         outer.addLayout(frames)
 
@@ -105,17 +98,25 @@ class TransitionEditPanel(QGroupBox):
         self.nudge_back_btn = QPushButton("◀")
         self.nudge_fwd_btn = QPushButton("▶")
         self.set_btn = QPushButton("Set to playhead")
+        self.place_btn = QPushButton("Place Display point")
         self.delete_btn = QPushButton("Delete")
         self.reset_btn = QPushButton("Reset")
         self.reset_all_btn = QPushButton("Reset All")
         self.nudge_back_btn.setToolTip("Move this marker one frame earlier (Shift+←)")
         self.nudge_fwd_btn.setToolTip("Move this marker one frame later (Shift+→)")
         self.set_btn.setToolTip("Move this marker to the current frame (M)")
+        self.place_btn.setToolTip(
+            "Place this flash's Display point at the current frame (P)")
         self.delete_btn.setToolTip(
-            "Drop this transition from pairing entirely (Delete).\n"
-            "Use it on a false read so the real transition beside it can be matched."
+            "Leave this flash out of the results entirely (Delete).\n"
+            "Works on an Original marker. To drop a Display reading, tick\n"
+            "Exclude on its row."
         )
-        self.reset_btn.setToolTip("Restore this transition to what the algorithm measured")
+        self.reset_btn.setToolTip(
+            "Undo your edit of this marker: a moved marker goes back to the\n"
+            "frame the detector found, a deleted flash comes back, and a\n"
+            "Display point you placed is removed."
+        )
         self.reset_all_btn.setToolTip("Discard every manual edit on this clip")
         for btn in self._all_buttons():
             focus.apply(btn, focus.FocusRole.PASSIVE)
@@ -126,6 +127,7 @@ class TransitionEditPanel(QGroupBox):
         self.nudge_back_btn.clicked.connect(lambda: self.nudge_requested.emit(-1))
         self.nudge_fwd_btn.clicked.connect(lambda: self.nudge_requested.emit(1))
         self.set_btn.clicked.connect(self.set_to_playhead_requested)
+        self.place_btn.clicked.connect(self.place_display_requested)
         self.delete_btn.clicked.connect(self.delete_toggled)
         self.reset_btn.clicked.connect(self.reset_requested)
         self.reset_all_btn.clicked.connect(self.reset_all_requested)
@@ -135,7 +137,7 @@ class TransitionEditPanel(QGroupBox):
     def _all_buttons(self) -> tuple[QPushButton, ...]:
         return (
             self.nudge_back_btn, self.nudge_fwd_btn, self.set_btn,
-            self.delete_btn, self.reset_btn, self.reset_all_btn,
+            self.place_btn, self.delete_btn, self.reset_btn, self.reset_all_btn,
         )
 
     def show_selection(self, info: SelectionInfo | None, edit_count: int = 0) -> None:
@@ -149,7 +151,6 @@ class TransitionEditPanel(QGroupBox):
             self.title_label.setStyleSheet(f"color: {_DIM};")
             self.first_label.setText("Click a marker on the graph, or press ↑/↓")
             self.first_label.setStyleSheet(f"color: {_DIM};")
-            self.full_label.setText("")
             self.count_label.setText(self._count_text(edit_count))
             for btn in self._all_buttons():
                 btn.setEnabled(False)
@@ -166,14 +167,8 @@ class TransitionEditPanel(QGroupBox):
         self.title_label.setText(title)
         self.count_label.setText(self._count_text(info.edit_count))
 
-        self.first_label.setText(
-            self._end_text("first-light", info.first_frame, info.auto_first, info.which == "first")
-        )
-        self.full_label.setText(
-            self._end_text("fully-lit", info.full_frame, info.auto_full, info.which == "full")
-        )
-        self.first_label.setStyleSheet(self._end_style(info.which == "first", info.first_edited))
-        self.full_label.setStyleSheet(self._end_style(info.which == "full", info.full_edited))
+        self.first_label.setText(self._frame_text(info.frame, info.auto))
+        self.first_label.setStyleSheet(f"color: {_ACTIVE}; font-weight: bold;")
 
         for btn in self._all_buttons():
             btn.setEnabled(True)
@@ -181,6 +176,8 @@ class TransitionEditPanel(QGroupBox):
         # resetting mean anything on one.
         for btn in (self.nudge_back_btn, self.nudge_fwd_btn, self.set_btn):
             btn.setEnabled(not info.deleted)
+        # Only a flash with no reading can be given a Display point.
+        self.place_btn.setEnabled(info.can_place)
         self.delete_btn.setText("Restore" if info.deleted else "Delete")
         # Keyed on whether an edit exists at all, not on whether the frames
         # differ: a marker nudged away and back still carries a pinned value
@@ -194,15 +191,11 @@ class TransitionEditPanel(QGroupBox):
         return f"{count} manual edit" + ("" if count == 1 else "s")
 
     @staticmethod
-    def _end_text(name: str, frame: int, auto: int | None, active: bool) -> str:
-        marker = "▸ " if active else "   "
-        text = f"{marker}{name}  {frame}"
-        if auto is not None and auto != frame:
+    def _frame_text(frame: int, auto: int | None) -> str:
+        text = f"▸ first-light  {frame}"
+        if auto is None:
+            # The detector has no frame to show beside it.
+            text += "  (placed by hand)"
+        elif auto != frame:
             text += f"  (auto {auto})"
         return text
-
-    @staticmethod
-    def _end_style(active: bool, edited: bool) -> str:
-        if active:
-            return f"color: {_ACTIVE}; font-weight: bold;"
-        return f"color: {_EDITED};" if edited else f"color: {_DIM};"

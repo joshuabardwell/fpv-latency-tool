@@ -1,0 +1,15 @@
+{
+  "format": 2,
+  "setup": {
+    "capture": "120 fps phone camera held by hand, so the framing moves throughout; a few frames are dropped",
+    "source": "a monitor showing a test pattern that alternates every 15 frames: in one clip the whole screen between black and white, in the other vertical black and white stripes that exchange places; the first changed frame is partly lit",
+    "displays": {
+      "a": "one goggle eyepiece showing a camera's view of the same monitor; the first changed frame is often a band or a corner of the picture"
+    },
+    "notes": "Every ROI is tracked and frame times are stored. In the whole-screen clip the display ROI is the eyepiece's bounding box and includes reflections on the lens. In the stripe clip the display ROI crosses stripe edges, so the old stripe lightens at a corner before the new one appears."
+  },
+  "clips": [
+    "5955484c",
+    "a5a7c598"
+  ]
+}

@@ -18,6 +18,34 @@ import os
 import sys
 
 
+# Track ROIs is switched off. The tracker marks a goggle screen lost while it
+# is dark, so detector v1 then compares its first lit frames with frames from
+# before the previous transition and reads them 1 to 4 frames late; on plain
+# or dark surroundings it also slides without flagging it (TODO.md). The code
+# stays and its tests run with this set True. While False the window has no
+# Track ROIs checkbox, --track and the two drawing-frame flags are left out of
+# --help, and a request to track from a command line or a settings file is
+# ignored with a notice (MainWindow._apply_settings).
+TRACKING_ENABLED = False
+
+# Flags the 0.2.x detector had and detector v1 has no use for.
+LEGACY_FLAGS = ("--min-delta", "--min-spacing", "--edge-sigma", "--max-latency")
+
+
+def legacy_flags_message(args) -> str | None:
+    """One sentence naming the legacy flags that were given, or None when
+    there were none. `args` is the parsed namespace, or any object with the
+    same fields (a restored session has none of these set)."""
+    given = [
+        flag for flag in LEGACY_FLAGS
+        if getattr(args, flag[2:].replace("-", "_"), None) is not None
+    ]
+    if not given:
+        return None
+    verb = "is no longer used and was" if len(given) == 1 else "are no longer used and were"
+    return f"{', '.join(given)} {verb} ignored"
+
+
 def _parse_roi(s: str):
     try:
         parts = [int(p) for p in s.split(",")]
@@ -41,12 +69,32 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--roi-original", type=_parse_roi,   metavar="x,y,w,h")
     parser.add_argument("--roi-display",  type=_parse_roi,   metavar="x,y,w,h")
     parser.add_argument("--direction",    choices=["both", "rising", "falling"])
-    parser.add_argument("--min-delta",    type=int,          metavar="BRIGHTNESS")
-    parser.add_argument("--min-spacing",  type=int,          metavar="FRAMES")
-    parser.add_argument("--edge-sigma",   type=float,        metavar="SIGMAS")
-    parser.add_argument("--max-latency",  type=int,          metavar="FRAMES")
     parser.add_argument("--in-point",     type=int,          metavar="FRAME")
     parser.add_argument("--out-point",    type=int,          metavar="FRAME")
+    # Still parsed while tracking is switched off, so a saved command line
+    # keeps starting the app; only their help is hidden.
+    def tracking_help(text: str) -> str:
+        return text if TRACKING_ENABLED else argparse.SUPPRESS
+
+    # None when neither is given, so the saved setting stands.
+    parser.add_argument(
+        "--track", action=argparse.BooleanOptionalAction, default=None,
+        help=tracking_help(
+            "Follow each ROI as the camera moves (Track ROIs); --no-track turns it off"),
+    )
+    parser.add_argument(
+        "--roi-original-frame", type=int, metavar="FRAME",
+        help=tracking_help("The frame the Original ROI was drawn on, for --track"),
+    )
+    parser.add_argument(
+        "--roi-display-frame", type=int, metavar="FRAME",
+        help=tracking_help("The frame the Display ROI was drawn on, for --track"),
+    )
+    # Settings of the 0.2.x detector. Still accepted, with any value, so a
+    # saved command line keeps starting the app; they do nothing and are
+    # reported once (legacy_flags_message).
+    for flag in LEGACY_FLAGS:
+        parser.add_argument(flag, help=argparse.SUPPRESS)
     parser.add_argument(
         "--no-sidecar", action="store_true",
         help="Don't read or write the <video>.latency.json settings file",
@@ -63,6 +111,11 @@ def run(make_app, install_crash_handler, make_window) -> None:
     sys.excepthook, and `make_window()` builds the main window, which shows
     itself."""
     args = build_parser().parse_args()
+    legacy = legacy_flags_message(args)
+    # sys.stderr is None in the windowed build; the message line carries the
+    # same sentence (MainWindow.apply_cli_args).
+    if legacy and sys.stderr is not None:
+        print(legacy, file=sys.stderr)
 
     app = make_app(sys.argv)
     # Before the window exists, so an error while building it is reported too.
@@ -88,19 +141,18 @@ def format_command(
     roi_original,
     roi_display,
     direction: str,
-    min_delta: int | None,
-    min_spacing: int,
-    edge_sigma: float,
-    max_latency: int,
     in_point: int,
     out_point: int,
     sidecar: bool,
+    track: bool = False,
+    roi_original_frame: int | None = None,
+    roi_display_frame: int | None = None,
 ) -> str:
     """The command line that reproduces a configuration.
 
-    `path` is None with no clip open, an ROI is None when it is not drawn, and
-    `min_delta` is None when no threshold has been in effect yet; each is then
-    left out."""
+    `path` is None with no clip open and an ROI is None when it is not drawn;
+    each is then left out. The tracking flags are written only when `track`
+    is on, and a drawing frame only when it is known."""
     parts = ["python main.py"]
     if path is not None:
         parts.append(f'"{path}"')
@@ -109,13 +161,13 @@ def format_command(
         if roi is not None:
             parts.append(f"--roi-{name} {roi.x},{roi.y},{roi.width},{roi.height}")
     parts.append(f"--direction {direction}")
-    if min_delta is not None:
-        parts.append(f"--min-delta {min_delta}")
-    parts.append(f"--min-spacing {min_spacing}")
-    parts.append(f"--edge-sigma {edge_sigma:g}")
-    parts.append(f"--max-latency {max_latency}")
     parts.append(f"--in-point {in_point}")
     parts.append(f"--out-point {out_point}")
+    if track:
+        parts.append("--track")
+        for name, frame in (("original", roi_original_frame), ("display", roi_display_frame)):
+            if frame is not None:
+                parts.append(f"--roi-{name}-frame {frame}")
     if not sidecar:
         parts.append("--no-sidecar")
     return " ".join(parts)

@@ -4,9 +4,15 @@ from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
 from PyQt6.QtGui import QMouseEvent, QWheelEvent
 from pyqtgraph.graphicsItems.ScatterPlotItem import Symbols
 
+from conftest import series_from_mean
 from core.manual import EditTarget, ManualEdit
 from core.view_range import MIN_ZOOM_FRAMES
-from ui.brightness_graph import AUTO_MAX_LATENCY, BrightnessGraphWidget
+from ui.brightness_graph import BrightnessGraphWidget
+
+
+def set_data(g, orig, disp, in_point=0, **kwargs):
+    """Load two brightness traces the way the extractor delivers them."""
+    g.set_data(series_from_mean(orig), series_from_mean(disp), in_point, **kwargs)
 
 
 def make_graph(qtbot):
@@ -25,7 +31,7 @@ def load_graph(qtbot, n=200, in_point=1000):
     qtbot.waitExposed(g)
     orig = np.linspace(20, 220, n)
     disp = orig.copy()
-    g.set_data(orig, disp, in_point=in_point)
+    set_data(g, orig, disp, in_point)
     return g
 
 
@@ -84,7 +90,7 @@ def load_graph_with_pairs(qtbot):
         [20.0] * 7 + [220.0] * 5 + [20.0] * 13,
         dtype=np.float64,
     )
-    g.set_data(orig, disp, in_point=0)
+    set_data(g, orig, disp, in_point=0)
     return g
 
 
@@ -99,21 +105,21 @@ class TestMarkerHighlight:
     def test_pairs_and_unmatched_detected_as_expected(self, qtbot):
         g = load_graph_with_pairs(qtbot)
         assert set(g._frame_to_pair.keys()) == {5, 7, 10, 12}
-        assert g._frame_to_pair[5].disp_frame == 7
-        assert g._frame_to_pair[10].disp_frame == 12
+        assert g._frame_to_pair[5].disp_first_frame() == 7
+        assert g._frame_to_pair[10].disp_first_frame() == 12
         assert g._unmatched_frames == [15, 20]
 
     def test_resolve_highlight_pair_hover_wins_over_playhead(self, qtbot):
         g = load_graph_with_pairs(qtbot)
         g._current_frame = 10          # matched falling pair
         g._hover_matched_frame = 5     # different matched rising pair
-        assert g._resolve_highlight_pair().orig_frame == 5
+        assert g._resolve_highlight_pair().orig_first_frame() == 5
 
     def test_resolve_highlight_pair_falls_back_to_playhead(self, qtbot):
         g = load_graph_with_pairs(qtbot)
         g._current_frame = 10
         g._hover_matched_frame = None
-        assert g._resolve_highlight_pair().orig_frame == 10
+        assert g._resolve_highlight_pair().orig_first_frame() == 10
 
     def test_resolve_highlight_pair_none_when_neither_matched(self, qtbot):
         g = load_graph_with_pairs(qtbot)
@@ -227,15 +233,15 @@ class TestUnmatchedNavigation:
             dtype=np.float64,
         )  # rising@5, falling@10, rising@15, falling@20
         disp = np.array(
-            [20.0] * 5 + [220.0] * 5 + [20.0] * 15,
+            [20.0] * 7 + [220.0] * 5 + [20.0] * 13,
             dtype=np.float64,
-        )  # rising@5, falling@10, then flat -- never mirrors the 2nd cycle
+        )  # rising@7, falling@12, then flat -- never mirrors the 2nd cycle
         g = make_graph(qtbot)
-        g.set_data(orig, disp, in_point=0)
+        set_data(g, orig, disp, in_point=0)
         assert g._unmatched_frames == [15, 20]
-        # The matched pair (frame 5) is a transition but not "unmatched".
+        # The flash with a reading (frame 5) is a transition but not "unmatched".
         assert 5 not in g._unmatched_frames
-        assert g._transition_frames == [5, 10, 15, 20]
+        assert g._transition_frames == [5, 7, 10, 12, 15, 20]
 
     def test_next_unmatched_skips_matched_and_returns_none_past_last(self, qtbot):
         g = make_graph(qtbot)
@@ -263,7 +269,7 @@ class TestOrigPeriod:
         g = make_graph(qtbot)
         orig = np.array([20.0, 20.0, 220.0, 220.0], dtype=np.float64)
         disp = np.array([20.0, 20.0, 20.0, 220.0], dtype=np.float64)
-        g.set_data(orig, disp, in_point=0)
+        set_data(g, orig, disp, in_point=0)
         assert g.get_orig_period_frames("both") is None
 
     def test_mean_period_across_multiple_rising_transitions(self, qtbot):
@@ -271,7 +277,7 @@ class TestOrigPeriod:
         # Two full cycles: rising edges land 10 frames apart (frames 5, 15).
         orig = np.array([20.0] * 5 + [220.0] * 5 + [20.0] * 5 + [220.0] * 5, dtype=np.float64)
         disp = orig.copy()
-        g.set_data(orig, disp, in_point=0)
+        set_data(g, orig, disp, in_point=0)
         assert g.get_orig_period_frames("both") == 10.0
 
     def test_falling_only_when_polarity_falling(self, qtbot):
@@ -286,7 +292,7 @@ class TestOrigPeriod:
             dtype=np.float64,
         )
         disp = orig.copy()
-        g.set_data(orig, disp, in_point=0)
+        set_data(g, orig, disp, in_point=0)
         assert g.get_orig_period_frames("both") == 12.5
         assert g.get_orig_period_frames("falling") == 10.0
 
@@ -323,7 +329,7 @@ class TestBrightnessGraphPlayhead:
 
         orig = np.array([20.0, 20.0, 220.0, 220.0], dtype=np.float64)
         disp = np.array([20.0, 20.0, 20.0, 220.0], dtype=np.float64)
-        g.set_data(orig, disp, in_point=100)
+        set_data(g, orig, disp, in_point=100)
 
         assert g._playhead_marker.isVisible()
         assert g._playhead_stalk.isVisible()
@@ -352,7 +358,7 @@ class TestBrightnessGraphPlayhead:
         g = make_graph(qtbot)
         orig = np.array([20.0, 220.0], dtype=np.float64)
         disp = np.array([20.0, 220.0], dtype=np.float64)
-        g.set_data(orig, disp, in_point=0)
+        set_data(g, orig, disp, in_point=0)
         g.clear_data()
         assert not g._playhead_marker.isVisible()
         assert not g._playhead_stalk.isVisible()
@@ -369,7 +375,7 @@ class TestBrightnessGraphDomain:
         seen = []
         g.domain_changed.connect(lambda lo, hi: seen.append((lo, hi)))
         orig = np.array([20.0, 220.0] * 5, dtype=np.float64)
-        g.set_data(orig, orig.copy(), in_point=50)
+        set_data(g, orig, orig.copy(), in_point=50)
         assert seen == [(50.0, 59.0)]
 
     def test_domain_changed_emitted_on_clear_data(self, qtbot):
@@ -543,12 +549,12 @@ class TestExcludedPairStyling:
         g.set_excluded_pairs({0}, set())
         assert calls == []
 
-    def test_redetect_resets_marker_styling(self, qtbot):
+    def test_a_rebuild_resets_marker_styling(self, qtbot):
         g = load_graph_with_pairs(qtbot)
         g.set_excluded_pairs({0}, set())
         assert g._sc_rise_orig.data["brush"][0] is not None
 
-        g.set_delta(g._delta)  # forces a redetect even with an unchanged value
+        g.set_manual_edits([])  # rebuilds the measurements, nothing changed
         assert g._sc_rise_orig.data["brush"][0] is None
         exc_x, _ = g._connector_excluded.getData()
         assert not exc_x  # None or empty, depending on pyqtgraph's internal state
@@ -561,7 +567,7 @@ class TestPlayheadPairSignal:
         g.playhead_pair_changed.connect(lambda p: seen.append(p))
         g.set_frame(5)  # rising pair, orig side
         assert len(seen) == 1
-        assert seen[0].orig_frame == 5 and seen[0].disp_frame == 7
+        assert seen[0].orig_first_frame() == 5 and seen[0].disp_first_frame() == 7
 
     def test_set_frame_off_a_match_emits_none(self, qtbot):
         g = load_graph_with_pairs(qtbot)
@@ -591,12 +597,12 @@ class TestPlayheadPairSignal:
         g._update_marker_highlight()
         assert seen == []
 
-    def test_redetect_reemits_when_current_frame_match_changes(self, qtbot):
+    def test_a_rebuild_reemits_when_current_frame_match_changes(self, qtbot):
         g = load_graph_with_pairs(qtbot)
         g.set_frame(5)
         seen = []
         g.playhead_pair_changed.connect(lambda p: seen.append(p))
-        g.set_delta(250)  # far above the 200-unit brightness swing -> 0 pairs
+        g.set_manual_edits([ManualEdit("original", "rising", 5, deleted=True)])
         assert seen == [None]
 
     def test_clear_data_emits_none_if_something_was_highlighted(self, qtbot):
@@ -825,13 +831,11 @@ class TestHoverCursorAndLine:
         assert not g._hover_line.isVisible()
 
 
-def load_graph_with_ramps(qtbot):
-    """Both signals ramp rather than switching instantly, so first-light and
-    fully-lit land on different frames and the new markers are distinguishable.
+def load_graph_with_steps(qtbot):
+    """One flash of each polarity, the display four frames behind the source.
 
-    orig: dark 0-4, ramp 5-7, bright 8-14, ramp 15-17, dark 18-29
-          -> rising first=5 full=8, falling first=15 full=18
-    disp: the same shape delayed by 4 frames.
+    orig: dark 0-4, bright 5-14, dark 15-29 -> rising 5, falling 15
+    disp: the same shape delayed by 4 frames -> rising 9, falling 19
     """
     g = make_graph(qtbot)
     g.resize(400, g.height())
@@ -840,271 +844,207 @@ def load_graph_with_ramps(qtbot):
 
     def shape(delay):
         d = np.full(30, 20.0)
-        d[5 + delay : 8 + delay] = [70.0, 120.0, 170.0]
-        d[8 + delay : 15 + delay] = 220.0
-        d[15 + delay : 18 + delay] = [170.0, 120.0, 70.0]
-        d[18 + delay :] = 20.0
+        d[5 + delay : 15 + delay] = 220.0
         return d
 
-    g.set_data(shape(0), shape(4), in_point=0)
+    set_data(g, shape(0), shape(4), in_point=0)
     return g
 
 
-class TestEdgeMarkers:
-    def test_both_first_light_and_fully_lit_are_drawn(self, qtbot):
-        g = load_graph_with_ramps(qtbot)
-        assert sorted(g._sc_rise_orig.data["x"]) == [5.0, 8.0]
-
-    def test_instantaneous_transition_draws_one_marker_not_two(self, qtbot):
-        """first == full on a square wave, so the two triangles would land on
-        the same frame; drawing both would just darken that pixel. This signal
-        has two rising transitions, so two markers total -- not four."""
-        g = load_graph_with_pairs(qtbot)
-        assert list(g._sc_rise_orig.data["x"]) == [5.0, 15.0]
-
-    def test_anchor_is_no_longer_drawn_on_its_own(self, qtbot):
-        """The steepest step stays internal — it drives pairing and
-        min-spacing, but it is not one of the three reported frames."""
-        g = load_graph_with_ramps(qtbot)
-        # Anchor for the orig rising ramp is inside 5..8 but is only drawn if
-        # it happens to coincide with first or full.
-        assert set(g._sc_rise_orig.data["x"]) == {5.0, 8.0}
-
-
-class TestMidpointMarker:
-    def test_midpoint_sits_at_the_half_frame_with_interpolated_y(self, qtbot):
-        g = load_graph_with_ramps(qtbot)
-        xs = list(g._sc_mid_rise_orig.data["x"])
-        assert xs == [6.5]
-        # Between samples 6 (120.0) and 7 (170.0) -> 145.0.
-        assert g._sc_mid_rise_orig.data["y"][0] == pytest.approx(145.0)
-
-    def test_no_midpoint_for_an_instantaneous_transition(self, qtbot):
-        g = load_graph_with_pairs(qtbot)
-        assert len(g._sc_mid_rise_orig.data["x"]) == 0
-
-    def test_midpoint_reads_as_secondary_to_the_real_markers(self):
-        from ui.brightness_graph import _MID_MARKER, _MID_MARKER_SIZE
-        # It is a derived position, not an observation, so it must not compete
-        # with the two measured frames: smaller than their 9px triangles, and
-        # achromatic so it never reads as a signal color.
-        assert _MID_MARKER_SIZE < 9
-        assert len(set(_MID_MARKER)) == 1
-
-
-class TestNavigationLandsOnFirstLight:
-    def test_one_stop_per_transition_not_three(self, qtbot):
-        g = load_graph_with_ramps(qtbot)
-        # 4 transitions on orig (rise, fall) x (orig, disp) = 4 first-light
-        # frames: orig 5, 15; disp 9, 19.
+class TestNavigationStops:
+    def test_one_stop_per_marker(self, qtbot):
+        g = load_graph_with_steps(qtbot)
+        # (rise, fall) x (orig, disp): orig 5, 15; disp 9, 19.
         assert g._transition_frames == [5, 9, 15, 19]
 
-    def test_next_transition_skips_the_fully_lit_frame(self, qtbot):
-        g = load_graph_with_ramps(qtbot)
-        # From just before the first ramp, the next stop is first-light (5),
-        # then the display's first-light (9) -- never the fully-lit 8.
+    def test_next_transition_walks_both_signals(self, qtbot):
+        g = load_graph_with_steps(qtbot)
         assert g.next_transition(4) == 5
         assert g.next_transition(5) == 9
 
-    def test_prev_transition_also_lands_on_first_light(self, qtbot):
-        g = load_graph_with_ramps(qtbot)
+    def test_prev_transition(self, qtbot):
+        g = load_graph_with_steps(qtbot)
         assert g.prev_transition(15) == 9
 
 
-class TestFrameToPairOverEdges:
-    def test_every_marker_frame_of_a_pair_resolves_to_it(self, qtbot):
-        g = load_graph_with_ramps(qtbot)
+class TestFrameToPair:
+    def test_both_marker_frames_of_a_pair_resolve_to_it(self, qtbot):
+        g = load_graph_with_steps(qtbot)
         rise = g._rise_pairs[0]
-        for frame in (5, 8, 9, 12):  # orig first/full, disp first/full
+        for frame in (5, 9):
             assert g._frame_to_pair[frame] is rise
 
-    def test_orig_marker_frames_disambiguates_which_signal(self, qtbot):
-        """A pair owns four frames now, so which signal a frame belongs to can
-        no longer be inferred by comparing it against the pair's anchors."""
-        g = load_graph_with_ramps(qtbot)
-        assert 5 in g._orig_marker_frames and 8 in g._orig_marker_frames
-        assert 9 not in g._orig_marker_frames and 12 not in g._orig_marker_frames
+    def test_orig_marker_frames_says_which_signal(self, qtbot):
+        g = load_graph_with_steps(qtbot)
+        assert 5 in g._orig_marker_frames
+        assert 9 not in g._orig_marker_frames
 
 
 class TestClickSnapping:
-    def test_snaps_to_an_edge_marker(self, qtbot):
-        g = load_graph_with_ramps(qtbot)
-        assert g._hit_test_any_marker(_marker_widget_pos(g, 8, "orig")) == 8
-
-    def test_never_snaps_to_a_midpoint(self, qtbot):
-        """Seeking to a half-frame no sample exists at would be a lie, so the
-        midpoint dot is drawn but is not a hit-test candidate."""
-        g = load_graph_with_ramps(qtbot)
-        snapped = [
-            g._hit_test_any_marker(_marker_widget_pos(g, f, "orig"))
-            for f in (5, 8, 15, 18)
-        ]
-        assert all(s in (5, 8, 15, 18) for s in snapped if s is not None)
-        assert 6 not in snapped and 7 not in snapped
+    def test_snaps_to_a_marker(self, qtbot):
+        g = load_graph_with_steps(qtbot)
+        assert g._hit_test_any_marker(_marker_widget_pos(g, 5, "orig")) == 5
 
 
-class TestWarningOutlines:
-    def test_flagged_transition_markers_carry_the_warning_pen(self, qtbot):
-        from ui.brightness_graph import _WARN_OUTLINE
-
-        g = make_graph(qtbot)
-        # The baseline tilts steadily before the step, so the "flat" region it
-        # is measured from is not flat: unsteady-level. The tilt's per-frame
-        # steps stay well under delta, so detection still finds exactly one
-        # transition and this stays a test of edges.py's verdict, not of
-        # detection's sensitivity.
-        orig = np.full(40, 220.0)
-        orig[:10] = np.linspace(20.0, 120.0, 10)
-        orig[25:] = 20.0
-        g.set_data(orig, orig.copy(), in_point=0)
-        g.set_delta(50)
-
-        pens = g._sc_rise_orig.data["pen"]
-        assert any(p.color().getRgb()[:3] == _WARN_OUTLINE for p in pens)
-
-    def test_clean_signal_carries_no_warning_pen(self, qtbot):
-        # A clean signal skips the pen= override entirely, leaving per-point
-        # pens as None; a flagged one materializes real QPens. The contract is
-        # "no marker wears the warning color", which covers both.
-        from ui.brightness_graph import _WARN_OUTLINE
-
-        g = load_graph_with_ramps(qtbot)
-        pens = g._sc_rise_orig.data["pen"]
-        assert all(
-            p is None or p.color().getRgb()[:3] != _WARN_OUTLINE for p in pens
-        )
-
-
-class TestSignalQualityAccessor:
-    def test_clean_signal_reports_clean(self, qtbot):
-        g = load_graph_with_ramps(qtbot)
-        orig_q, disp_q = g.get_signal_quality()
-        assert orig_q.is_clean and disp_q.is_clean
-
-    def test_no_data_reports_clean(self, qtbot):
-        g = make_graph(qtbot)
-        orig_q, disp_q = g.get_signal_quality()
-        assert orig_q.is_clean and disp_q.is_clean
-
-
-class TestSigmaK:
-    def test_setting_sigma_k_moves_the_measured_frames(self, qtbot):
-        """Needs real noise: on noiseless data sigma is exactly 0, so the band
-        falls back to its amplitude/absolute floors and k has no effect at all
-        -- correct behavior, but it would make this test vacuous."""
-        g = make_graph(qtbot)
-        rng = np.random.default_rng(11)
-        base = np.full(40, 20.0)
-        base[10:14] = [70.0, 120.0, 170.0, 210.0]
-        base[14:30] = 220.0
-        base[30:] = 20.0
-        data = base + rng.normal(0.0, 3.0, 40)
-        g.set_data(data, data.copy(), in_point=0)
-        g.set_delta(40)
-
-        g.set_sigma_k(1.0)
-        loose = list(g._sc_rise_orig.data["x"])
-        g.set_sigma_k(12.0)
-        tight = list(g._sc_rise_orig.data["x"])
-        assert tight != loose
-
-    def test_sigma_k_has_no_effect_without_noise(self, qtbot):
-        """Corollary, worth pinning: a clean signal measures the same at any
-        sensitivity, so the knob can never make good footage worse."""
-        g = load_graph_with_ramps(qtbot)
-        before = list(g._sc_rise_orig.data["x"])
-        g.set_sigma_k(40.0)
-        assert list(g._sc_rise_orig.data["x"]) == before
-
-    def test_sigma_k_is_never_negative(self, qtbot):
-        g = load_graph_with_ramps(qtbot)
-        g.set_sigma_k(-5.0)
-        assert g._sigma_k == 0.0
-
-
-class TestExcludedCoversEdgeMarkers:
-    def test_muting_covers_both_markers_of_an_excluded_transition(self, qtbot):
+class TestExcludedCoversBothMarkers:
+    def test_muting_covers_both_markers_of_an_excluded_pair(self, qtbot):
         from ui.brightness_graph import _MUTED_MARKER
 
-        g = load_graph_with_ramps(qtbot)
+        g = load_graph_with_steps(qtbot)
         g.set_excluded_pairs({0}, set())
-        brushes = g._sc_rise_orig.data["brush"]
-        # Both first-light and fully-lit go gray, not just one of them.
-        assert len(brushes) == 2
-        assert all(b.color().getRgb()[:3] == _MUTED_MARKER for b in brushes)
+        for item in (g._sc_rise_orig, g._sc_rise_disp):
+            brushes = item.data["brush"]
+            assert len(brushes) == 1
+            assert brushes[0].color().getRgb()[:3] == _MUTED_MARKER
 
     def test_falling_markers_unaffected_by_a_rising_exclusion(self, qtbot):
         """Regression: unioning the two excluded sets would let a rising
         exclusion mute a falling marker that shares a frame."""
-        g = load_graph_with_ramps(qtbot)
+        g = load_graph_with_steps(qtbot)
         g.set_excluded_pairs({0}, set())
         assert g._sc_fall_orig.data["brush"][0] is None
 
 
+def _detect_calls(monkeypatch):
+    """Count the detector runs the graph makes from here on."""
+    import ui.brightness_graph as module
+
+    calls = []
+    real = module.detect
+
+    def counting(original, display):
+        calls.append(1)
+        return real(original, display)
+
+    monkeypatch.setattr(module, "detect", counting)
+    return calls
+
+
+class TestDetectionRunsOnce:
+    def test_set_data_detects_once(self, qtbot, monkeypatch):
+        calls = _detect_calls(monkeypatch)
+        load_graph_with_steps(qtbot)
+        assert len(calls) == 1
+
+    def test_an_edit_does_not_detect_again(self, qtbot, monkeypatch):
+        g = load_graph_with_steps(qtbot)
+        calls = _detect_calls(monkeypatch)
+        g.set_manual_edits([ManualEdit("display", "rising", 9, first_frame=8, full_frame=8)])
+        g.set_manual_edits([ManualEdit("original", "falling", 15, deleted=True)])
+        g.set_manual_edits([])
+        g.set_polarity("rising")
+        assert calls == []
+
+    def test_set_data_takes_only_roi_series(self, qtbot):
+        g = make_graph(qtbot)
+        trace = np.full(30, 20.0)
+        with pytest.raises(TypeError):
+            g.set_data(trace, trace, 0)
+
+    def test_the_analysis_is_what_the_detector_found(self, qtbot):
+        from core.detect_v1 import VERSION
+
+        g = load_graph_with_steps(qtbot)
+        analysis = g.analysis()
+        assert analysis.detector == VERSION
+        assert [m.key for m in analysis.measurements] == [(5, 9), (15, 19)]
+
+
+class TestNoReading:
+    """A flash the detector could not read: no Display marker, no connector,
+    a red Original marker, and a place in the pair list all the same."""
+
+    def test_it_is_in_the_pair_list_without_a_display_frame(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        pairs = g.get_pairs()
+        assert [p.orig_first_frame() for p in pairs] == [5, 10, 15, 20]
+        assert [p.has_reading for p in pairs] == [True, True, False, False]
+        assert g.get_reading_counts() == (2, 2)
+
+    def test_counts_follow_the_direction_filter(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        g.set_polarity("rising")
+        assert g.get_reading_counts() == (1, 1)
+
+    def test_its_original_marker_is_overlaid_in_red(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        assert list(g._sc_unmatched_rise.data["x"]) == [15.0]
+        assert list(g._sc_unmatched_fall.data["x"]) == [20.0]
+
+    def test_it_has_no_display_marker_and_no_connector(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        assert list(g._sc_rise_disp.data["x"]) == [7]
+        xs, _ = g._pair_connectors.getData()
+        assert [x for x in xs if not np.isnan(x)] == [5.0, 7.0, 10.0, 12.0]
+
+    def test_its_original_marker_can_be_selected_and_moved(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        assert g.select_frame(15)
+        target = g.selection()
+        assert target == EditTarget("original", "rising", 15, "first")
+        g.set_manual_edits([ManualEdit("original", "rising", 15, first_frame=16, full_frame=16)])
+        assert g.point_for(target).frame == 16
+        assert g._unmatched_frames == [16, 20]
+        assert not g.get_pairs_for("rising")[1].has_reading
+
+    def test_a_display_edit_cannot_give_it_a_reading(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        g.set_manual_edits([ManualEdit("display", "rising", 17, first_frame=17, full_frame=17)])
+        assert not g.get_pairs_for("rising")[1].has_reading
+
+
 class TestManualEditingPipeline:
-    """core.manual applied through the graph's own detect->characterize->pair
-    chain. The pure functions are covered in test_manual.py; these check the
-    wiring and the two invariants the pipeline order exists to protect."""
+    """core.manual applied through core.analysis.build by the graph. The pure
+    functions are covered in test_manual.py and test_analysis.py; these check
+    the wiring."""
 
     def test_an_override_moves_the_marker_and_the_metric(self, qtbot):
-        g = load_graph_with_ramps(qtbot)
+        g = load_graph_with_steps(qtbot)
         pair = g.get_pairs_for("rising")[0]
         before = pair.first_delta_frames()
         g.set_manual_edits([
-            ManualEdit("display", "rising", 9, first_frame=8, full_frame=12)
+            ManualEdit("display", "rising", 9, first_frame=8, full_frame=8)
         ])
-        assert 8 in list(g._sc_rise_disp.data["x"])
+        assert list(g._sc_rise_disp.data["x"]) == [8]
         assert g.get_pairs_for("rising")[0].first_delta_frames() == before - 1
 
-    def test_nudging_never_repairs(self, qtbot):
-        """The reason overrides are applied downstream of pairing's inputs:
-        pairing keys on anchors, which an override never touches."""
-        g = load_graph_with_ramps(qtbot)
-        before = [(p.orig_frame, p.disp_frame) for p in g.get_pairs()]
+    def test_an_original_marker_moves_the_same_way(self, qtbot):
+        g = load_graph_with_steps(qtbot)
         g.set_manual_edits([
-            ManualEdit("display", "rising", 9, first_frame=8, full_frame=20)
+            ManualEdit("original", "rising", 5, first_frame=6, full_frame=6)
         ])
-        assert [(p.orig_frame, p.disp_frame) for p in g.get_pairs()] == before
+        pair = g.get_pairs_for("rising")[0]
+        assert (pair.orig_first_frame(), pair.disp_first_frame()) == (6, 9)
+        assert pair.first_delta_frames() == 3
 
-    def test_deleting_a_transition_removes_its_pair(self, qtbot):
-        g = load_graph_with_ramps(qtbot)
+    def test_nudging_never_changes_which_flashes_there_are(self, qtbot):
+        """A pair's key is the detector's frames, which an override never
+        touches: this is what keeps the Exclude ticks through a nudge."""
+        g = load_graph_with_steps(qtbot)
+        before = [p.key for p in g.get_pairs()]
+        g.set_manual_edits([
+            ManualEdit("display", "rising", 9, first_frame=8, full_frame=8)
+        ])
+        assert [p.key for p in g.get_pairs()] == before
+
+    def test_deleting_an_original_transition_removes_its_flash(self, qtbot):
+        g = load_graph_with_steps(qtbot)
         before = len(g.get_pairs())
-        g.set_manual_edits([ManualEdit("display", "rising", 9, deleted=True)])
+        g.set_manual_edits([ManualEdit("original", "rising", 5, deleted=True)])
         assert len(g.get_pairs()) == before - 1
-        assert 9 not in g._rise_disp_frames
+        assert list(g._sc_rise_orig.data["x"]) == []
+        assert list(g._sc_rise_disp.data["x"]) == []
 
-    def test_deleting_a_false_read_lets_the_real_one_pair(self, qtbot):
-        """The case the feature exists for: a spurious display transition
-        detected before the real one steals the greedy match, and deleting it
-        hands the match back."""
-        orig = np.concatenate([np.full(10, 20.0), np.full(30, 220.0)])
-        disp = np.concatenate([
-            np.full(12, 20.0), [120.0], np.full(5, 20.0), np.full(22, 220.0),
-        ])
-        g = make_graph(qtbot)
-        g.set_data(orig, disp, in_point=0)
-        g.set_delta(60.0)
-        blip, real = g._rise_disp_frames[0], g._rise_disp_frames[1]
-        assert g.get_pairs_for("rising")[0].disp_frame == blip
-
-        g.set_manual_edits([ManualEdit("display", "rising", blip, deleted=True)])
-        assert g.get_pairs_for("rising")[0].disp_frame == real
-
-    def test_edits_survive_an_edge_sensitivity_change(self, qtbot):
-        """Anchors do not move when sigma changes, so an edit bound to one
-        stays bound - this is what "the user's decision is authoritative"
-        means in practice."""
-        g = load_graph_with_ramps(qtbot)
-        g.set_manual_edits([
-            ManualEdit("display", "rising", 9, first_frame=7, full_frame=13)
-        ])
-        g.set_sigma_k(12.0)
-        assert g._disp_edges[9].first_frame == 7
-        assert g._disp_edges[9].full_frame == 13
-        assert g._disp_edges[9].manual is True
+    def test_a_deletion_on_a_display_marker_is_ignored(self, qtbot):
+        g = load_graph_with_steps(qtbot)
+        before = [(p.orig_first_frame(), p.disp_first_frame()) for p in g.get_pairs()]
+        g.set_manual_edits([ManualEdit("display", "rising", 9, deleted=True)])
+        assert [(p.orig_first_frame(), p.disp_first_frame()) for p in g.get_pairs()] == before
+        assert list(g._sc_deleted.data["x"]) == []
+        assert not g.is_deleted(EditTarget("display", "rising", 9, "first"))
 
     def test_no_edits_leaves_the_graph_byte_identical(self, qtbot):
-        g = load_graph_with_ramps(qtbot)
+        g = load_graph_with_steps(qtbot)
         before = list(g._sc_rise_disp.data["x"]), list(g._sc_rise_disp.data["y"])
         g.set_manual_edits([])
         assert (list(g._sc_rise_disp.data["x"]), list(g._sc_rise_disp.data["y"])) == before
@@ -1114,102 +1054,104 @@ class TestManualEditingRendering:
     def test_a_manual_marker_gets_the_manual_outline(self, qtbot):
         from ui.brightness_graph import _MANUAL_OUTLINE
 
-        g = load_graph_with_ramps(qtbot)
+        g = load_graph_with_steps(qtbot)
         g.set_manual_edits([
-            ManualEdit("display", "rising", 9, first_frame=8, full_frame=12)
+            ManualEdit("display", "rising", 9, first_frame=8, full_frame=8)
         ])
         pens = g._sc_rise_disp.data["pen"]
         assert any(p.color().getRgb()[:3] == _MANUAL_OUTLINE for p in pens)
 
     def test_a_deleted_transition_draws_a_cross_and_no_triangle(self, qtbot):
-        g = load_graph_with_ramps(qtbot)
-        g.set_manual_edits([ManualEdit("display", "rising", 9, deleted=True)])
-        assert list(g._sc_deleted.data["x"]) == [9.0]
-        assert 9 not in list(g._sc_rise_disp.data["x"])
+        g = load_graph_with_steps(qtbot)
+        g.set_manual_edits([ManualEdit("original", "rising", 5, deleted=True)])
+        assert list(g._sc_deleted.data["x"]) == [5.0]
+        assert 5 not in list(g._sc_rise_orig.data["x"])
 
     def test_a_deleted_transition_is_skipped_by_navigation(self, qtbot):
-        g = load_graph_with_ramps(qtbot)
-        assert 9 in g._transition_frames
-        g.set_manual_edits([ManualEdit("display", "rising", 9, deleted=True)])
-        assert 9 not in g._transition_frames
+        g = load_graph_with_steps(qtbot)
+        assert 5 in g._transition_frames
+        g.set_manual_edits([ManualEdit("original", "rising", 5, deleted=True)])
+        assert 5 not in g._transition_frames
+        assert 9 not in g._transition_frames   # its Display marker goes with it
 
     def test_a_dormant_deletion_draws_nothing(self, qtbot):
         """An edit whose anchor detection no longer finds must not claim a
         transition was removed that was never there this pass."""
-        g = load_graph_with_ramps(qtbot)
-        g.set_manual_edits([ManualEdit("display", "rising", 999, deleted=True)])
+        g = load_graph_with_steps(qtbot)
+        g.set_manual_edits([ManualEdit("original", "rising", 999, deleted=True)])
         assert list(g._sc_deleted.data["x"]) == []
 
 
-def _false_read_arrays():
-    """Source steps at 95. Display steps at 100 (+180, the real transition) and
-    again at 103 (+8, a false read). At Min DeltaBrightness 6 both display steps
-    are detected; at 9 and above only the real one is."""
-    orig = np.concatenate([np.full(95, 20.0), np.full(105, 200.0)])
-    disp = np.concatenate([np.full(100, 20.0), np.full(3, 200.0), np.full(97, 208.0)])
-    return orig, disp
+def _square(shift=0):
+    """Source: dark 10, bright 10, three times over, moved `shift` frames
+    later. Display three frames behind it. Rising at 10, 30, 50 (+ shift)."""
+    orig = np.array(([20.0] * 10 + [220.0] * 10) * 3 + [20.0] * 10)
+    return np.roll(orig, shift), np.roll(orig, shift + 3)
 
 
 def _rising_pairs(g):
-    return [(p.orig_frame, p.disp_frame) for p in g.get_pairs_for("rising")]
+    return [(p.orig_first_frame(), p.disp_first_frame()) for p in g.get_pairs_for("rising")]
 
 
-DELETED_FALSE_READ = [ManualEdit("display", "rising", 103, deleted=True)]
+DELETED_FLASH = [ManualEdit("original", "rising", 30, deleted=True)]
 
 
 class TestManualEditIdentity:
-    """An edit stays on its own transition while the anchors around it come and
-    go. Regression for a deletion on a false read moving onto the real
-    transition three frames away."""
+    """An edit stays on its own transition from one analysis to the next."""
 
     def _reviewed(self, qtbot):
         g = make_graph(qtbot)
-        g.set_data(*_false_read_arrays(), 0, delta=6.0)
-        assert g._rise_disp_frames == [100, 103]
-        g.set_manual_edits(DELETED_FALSE_READ)
-        assert _rising_pairs(g) == [(95, 100)]
+        set_data(g, *_square(), 0)
+        assert _rising_pairs(g) == [(10, 13), (30, 33), (50, 53)]
+        g.set_manual_edits(DELETED_FLASH)
+        assert _rising_pairs(g) == [(10, 13), (50, 53)]
         return g
-
-    def test_raising_and_restoring_delta_keeps_the_edit_on_its_transition(self, qtbot):
-        g = self._reviewed(qtbot)
-        g.set_delta(9.0)
-        assert g.get_manual_edits() == DELETED_FALSE_READ  # dormant, not moved
-        assert _rising_pairs(g) == [(95, 100)]
-        g.set_delta(6.0)
-        assert g.get_manual_edits() == DELETED_FALSE_READ
-        assert _rising_pairs(g) == [(95, 100)]
-
-    def test_typing_a_delta_digit_by_digit_keeps_the_edit(self, qtbot):
-        """Typing 25 into the spinbox applies 2, then 25."""
-        g = self._reviewed(qtbot)
-        for delta in (2.0, 25.0, 6.0):
-            g.set_delta(delta)
-            assert g.get_manual_edits() == DELETED_FALSE_READ
-            assert _rising_pairs(g) == [(95, 100)]
 
     def test_reloading_the_same_data_keeps_the_edit(self, qtbot):
         g = self._reviewed(qtbot)
-        g.set_data(*_false_read_arrays(), 0, delta=6.0)
-        assert g.get_manual_edits() == DELETED_FALSE_READ
-        assert _rising_pairs(g) == [(95, 100)]
+        set_data(g, *_square(), 0)
+        assert g.get_manual_edits() == DELETED_FLASH
+        assert _rising_pairs(g) == [(10, 13), (50, 53)]
 
     def test_no_rebound_signal_while_the_edit_stays_put(self, qtbot):
         g = self._reviewed(qtbot)
         seen = []
         g.manual_edits_rebound.connect(seen.append)
-        g.set_delta(9.0)
-        g.set_delta(6.0)
+        g.set_manual_edits(DELETED_FLASH)
+        set_data(g, *_square(), 0)
         assert seen == []
 
+    def test_an_edit_follows_its_transition_to_a_new_analysis(self, qtbot):
+        """The same flashes found three frames later: the edit moves with
+        its own, and the controller is told the new list."""
+        g = self._reviewed(qtbot)
+        seen = []
+        g.manual_edits_rebound.connect(seen.append)
+        set_data(g, *_square(shift=3), 0)
+        moved = [ManualEdit("original", "rising", 33, deleted=True)]
+        assert g.get_manual_edits() == moved
+        assert seen == [moved]
+        assert _rising_pairs(g) == [(13, 16), (53, 56)]
+
+    def test_an_edit_with_no_transition_near_it_stays_dormant(self, qtbot):
+        g = self._reviewed(qtbot)
+        flat = np.full(70, 20.0)
+        set_data(g, flat, flat, 0)
+        assert g.get_manual_edits() == DELETED_FLASH
+        set_data(g, *_square(), 0)
+        assert _rising_pairs(g) == [(10, 13), (50, 53)]
+
     def test_clear_data_forgets_the_previous_anchors(self, qtbot):
-        """After clear_data nothing of the old clip's anchors is left to match
-        against, so the next data binds edits by proximity alone, as on a first
-        load: the dormant edit at 103 takes the only anchor within reach."""
+        """After clear_data nothing of the old clip's detection is left to
+        match against, so the next data binds edits by proximity alone, as on
+        a first load."""
         g = self._reviewed(qtbot)
         g.clear_data()
         assert g._detected_anchors == {}
-        g.set_data(*_false_read_arrays(), 0, delta=9.0)
-        assert g.get_manual_edits() == [ManualEdit("display", "rising", 100, deleted=True)]
+        assert g.analysis().detected == {}
+        assert g._flashes == []
+        set_data(g, *_square(shift=3), 0)
+        assert g.get_manual_edits() == [ManualEdit("original", "rising", 33, deleted=True)]
 
 
 class TestSinglePassSetData:
@@ -1217,85 +1159,23 @@ class TestSinglePassSetData:
         g = make_graph(qtbot)
         fired = []
         g.pairs_updated.connect(lambda: fired.append(1))
-        g.set_data(*_false_read_arrays(), 0, delta=6.0, max_latency=AUTO_MAX_LATENCY)
+        set_data(g, *_square(), 0)
         assert len(fired) == 1
-
-    def test_given_delta_is_the_one_detected_with(self, qtbot):
-        g = make_graph(qtbot)
-        auto = g.set_data(*_false_read_arrays(), 0, delta=6.0)
-        assert g.get_delta() == 6.0
-        assert g._rise_disp_frames == [100, 103]
-        # The return value is still the auto delta, used or not.
-        assert auto == pytest.approx(18.8)
-        assert auto == BrightnessGraphWidget.auto_delta(*_false_read_arrays())
-
-    def test_default_delta_is_the_unrounded_auto_value(self, qtbot):
-        g = make_graph(qtbot)
-        g.set_data(*_false_read_arrays(), 0)
-        assert g.get_delta() == pytest.approx(18.8)
-
-    def test_delta_is_clamped_like_set_delta(self, qtbot):
-        g = make_graph(qtbot)
-        g.set_data(*_false_read_arrays(), 0, delta=0.0)
-        assert g.get_delta() == 1.0
-
-    def test_default_max_latency_keeps_the_current_cap(self, qtbot):
-        g = make_graph(qtbot)
-        g.set_max_latency(7)
-        g.set_data(*_false_read_arrays(), 0)
-        assert g.get_max_latency() == 7
-
-    def test_explicit_max_latency_is_applied_before_pairing(self, qtbot):
-        g = make_graph(qtbot)
-        g.set_data(*_false_read_arrays(), 0, delta=6.0, max_latency=3)
-        assert g.get_max_latency() == 3
-        assert _rising_pairs(g) == []  # 95 -> 100 is 5 frames, over the cap
-
-    def test_auto_max_latency_is_half_the_period_at_the_given_delta(self, qtbot):
-        """Three source steps 40 frames apart, the middle one only +8: at
-        delta 6 the period is 40 (cap 20), at delta 20 it is 80 (cap 40)."""
-        orig = np.concatenate([
-            np.full(20, 20.0), np.full(40, 120.0), np.full(40, 128.0), np.full(40, 228.0),
-        ])
-        disp = np.roll(orig, 2)
-        g = make_graph(qtbot)
-        g.set_data(orig, disp, 0, delta=6.0, max_latency=AUTO_MAX_LATENCY)
-        assert g.get_max_latency() == 20
-        g.set_data(orig, disp, 0, delta=20.0, max_latency=AUTO_MAX_LATENCY)
-        assert g.get_max_latency() == 40
-        # Auto is a one-pass request, not a standing mode.
-        g.set_delta(6.0)
-        assert g.get_max_latency() == 40
-
-    def test_auto_max_latency_is_measured_after_manual_deletions(self, qtbot):
-        orig = np.concatenate([
-            np.full(20, 20.0), np.full(40, 120.0), np.full(40, 128.0), np.full(40, 228.0),
-        ])
-        g = make_graph(qtbot)
-        g.set_manual_edits([ManualEdit("original", "rising", 60, deleted=True)])
-        g.set_data(orig, np.roll(orig, 2), 0, delta=6.0, max_latency=AUTO_MAX_LATENCY)
-        assert g._rise_orig_frames == [20, 100]
-        assert g.get_max_latency() == 40
-
-    def test_unknown_max_latency_mode_is_rejected(self, qtbot):
-        g = make_graph(qtbot)
-        with pytest.raises(ValueError):
-            g.set_data(*_false_read_arrays(), 0, max_latency="half")
 
 
 class TestManualEditingSelection:
     def test_select_frame_picks_the_marker_drawn_there(self, qtbot):
-        g = load_graph_with_ramps(qtbot)
+        g = load_graph_with_steps(qtbot)
         assert g.select_frame(9)
         assert g.selection() == EditTarget("display", "rising", 9, "first")
 
     def test_select_frame_returns_false_where_there_is_no_marker(self, qtbot):
-        g = load_graph_with_ramps(qtbot)
+        g = load_graph_with_steps(qtbot)
         assert not g.select_frame(2)
         assert g.selection() is None
 
     def test_selection_emits_once_per_change(self, qtbot):
-        g = load_graph_with_ramps(qtbot)
+        g = load_graph_with_steps(qtbot)
         seen = []
         g.selection_changed.connect(seen.append)
         g.select_frame(9)
@@ -1303,40 +1183,29 @@ class TestManualEditingSelection:
         g.clear_selection()
         assert seen == [EditTarget("display", "rising", 9, "first"), None]
 
-    def test_a_coincident_transition_still_exposes_both_ends(self, qtbot):
-        """first == full is the normal shape for an instantaneous transition
-        and the graph draws one triangle there, so the fully-lit end has to be
-        reachable through the selection rather than by clicking."""
-        data = np.concatenate([np.full(10, 20.0), np.full(20, 220.0)])
-        g = make_graph(qtbot)
-        g.set_data(data, data.copy(), in_point=0)
-        anchor = g._rise_orig_frames[0]
-        assert g._orig_edges[anchor].first_frame == g._orig_edges[anchor].full_frame
-        target = EditTarget("original", "rising", anchor, "full")
-        assert g.marker_frame(target) == anchor
-
     def test_the_selection_ring_follows_a_nudged_marker(self, qtbot):
-        g = load_graph_with_ramps(qtbot)
+        g = load_graph_with_steps(qtbot)
         g.select_frame(9)
         g.set_manual_edits([
-            ManualEdit("display", "rising", 9, first_frame=7, full_frame=12)
+            ManualEdit("display", "rising", 9, first_frame=7, full_frame=7)
         ])
         assert list(g._sc_selection.data["x"]) == [7.0]
 
     def test_a_selection_whose_transition_vanishes_is_dropped(self, qtbot):
-        g = load_graph_with_ramps(qtbot)
+        g = load_graph_with_steps(qtbot)
         g.select_frame(9)
         seen = []
         g.selection_changed.connect(seen.append)
-        g.set_delta(500.0)  # nothing survives this threshold
+        flat = np.full(30, 20.0)
+        set_data(g, flat, flat, in_point=0)  # nothing is detected in this
         assert g.selection() is None
         assert seen == [None]
 
     def test_a_deleted_transition_stays_selectable(self, qtbot):
         """A deletion the user cannot select is one they cannot undo."""
-        g = load_graph_with_ramps(qtbot)
-        g.set_manual_edits([ManualEdit("display", "rising", 9, deleted=True)])
-        assert g.select_frame(9)
+        g = load_graph_with_steps(qtbot)
+        g.set_manual_edits([ManualEdit("original", "rising", 5, deleted=True)])
+        assert g.select_frame(5)
         assert g.is_deleted(g.selection())
 
     def test_clicking_a_deleted_cross_selects_it(self, qtbot):
@@ -1344,30 +1213,30 @@ class TestManualEditingSelection:
         after deletions, so a click on the × counted as bare graph and cleared
         the selection. Up/Down skip a deleted transition, so the click is the
         only way back to it."""
-        g = load_graph_with_ramps(qtbot)
-        deleted = EditTarget("display", "rising", 9, "first")
-        g.set_manual_edits([ManualEdit("display", "rising", 9, deleted=True)])
-        g.select_frame(5)  # the selection has moved on to another transition
-        pos = _marker_widget_pos(g, 9, "disp")
+        g = load_graph_with_steps(qtbot)
+        deleted = EditTarget("original", "rising", 5, "first")
+        g.set_manual_edits([ManualEdit("original", "rising", 5, deleted=True)])
+        g.select_frame(15)  # the selection has moved on to another transition
+        pos = _marker_widget_pos(g, 5, "orig")
         seeks = []
         g.frame_clicked.connect(seeks.append)
 
         _move(g, pos)
-        assert g._hover_any_marker_frame == 9
-        assert g._hover_line.isVisible() and g._hover_line.value() == 9
+        assert g._hover_any_marker_frame == 5
+        assert g._hover_line.isVisible() and g._hover_line.value() == 5
         assert g.cursor().shape() == Qt.CursorShape.PointingHandCursor
 
         _press(g, pos)
         _release(g, pos)
         assert g.selection() == deleted
         assert g.is_deleted(g.selection())
-        assert seeks == [9]
+        assert seeks == [5]
 
     def test_a_deleted_cross_in_a_hidden_polarity_is_not_a_click_target(self, qtbot):
-        g = load_graph_with_ramps(qtbot)
-        g.set_manual_edits([ManualEdit("display", "rising", 9, deleted=True)])
+        g = load_graph_with_steps(qtbot)
+        g.set_manual_edits([ManualEdit("original", "rising", 5, deleted=True)])
         g.set_polarity("falling")
-        pos = _marker_widget_pos(g, 9, "disp")
+        pos = _marker_widget_pos(g, 5, "orig")
         assert g._hit_test_any_marker(pos) is None
         _move(g, pos)
         _press(g, pos)
@@ -1377,42 +1246,42 @@ class TestManualEditingSelection:
     def test_a_direction_change_hides_and_restores_a_deleted_cross(self, qtbot):
         """Regression: the × was only redrawn by a redetect, so switching
         Direction left the × of a now-hidden polarity on screen."""
-        g = load_graph_with_ramps(qtbot)
-        g.set_manual_edits([ManualEdit("display", "rising", 9, deleted=True)])
-        assert list(g._sc_deleted.data["x"]) == [9.0]
+        g = load_graph_with_steps(qtbot)
+        g.set_manual_edits([ManualEdit("original", "rising", 5, deleted=True)])
+        assert list(g._sc_deleted.data["x"]) == [5.0]
         g.set_polarity("falling")
         assert list(g._sc_deleted.data["x"]) == []
         g.set_polarity("rising")
-        assert list(g._sc_deleted.data["x"]) == [9.0]
+        assert list(g._sc_deleted.data["x"]) == [5.0]
         g.set_polarity("both")
-        assert list(g._sc_deleted.data["x"]) == [9.0]
+        assert list(g._sc_deleted.data["x"]) == [5.0]
 
     def test_a_deleted_cross_outside_the_analysed_range_is_inert(self, qtbot):
         """A deleted edit can carry a first_frame pinned before the in/out
         range changed. It has no sample to be drawn on, so it must not be
         indexed for selection or hit-tested either."""
-        g = load_graph_with_ramps(qtbot)
+        g = load_graph_with_steps(qtbot)
         g.set_manual_edits([
-            ManualEdit("display", "rising", 9, first_frame=500, deleted=True)
+            ManualEdit("original", "rising", 5, first_frame=500, deleted=True)
         ])
         assert list(g._sc_deleted.data["x"]) == []
         assert 500 not in g._frame_to_markers
         assert not g.select_frame(500)
-        for frame in (0, 9, 29):
-            pos = _marker_widget_pos(g, frame, "disp")
+        for frame in (0, 5, 29):
+            pos = _marker_widget_pos(g, frame, "orig")
             assert g._hit_test_any_marker(pos) != 500
             _move(g, pos)
             _press(g, pos)
             _release(g, pos)
-        assert g.marker_frame(EditTarget("display", "rising", 9, "first")) == 500
+        assert g.marker_frame(EditTarget("original", "rising", 5, "first")) == 500
 
     def test_transition_position_counts_the_navigation_stops(self, qtbot):
-        g = load_graph_with_ramps(qtbot)
+        g = load_graph_with_steps(qtbot)
         g.select_frame(5)  # the first transition in the clip
         assert g.transition_position(g.selection()) == (1, 4)
 
     def test_clear_data_drops_the_selection(self, qtbot):
-        g = load_graph_with_ramps(qtbot)
+        g = load_graph_with_steps(qtbot)
         g.select_frame(9)
         g.clear_data()
         assert g.selection() is None
@@ -1425,13 +1294,19 @@ class TestCoincidentMarkerOrder:
 
     @staticmethod
     def _coincident(qtbot):
-        # Display identical to original: every transition of one signal shares
-        # its frame with the same transition of the other. Starts bright, so
-        # the earliest transition is a falling one.
+        # Every Display marker moved by hand onto its flash's Original frame,
+        # so each transition of one signal shares its frame with the same
+        # transition of the other. Starts bright, so the earliest transition
+        # is a falling one.
         block = [220.0] * 6
         orig = np.array((block + [20.0] * 6) * 3 + block)
         g = make_graph(qtbot)
-        g.set_data(orig, orig.copy(), in_point=0)
+        set_data(g, orig, np.roll(orig, 2), in_point=0)
+        g.set_manual_edits([
+            ManualEdit("display", m.polarity, m.display.auto,
+                       first_frame=m.original.frame, full_frame=m.original.frame)
+            for m in g.get_pairs()
+        ])
         return g
 
     def test_up_down_walks_coincident_transitions_in_click_order(self, qtbot):
@@ -1454,3 +1329,264 @@ class TestCoincidentMarkerOrder:
         first_rising = min(f for (_, pol, f) in g._ordered_transitions() if pol == "rising")
         assert first_falling < first_rising
         assert g._hit_test_any_marker(QPointF(5.0, 0.0)) == first_falling
+
+
+# ------------------------------------- flashes handed in, and tracked ROIs
+
+from dataclasses import replace  # noqa: E402
+
+from core.analysis import W_TRACKING_LOST  # noqa: E402
+from core.detect_v1 import Flash  # noqa: E402
+
+
+def steps(delay):
+    d = np.full(30, 20.0)
+    d[5 + delay : 15 + delay] = 220.0
+    return d
+
+
+class TestFlashesFromTheExtractor:
+    """The extractor has already run the detector; the graph uses what it is
+    given and does not run it again."""
+
+    def test_given_flashes_are_used_and_detect_is_not_called(self, qtbot, monkeypatch):
+        calls = _detect_calls(monkeypatch)
+        g = make_graph(qtbot)
+        # Not what the detector would say for this data (5 -> 9, 15 -> 19).
+        given = (Flash("rising", 5, 11), Flash("falling", 15, None, "because"))
+        set_data(g, steps(0), steps(4), in_point=100, flashes=given)
+        assert calls == []
+        assert [m.key for m in g.analysis().measurements] == [(105, 111), (115, None)]
+        assert g.analysis().measurements[1].note == "because"
+
+    def test_no_flashes_given_is_not_the_same_as_none(self, qtbot, monkeypatch):
+        calls = _detect_calls(monkeypatch)
+        g = make_graph(qtbot)
+        set_data(g, steps(0), steps(4), flashes=())
+        assert calls == [] and g.analysis().measurements == ()
+
+    def test_none_detects_as_before(self, qtbot, monkeypatch):
+        calls = _detect_calls(monkeypatch)
+        g = make_graph(qtbot)
+        set_data(g, steps(0), steps(4), flashes=None)
+        assert len(calls) == 1
+        assert [m.key for m in g.analysis().measurements] == [(5, 9), (15, 19)]
+
+    def test_an_edit_rebuilds_from_the_given_flashes(self, qtbot, monkeypatch):
+        calls = _detect_calls(monkeypatch)
+        g = make_graph(qtbot)
+        set_data(g, steps(0), steps(4), flashes=(Flash("rising", 5, 11),))
+        g.set_manual_edits([ManualEdit("display", "rising", 11, first_frame=12, full_frame=12)])
+        assert calls == []
+        assert g.analysis().measurements[0].display.frame == 12
+
+
+def set_lost_data(g, orig, disp, lost_orig=(), lost_disp=(), in_point=0, **kwargs):
+    """Load two traces with the given frames (counted from the in point)
+    flagged lost, the way a tracked extraction delivers them."""
+    def series(trace, lost):
+        flags = np.zeros(len(trace), bool)
+        flags[list(lost)] = True
+        return replace(series_from_mean(trace), lost=flags)
+
+    g.set_data(series(orig, lost_orig), series(disp, lost_disp), in_point, **kwargs)
+
+
+class TestLostFrames:
+    def test_untracked_series_draw_no_band_and_no_gap(self, qtbot):
+        g = load_graph_with_steps(qtbot)
+        assert g.lost_runs() == []
+        for line in (g._line_orig, g._line_disp):
+            _, y = line.getData()
+            assert not np.isnan(y).any()
+
+    def test_flags_that_are_all_false_draw_as_untracked(self, qtbot):
+        g = make_graph(qtbot)
+        set_lost_data(g, steps(0), steps(4))
+        plain = load_graph_with_steps(qtbot)
+        assert g.lost_runs() == []
+        assert np.array_equal(g._line_orig.getData()[1], plain._line_orig.getData()[1])
+        assert g.analysis() == plain.analysis()
+
+    def test_a_lost_frame_is_a_gap_in_that_trace_only(self, qtbot):
+        g = make_graph(qtbot)
+        set_lost_data(g, steps(0), steps(4), lost_disp=[20, 21, 22], in_point=50)
+        _, y_orig = g._line_orig.getData()
+        _, y_disp = g._line_disp.getData()
+        assert not np.isnan(y_orig).any()
+        assert list(np.flatnonzero(np.isnan(y_disp))) == [20, 21, 22]
+
+    def test_a_band_is_drawn_behind_each_lost_run_of_either_roi(self, qtbot):
+        g = make_graph(qtbot)
+        set_lost_data(g, steps(0), steps(4), lost_orig=[2, 3], lost_disp=[3, 4, 25], in_point=50)
+        assert g.lost_runs() == [(52, 54), (75, 75)]
+        assert g._lost_band.zValue() < 0
+
+    def test_the_y_range_comes_from_the_located_frames(self, qtbot):
+        g = make_graph(qtbot)
+        orig, disp = steps(0), steps(4)
+        # On its lost frames the rectangle was on something far brighter.
+        disp[24:27] = 255.0
+        orig[26] = 0.0
+        set_lost_data(g, orig, disp, lost_orig=[26], lost_disp=[24, 25, 26])
+        assert (g._ydata_min, g._ydata_max) == (20.0, 220.0)
+
+    def test_every_frame_lost_still_draws(self, qtbot):
+        g = make_graph(qtbot)
+        set_lost_data(g, steps(0), steps(4), lost_orig=range(30), lost_disp=range(30))
+        assert g.lost_runs() == [(0, 29)]
+        assert (g._ydata_min, g._ydata_max) == (20.0, 220.0)
+        assert g.analysis().measurements == ()
+
+    def test_the_lost_frames_reach_the_measurements(self, qtbot):
+        g = make_graph(qtbot)
+        set_lost_data(g, steps(0), steps(4), lost_orig=[2], in_point=100,
+                      flashes=(Flash("rising", 5, 9), Flash("falling", 15, 19)))
+        rising, falling = g.analysis().measurements
+        assert rising.quality_warnings() == (W_TRACKING_LOST,)   # 102 is within 6 of 105
+        assert falling.quality_warnings() == ()
+
+    def test_an_edit_keeps_the_flag(self, qtbot):
+        g = make_graph(qtbot)
+        set_lost_data(g, steps(0), steps(4), lost_disp=[8],
+                      flashes=(Flash("rising", 5, 9), Flash("falling", 15, 19)))
+        g.set_manual_edits([ManualEdit("original", "falling", 15, first_frame=16, full_frame=16)])
+        assert g.analysis().measurements[0].quality_warnings() == (W_TRACKING_LOST,)
+
+    def test_a_marker_on_a_lost_frame_keeps_its_height(self, qtbot):
+        g = make_graph(qtbot)
+        set_lost_data(g, steps(0), steps(4), lost_disp=[9],
+                      flashes=(Flash("rising", 5, 9),))
+        assert list(g._sc_rise_disp.data["y"]) == [220.0]
+
+    def test_clearing_removes_the_bands(self, qtbot):
+        g = make_graph(qtbot)
+        set_lost_data(g, steps(0), steps(4), lost_disp=[8, 9])
+        g.clear_data()
+        assert g.lost_runs() == []
+        set_data(g, steps(0), steps(4))
+        assert g.lost_runs() == []
+        assert g.analysis().measurements[0].quality_warnings() == ()
+
+
+# A Display point placed by hand on a flash with no reading. In
+# load_graph_with_pairs the rising flash at 15 and the falling one at 20 have
+# none.
+PLACED_RISE = ManualEdit(
+    "display", "rising", 15, first_frame=18, full_frame=18, placed=True)
+PLACED_RISE_TARGET = EditTarget("display", "rising", 15, "first", placed=True)
+
+
+class TestPlacedDisplayPoint:
+    def test_the_flash_has_a_reading_and_a_display_marker(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        g.set_manual_edits([PLACED_RISE])
+        pair = g.get_pairs_for("rising")[1]
+        assert pair.has_reading and pair.placed_by_hand
+        assert (pair.orig_first_frame(), pair.disp_first_frame()) == (15, 18)
+        assert list(g._sc_rise_disp.data["x"]) == [7, 18]
+        assert g.get_reading_counts() == (3, 1)
+
+    def test_the_marker_has_the_manual_outline(self, qtbot):
+        from ui.brightness_graph import _MANUAL_OUTLINE
+
+        g = load_graph_with_pairs(qtbot)
+        g.set_manual_edits([PLACED_RISE])
+        pens = g._sc_rise_disp.data["pen"]
+        outlined = [p.color().getRgb()[:3] == _MANUAL_OUTLINE and p.style() != Qt.PenStyle.NoPen
+                    for p in pens]
+        assert outlined == [False, True]
+
+    def test_the_original_marker_is_no_longer_red_and_is_connected(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        g.set_manual_edits([PLACED_RISE])
+        assert list(g._sc_unmatched_rise.data["x"]) == []
+        assert list(g._sc_unmatched_fall.data["x"]) == [20.0]
+        assert g._unmatched_frames == [20]
+        xs, _ = g._pair_connectors.getData()
+        # Rising flashes first, then falling ones.
+        assert [x for x in xs if not np.isnan(x)] == [5.0, 7.0, 15.0, 18.0, 10.0, 12.0]
+
+    def test_a_falling_flash_takes_one_the_same_way(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        g.set_manual_edits([ManualEdit(
+            "display", "falling", 20, first_frame=23, full_frame=23, placed=True)])
+        assert list(g._sc_fall_disp.data["x"]) == [12, 23]
+        assert list(g._sc_unmatched_fall.data["x"]) == []
+        assert g.select_frame(23)
+        assert g.selection() == EditTarget("display", "falling", 20, "first", placed=True)
+
+    def test_the_marker_is_a_navigation_stop_and_can_be_selected(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        g.set_manual_edits([PLACED_RISE])
+        assert g._transition_frames == [5, 7, 10, 12, 15, 18, 20]
+        assert g.select_frame(18)
+        assert g.selection() == PLACED_RISE_TARGET
+        assert g.point_for(PLACED_RISE_TARGET).frame == 18
+        assert g.point_for(PLACED_RISE_TARGET).auto is None
+        assert g.marker_frame(PLACED_RISE_TARGET) == 18
+        assert g.transition_position(PLACED_RISE_TARGET) == (6, 7)
+        assert list(g._sc_selection.data["x"]) == [18.0]
+        assert not g.is_deleted(PLACED_RISE_TARGET)
+
+    def test_measurement_for_finds_the_flash_from_either_marker(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        g.set_manual_edits([PLACED_RISE])
+        pair = g.get_pairs_for("rising")[1]
+        assert g.measurement_for(PLACED_RISE_TARGET) is pair
+        assert g.measurement_for(EditTarget("original", "rising", 15, "first")) is pair
+        # Not an ordinary Display marker at frame 15, nor a placed one on a
+        # flash that has none.
+        assert g.measurement_for(EditTarget("display", "rising", 15, "first")) is None
+        assert g.measurement_for(
+            EditTarget("display", "falling", 20, "first", placed=True)) is None
+
+    def test_the_ring_follows_it_when_it_is_moved(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        g.set_manual_edits([PLACED_RISE])
+        g.set_selection(PLACED_RISE_TARGET)
+        g.set_manual_edits([ManualEdit(
+            "display", "rising", 15, first_frame=17, full_frame=17, placed=True)])
+        assert g.selection() == PLACED_RISE_TARGET
+        assert list(g._sc_selection.data["x"]) == [17.0]
+
+    def test_removing_the_edit_removes_the_marker_and_the_selection(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        g.set_manual_edits([PLACED_RISE])
+        g.set_selection(PLACED_RISE_TARGET)
+        g.set_manual_edits([])
+        assert g.selection() is None
+        assert list(g._sc_rise_disp.data["x"]) == [7]
+        assert list(g._sc_unmatched_rise.data["x"]) == [15.0]
+        assert not g.get_pairs_for("rising")[1].has_reading
+
+    def test_it_is_hidden_with_its_polarity(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        g.set_manual_edits([PLACED_RISE])
+        g.set_polarity("falling")
+        assert 18 not in g._transition_frames
+        assert not g.select_frame(18)
+
+    def test_placing_does_not_detect_again(self, qtbot, monkeypatch):
+        g = load_graph_with_pairs(qtbot)
+        calls = _detect_calls(monkeypatch)
+        g.set_manual_edits([PLACED_RISE])
+        g.set_manual_edits([ManualEdit(
+            "display", "rising", 15, first_frame=17, full_frame=17, placed=True)])
+        g.set_manual_edits([])
+        assert calls == []
+
+    def test_it_follows_its_flash_when_the_clip_is_analysed_again(self, qtbot):
+        g = load_graph_with_pairs(qtbot)
+        g.set_manual_edits([PLACED_RISE])
+        rebound = []
+        g.manual_edits_rebound.connect(rebound.append)
+        orig = np.array(
+            [20.0] * 5 + [220.0] * 5 + [20.0] * 7 + [220.0] * 5 + [20.0] * 5)
+        disp = np.array([20.0] * 7 + [220.0] * 5 + [20.0] * 15)
+        set_data(g, orig, disp, in_point=0)
+        moved = ManualEdit(
+            "display", "rising", 17, first_frame=18, full_frame=18, placed=True)
+        assert g.get_manual_edits() == [moved] == rebound[-1]
+        pair = g.get_pairs_for("rising")[1]
+        assert (pair.orig_first_frame(), pair.disp_first_frame()) == (17, 18)

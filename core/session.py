@@ -6,6 +6,16 @@ hand-placed markers (see core.manual) — and it is worthless if reopening the f
 throws it away. The sidecar makes a measurement session resumable: every analysis
 parameter plus every manual edit, written beside the footage.
 
+Two versions are read. Version 2 is what this build writes; it names the
+detector the manual edits were made against, and has three optional fields
+for ROI tracking (`track`, `roi_original_frame`, `roi_display_frame`) that
+are present only while Track ROIs is on. A manual edit has one optional field,
+`placed`, written (as true) only on a Display point the user placed on a flash
+the detector gave no reading for; that edit's `anchor_frame` is the flash's
+Original frame (see core.manual.ManualEdit). Version 1 was written by 0.2.x,
+whose detector had four settings this one does not and whose deletions meant
+something else (see `load_session`).
+
 `SessionState` deliberately carries the SAME field names as the argparse
 namespace in `ui.main_window.main`, so a restored session and a command line are
 applied by one code path (`MainWindow._apply_settings`) and cannot drift apart in
@@ -26,12 +36,19 @@ import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from core.detect_v1 import VERSION as DETECTOR_VERSION
 from core.manual import ManualEdit
 
 # Bumped only for a change old readers must not guess at. A reader seeing a
 # version it does not know returns None rather than picking fields it recognises
 # out of a format whose meaning may have changed underneath them.
-SIDECAR_VERSION = 1
+SIDECAR_VERSION = 2
+# The versions `load_session` reads: this one, and the one 0.2.x wrote.
+READABLE_VERSIONS = (1, SIDECAR_VERSION)
+
+# The detection settings a version-1 sidecar carries that this build has no
+# use for, in the order the 0.2.x window showed them.
+LEGACY_SETTINGS = ("min_delta", "min_spacing", "edge_sigma", "max_latency")
 
 SIDECAR_SUFFIX = ".latency.json"
 BACKUP_SUFFIX = ".bak"
@@ -72,24 +89,35 @@ class SessionState:
     "the sidecar says nothing about this", which is different from a value that
     happens to equal the default.
 
-    `min_delta` and `max_latency` are None when the session computed them
-    automatically: restoring a number would pin a threshold the user never
-    chose, and the reopened clip would stop recomputing it."""
+    The last four fields describe the file that was read and are not written
+    back: `save_session` always writes the current version and detector."""
 
     fps: float | None = None
     roi_original: tuple[int, int, int, int] | None = None
     roi_display: tuple[int, int, int, int] | None = None
     direction: str | None = None
-    min_delta: int | None = None
-    min_spacing: int | None = None
-    edge_sigma: float | None = None
-    max_latency: int | None = None
     in_point: int | None = None
     out_point: int | None = None
+    # ROI tracking: whether Track ROIs is on, and the frame each ROI was
+    # drawn on. All three are optional in the file, which is written without
+    # them while tracking is off; a file without `track` means off.
+    track: bool | None = None
+    roi_original_frame: int | None = None
+    roi_display_frame: int | None = None
     manual_edits: list[ManualEdit] = field(default_factory=list)
     # Not a setting, so it has no argparse counterpart: the footage this state
     # was saved for. None in a sidecar from a build that did not record it.
     clip: ClipFingerprint | None = None
+    # The version of the file this state was read from.
+    version: int = SIDECAR_VERSION
+    # The detector the edits were made against. None when the file does not
+    # say, which is every version-1 file.
+    detector: str | None = DETECTOR_VERSION
+    # Version 1 only: which of LEGACY_SETTINGS the file held a value for.
+    ignored_settings: tuple[str, ...] = ()
+    # Version 1 only: how many deleted transitions were left out of
+    # `manual_edits`.
+    dropped_deletions: int = 0
 
 
 def sidecar_path_for(video_path: str | Path) -> Path:
@@ -164,6 +192,19 @@ def _as_float(value) -> float | None:
     return result if math.isfinite(result) else None
 
 
+def _as_bool(value) -> bool | None:
+    """Only a JSON true or false: 1, "yes" and the like are not a setting."""
+    return value if isinstance(value, bool) else None
+
+
+def _as_frame(value) -> int | None:
+    """A frame number: a whole number that is not negative. True and 2.5 are
+    not frame numbers."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 <= value <= _INT_LIMIT else None
+
+
 def _as_roi(value) -> tuple[int, int, int, int] | None:
     if not isinstance(value, (list, tuple)) or len(value) != 4:
         return None
@@ -203,6 +244,15 @@ def _as_edit(value) -> ManualEdit | None:
     # dropped rather than restored as a different edit from the one saved.
     if (first is not None and first_frame is None) or (full is not None and full_frame is None):
         return None
+    # Optional, and absent from every file written before placed points
+    # existed. Only a JSON true counts; a record that claims to be a placed
+    # point without being a Display edit with a frame is not one, and is
+    # dropped rather than restored as an ordinary edit on a frame it was
+    # never bound to.
+    placed = value.get("placed", False)
+    if placed is not False:
+        if placed is not True or roi != "display" or first_frame is None:
+            return None
     return ManualEdit(
         roi=roi,
         polarity=polarity,
@@ -210,7 +260,17 @@ def _as_edit(value) -> ManualEdit | None:
         first_frame=first_frame,
         full_frame=full_frame,
         deleted=bool(value.get("deleted", False)),
+        placed=placed,
     )
+
+
+def _edit_record(edit: ManualEdit) -> dict:
+    """One edit as written. `placed` is written only on a placed Display
+    point, so a file without one is what it was before they existed."""
+    record = asdict(edit)
+    if not edit.placed:
+        del record["placed"]
+    return record
 
 
 def load_session(video_path: str | Path) -> SessionState | None:
@@ -220,6 +280,15 @@ def load_session(video_path: str | Path) -> SessionState | None:
     None, a malformed manual edit is skipped, and a `manual_edits` that is not
     a list reads as no edits, so one bad entry does not cost the user the rest.
     NaN and infinities are rejected here and never reach the app.
+
+    A version-1 file (0.2.x) restores FPS, the ROIs, the direction and the
+    in/out points. Its four detection settings are not read; the ones it held
+    a value for are named in `ignored_settings`. Its moved markers are kept:
+    core.manual.rebind attaches each to this detector's transition within a
+    few frames of where the old one was. Its deletions are dropped and counted
+    in `dropped_deletions`: deleting a transition told the 0.2.x pairing to
+    match around it, which has no counterpart here, where deleting removes a
+    whole flash.
     """
     path = sidecar_path_for(video_path)
     try:
@@ -227,15 +296,28 @@ def load_session(video_path: str | Path) -> SessionState | None:
     except (OSError, ValueError, RecursionError):
         # RecursionError: json raises it for absurdly deep nesting.
         return None
-    if not isinstance(raw, dict) or raw.get("version") != SIDECAR_VERSION:
+    # `in` on a tuple of ints would accept True (== 1) and 2.0; the type check
+    # keeps "version" to what a writer of this format produces.
+    if not isinstance(raw, dict):
         return None
+    version = raw.get("version")
+    if type(version) is not int or version not in READABLE_VERSIONS:
+        return None
+    legacy = version != SIDECAR_VERSION
 
     raw_edits = raw.get("manual_edits")
     edits: list[ManualEdit] = []
+    dropped = 0
     for item in raw_edits if isinstance(raw_edits, list) else []:
         edit = _as_edit(item)
-        if edit is not None:
-            edits.append(edit)
+        if edit is None:
+            continue
+        if legacy and edit.deleted:
+            dropped += 1
+            continue
+        edits.append(edit)
+
+    detector = raw.get("detector")
 
     direction = raw.get("direction")
     if not isinstance(direction, str) or direction not in ("both", "rising", "falling"):
@@ -245,14 +327,19 @@ def load_session(video_path: str | Path) -> SessionState | None:
         roi_original=_as_roi(raw.get("roi_original")),
         roi_display=_as_roi(raw.get("roi_display")),
         direction=direction,
-        min_delta=_as_int(raw.get("min_delta")),
-        min_spacing=_as_int(raw.get("min_spacing")),
-        edge_sigma=_as_float(raw.get("edge_sigma")),
-        max_latency=_as_int(raw.get("max_latency")),
         in_point=_as_int(raw.get("in_point")),
         out_point=_as_int(raw.get("out_point")),
+        track=_as_bool(raw.get("track")),
+        roi_original_frame=_as_frame(raw.get("roi_original_frame")),
+        roi_display_frame=_as_frame(raw.get("roi_display_frame")),
         manual_edits=edits,
         clip=_as_fingerprint(raw.get("clip")),
+        version=version,
+        detector=detector if isinstance(detector, str) and not legacy else None,
+        ignored_settings=tuple(
+            key for key in LEGACY_SETTINGS if raw.get(key) is not None
+        ) if legacy else (),
+        dropped_deletions=dropped,
     )
 
 
@@ -266,18 +353,22 @@ def save_session(video_path: str | Path, state: SessionState) -> Path:
     path = sidecar_path_for(video_path)
     payload = {
         "version": SIDECAR_VERSION,
+        "detector": DETECTOR_VERSION,
         "fps": state.fps,
         "roi_original": None if state.roi_original is None else list(state.roi_original),
         "roi_display": None if state.roi_display is None else list(state.roi_display),
         "direction": state.direction,
-        "min_delta": state.min_delta,
-        "min_spacing": state.min_spacing,
-        "edge_sigma": state.edge_sigma,
-        "max_latency": state.max_latency,
         "in_point": state.in_point,
         "out_point": state.out_point,
-        "manual_edits": [asdict(e) for e in state.manual_edits],
+        "manual_edits": [_edit_record(e) for e in state.manual_edits],
     }
+    if state.track:
+        # Written only while tracking is on, so a clip analysed without it
+        # has the file it always had.
+        payload["track"] = True
+        for key in ("roi_original_frame", "roi_display_frame"):
+            if getattr(state, key) is not None:
+                payload[key] = getattr(state, key)
     if state.clip is not None:
         payload["clip"] = asdict(state.clip)
     tmp = path.with_name(path.name + ".tmp")

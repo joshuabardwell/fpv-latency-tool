@@ -1,0 +1,499 @@
+{
+ "format": 1,
+ "fps": 239.76,
+ "range": [
+  1407,
+  8768
+ ],
+ "original": {
+  "roi": [
+   934,
+   567,
+   149,
+   144
+  ]
+ },
+ "displays": {
+  "a": {
+   "roi": [
+    770,
+    339,
+    168,
+    152
+   ]
+  },
+  "b": {
+   "roi": [
+    820,
+    750,
+    160,
+    182
+   ]
+  }
+ },
+ "truth": {
+  "status": "Rising edges only. Labelled by software, then every flash checked by eye on contact sheets of the frames. Not yet confirmed by a second person. Where the first change is too faint to pin to one frame, `accept` gives the range of frames a detector may report.",
+  "polarities": [
+   "rising"
+  ],
+  "edges": [
+   {
+    "polarity": "rising",
+    "original": 1789,
+    "displays": {
+     "a": 1791,
+     "b": 1793
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 2019,
+    "displays": {
+     "a": 2023,
+     "b": 2021
+    },
+    "accept": {
+     "b": [
+      2021,
+      2022
+     ]
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 2190,
+    "displays": {
+     "a": 2191,
+     "b": 2193
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 2334,
+    "displays": {
+     "a": 2335,
+     "b": 2337
+    },
+    "accept": {
+     "a": [
+      2335,
+      2336
+     ]
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 2509,
+    "displays": {
+     "a": 2511,
+     "b": 2513
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 2659,
+    "displays": {
+     "a": 2663,
+     "b": 2661
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 2818,
+    "displays": {
+     "a": 2819,
+     "b": 2821
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 2979,
+    "displays": {
+     "a": 2983,
+     "b": 2981
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 3121,
+    "displays": {
+     "a": 3123,
+     "b": 3125
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 3267,
+    "displays": {
+     "a": 3271,
+     "b": 3269
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 3418,
+    "displays": {
+     "a": 3419,
+     "b": 3421
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 3554,
+    "displays": {
+     "a": 3555,
+     "b": 3557
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 3711,
+    "displays": {
+     "a": 3715,
+     "b": 3713
+    },
+    "accept": {
+     "b": [
+      3713,
+      3714
+     ]
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 3839,
+    "displays": {
+     "a": 3843,
+     "b": 3841
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 3974,
+    "displays": {
+     "a": 3975,
+     "b": 3977
+    },
+    "accept": {
+     "a": [
+      3975,
+      3976
+     ]
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 4114,
+    "displays": {
+     "a": 4115,
+     "b": 4117
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 4242,
+    "displays": {
+     "a": 4243,
+     "b": 4245
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 4373,
+    "displays": {
+     "a": 4375,
+     "b": 4377
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 4505,
+    "displays": {
+     "a": 4507,
+     "b": 4509
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 4626,
+    "displays": {
+     "a": 4627,
+     "b": 4629
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 4788,
+    "displays": {
+     "a": 4791,
+     "b": 4790
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 4922,
+    "displays": {
+     "a": 4923,
+     "b": 4925
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 5054,
+    "displays": {
+     "a": 5055,
+     "b": 5057
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 5201,
+    "displays": {
+     "a": 5203,
+     "b": 5205
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 5337,
+    "displays": {
+     "a": 5339,
+     "b": 5341
+    },
+    "accept": {
+     "original": [
+      5337,
+      5338
+     ]
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 5485,
+    "displays": {
+     "a": 5487,
+     "b": 5489
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 5635,
+    "displays": {
+     "a": 5639,
+     "b": 5637
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 5801,
+    "displays": {
+     "a": 5803,
+     "b": 5805
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 5939,
+    "displays": {
+     "a": 5943,
+     "b": 5942
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 6085,
+    "displays": {
+     "a": 6087,
+     "b": 6089
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 6239,
+    "displays": {
+     "a": 6243,
+     "b": 6241
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 6390,
+    "displays": {
+     "a": 6391,
+     "b": 6393
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 6525,
+    "displays": {
+     "a": 6527,
+     "b": 6529
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 6664,
+    "displays": {
+     "a": 6667,
+     "b": 6666
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 6798,
+    "displays": {
+     "a": 6803,
+     "b": 6801
+    },
+    "accept": {
+     "original": [
+      6798,
+      6799
+     ]
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 6931,
+    "displays": {
+     "a": 6935,
+     "b": 6933
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 7068,
+    "displays": {
+     "a": 7071,
+     "b": 7071
+    },
+    "accept": {
+     "b": [
+      7071,
+      7073
+     ]
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 7208,
+    "displays": {
+     "a": 7211,
+     "b": 7210
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 7339,
+    "displays": {
+     "a": 7343,
+     "b": 7341
+    },
+    "accept": {
+     "b": [
+      7341,
+      7342
+     ]
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 7483,
+    "displays": {
+     "a": 7487,
+     "b": 7485
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 7611,
+    "displays": {
+     "a": 7615,
+     "b": 7613
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 7741,
+    "displays": {
+     "a": 7743,
+     "b": 7745
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 7868,
+    "displays": {
+     "a": 7871,
+     "b": 7873
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 7999,
+    "displays": {
+     "a": 8003,
+     "b": 8001
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 8144,
+    "displays": {
+     "a": 8147,
+     "b": 8146
+    },
+    "accept": {
+     "b": [
+      8146,
+      8147
+     ]
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 8270,
+    "displays": {
+     "a": 8271,
+     "b": 8273
+    },
+    "accept": {
+     "a": [
+      8271,
+      8272
+     ]
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 8395,
+    "displays": {
+     "a": 8399,
+     "b": 8397
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 8544,
+    "displays": {
+     "a": 8547,
+     "b": 8549
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 8675,
+    "displays": {
+     "a": 8679,
+     "b": 8677
+    }
+   }
+  ]
+ },
+ "frame_count": 9035,
+ "frame_size": [
+  1920,
+  1080
+ ]
+}

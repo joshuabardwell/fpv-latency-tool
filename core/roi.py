@@ -4,6 +4,11 @@ import cv2
 import numpy as np
 
 
+# Side of the colour thumbnail `ROI.stats` reduces a region to. The reference
+# library stores the same thumbnails (core/reference.py imports this).
+GRID = 8
+
+
 @dataclass
 class ROI:
     """Rectangular region of interest in original-frame pixel coordinates.
@@ -36,6 +41,26 @@ class ROI:
             return 0.0
         gray = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
         return float(np.mean(gray))
+
+    def stats(self, frame: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
+        """What an analysis reads from this ROI in one frame, as (mean, bgr,
+        grid): the mean gray brightness (`mean_brightness`), the mean of each
+        colour channel (float64, 3 values) and the region averaged down to a
+        GRID x GRID colour thumbnail (uint8).
+
+        The one implementation behind both the app's extraction
+        (core/extractor.py) and the reference library's
+        (scripts/reference_extract.py), so the detector is scored on the same
+        numbers the app gives it. tests/test_roi.py pins the three values."""
+        region = frame[self.y : self.y + self.height, self.x : self.x + self.width]
+        if region.size == 0:
+            return 0.0, np.zeros(3), np.zeros((GRID, GRID, 3), np.uint8)
+        mean = self.mean_brightness(frame)
+        # Not cv2.mean: it is faster, but nothing shows it rounds to the same
+        # float32 on every region, and stored reference clips hold these values.
+        bgr = region.reshape(-1, 3).mean(axis=0)
+        grid = cv2.resize(region, (GRID, GRID), interpolation=cv2.INTER_AREA)
+        return mean, bgr, grid
 
     def is_valid(self) -> bool:
         return self.width > 1 and self.height > 1

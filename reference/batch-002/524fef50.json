@@ -1,0 +1,293 @@
+{
+ "format": 1,
+ "fps": 239.76,
+ "range": [
+  0,
+  4244
+ ],
+ "original": {
+  "roi": [
+   944,
+   532,
+   308,
+   168
+  ]
+ },
+ "displays": {
+  "a": {
+   "roi": [
+    1076,
+    108,
+    448,
+    376
+   ]
+  }
+ },
+ "truth": {
+  "status": "Rising edges only. Labelled by software, then every flash checked by eye on contact sheets of the frames. Not yet confirmed by a second person. Where the first change is too faint to pin to one frame, `accept` gives the range of frames a detector may report.",
+  "polarities": [
+   "rising"
+  ],
+  "edges": [
+   {
+    "polarity": "rising",
+    "original": 369,
+    "displays": {
+     "a": 372
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 506,
+    "displays": {
+     "a": 508
+    },
+    "accept": {
+     "original": [
+      505,
+      506
+     ]
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 632,
+    "displays": {
+     "a": 634
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 756,
+    "displays": {
+     "a": 758
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 874,
+    "displays": {
+     "a": 876
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 1006,
+    "displays": {
+     "a": 1008
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 1121,
+    "displays": {
+     "a": 1124
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 1249,
+    "displays": {
+     "a": 1250
+    },
+    "accept": {
+     "a": [
+      1250,
+      1251
+     ]
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 1360,
+    "displays": {
+     "a": 1361
+    },
+    "accept": {
+     "a": [
+      1361,
+      1362
+     ]
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 1494,
+    "displays": {
+     "a": 1496
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 1627,
+    "displays": {
+     "a": 1629
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 1749,
+    "displays": {
+     "a": 1752
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 1868,
+    "displays": {
+     "a": 1870
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 1976,
+    "displays": {
+     "a": 1978
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 2089,
+    "displays": {
+     "a": 2092
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 2213,
+    "displays": {
+     "a": 2216
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 2320,
+    "displays": {
+     "a": 2322
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 2442,
+    "displays": {
+     "a": 2444
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 2554,
+    "displays": {
+     "a": 2556
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 2666,
+    "displays": {
+     "a": 2668
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 2789,
+    "displays": {
+     "a": 2792
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 2897,
+    "displays": {
+     "a": 2900
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 3008,
+    "displays": {
+     "a": 3010
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 3137,
+    "displays": {
+     "a": 3140
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 3264,
+    "displays": {
+     "a": 3266
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 3368,
+    "displays": {
+     "a": 3370
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 3485,
+    "displays": {
+     "a": 3488
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 3597,
+    "displays": {
+     "a": 3600
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 3718,
+    "displays": {
+     "a": 3719
+    },
+    "accept": {
+     "a": [
+      3719,
+      3720
+     ]
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 3830,
+    "displays": {
+     "a": 3832
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 3947,
+    "displays": {
+     "a": 3948
+    },
+    "accept": {
+     "a": [
+      3948,
+      3949
+     ]
+    }
+   },
+   {
+    "polarity": "rising",
+    "original": 4049,
+    "displays": {
+     "a": 4052
+    }
+   }
+  ]
+ },
+ "frame_count": 4245,
+ "frame_size": [
+  1920,
+  1080
+ ]
+}

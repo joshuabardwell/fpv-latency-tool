@@ -4,6 +4,11 @@ table of pairs with its Exclude checkboxes, and the Clear All / Show Excluded /
 Exclude Flagged buttons. MainWindow builds two, one for rising pairs and one
 for falling.
 
+A "pair" here is a core.analysis.Measurement: one flash. A flash with no
+confident reading still has a row, showing a dash for its Display frame and "no
+reading" for its latency; it cannot be excluded because it is already left out
+of the summary.
+
 A panel owns its widgets, its exclusion set and its Show Excluded flag. It does
 not know which direction it shows or where pairs come from: it is given a
 `pairs_source` callable returning `(pairs, fps)` and reads it whenever it has to
@@ -13,8 +18,8 @@ to the graph, the quality banner, CSV export and the playhead highlight's
 choice of row.
 
 Exclusions are positions in the current pair list (source-model row == pair
-index; the proxy only filters, never reorders). They have no identity across a
-redetect.
+index; the proxy only filters, never reorders). MainWindow drops them when the
+list of flashes itself changes.
 
 Two reentrancy rules, both from DESIGN.md ("Results"):
 
@@ -45,35 +50,38 @@ from PyQt6.QtWidgets import (
 from ui import palette
 from ui.warning_text import warning_tooltip
 
-# Two-line headers: the frame columns report first-pixel, not the internal
-# steepest-step anchor, and "Original Frame" gave no hint which.
+# Two-line headers: the frame columns report the first frame that shows the
+# change, and "Original Frame" gave no hint which frame that was.
 COL_ORIG_FIRST = "Original\n1st Pixel"
 COL_DISP_FIRST = "Display\n1st Pixel"
 
-# Latency-in-frames is not in the table: with three metrics it would triple the
-# width for a number nobody reads once ms is present, and the average is a
-# half-frame value that reads badly as an integer. All three still go to the
-# CSV in frames.
+# First-pixel latency is the only metric reported. Full-frame needs the whole
+# frame inside the Display ROI and varies with the display's frame rate, so it
+# and the average built on it were removed. Latency in frames goes to the CSV
+# only.
 # ✎ sits beside ⚠ rather than replacing it: they answer different questions
 # ("did a person place this" vs "does the signal look trustworthy") and a pair
 # can carry both.
 RESULT_COLUMNS = [
     "Exclude", "⚠", "✎", COL_ORIG_FIRST, COL_DISP_FIRST,
-    "First (ms)", "Avg (ms)", "Full (ms)",
+    "First (ms)",
 ]
 EXCLUDE_COL = RESULT_COLUMNS.index("Exclude")
 WARN_COL = RESULT_COLUMNS.index("⚠")
 MANUAL_COL = RESULT_COLUMNS.index("✎")
 ORIG_FRAME_COL = RESULT_COLUMNS.index(COL_ORIG_FIRST)
 
-# The three reported metrics, in the order they appear in the summary table.
-# Each entry is (row label, name of the LatencyPair method taking fps and
-# returning ms).
+# The reported metrics, in the order they appear in the summary table. Each
+# entry is (row label, name of the Measurement method taking fps and returning
+# ms).
 SUMMARY_METRICS = [
     ("First pixel", "first_delta_ms"),
-    ("Average", "avg_delta_ms"),
-    ("Full frame", "full_delta_ms"),
 ]
+
+# What a flash with no confident reading shows in place of a Display frame
+# and of a latency.
+NO_FRAME_TEXT = "—"
+NO_READING_TEXT = "no reading"
 
 _HIGHLIGHT = QColor(255, 255, 255, 40)
 
@@ -109,18 +117,21 @@ def populate_results_model(
     model.setRowCount(0)
     for idx, p in enumerate(pairs):
         exclude_item = QStandardItem()
-        exclude_item.setCheckable(True)
-        exclude_item.setCheckState(
-            Qt.CheckState.Checked if idx in excluded else Qt.CheckState.Unchecked)
+        # A flash with no reading is not in the statistics, so there is
+        # nothing to exclude it from: its cell has no checkbox.
+        exclude_item.setCheckable(p.has_reading)
+        if p.has_reading:
+            exclude_item.setCheckState(
+                Qt.CheckState.Checked if idx in excluded else Qt.CheckState.Unchecked)
         exclude_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
         warnings = p.quality_warnings()
         warn_item = QStandardItem("⚠" if warnings else "")
         warn_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         if warnings:
-            # Explain what was seen, not which check fired — "unsteady-level"
-            # names the code, not the problem.
-            warn_item.setToolTip(warning_tooltip(warnings))
+            # Explain what was seen, not which check fired: the slug names
+            # the code, not the problem.
+            warn_item.setToolTip(warning_tooltip(warnings, p.warning_details()))
             warn_item.setForeground(QBrush(QColor(*palette.WARNING)))
 
         manual_ends = p.manual_ends()
@@ -139,15 +150,16 @@ def populate_results_model(
             warn_item,
             manual_item,
             QStandardItem(str(p.orig_first_frame())),
-            QStandardItem(str(p.disp_first_frame())),
-            QStandardItem(f"{p.first_delta_ms(fps):.1f}"),
-            QStandardItem(f"{p.avg_delta_ms(fps):.1f}"),
-            QStandardItem(f"{p.full_delta_ms(fps):.1f}"),
+            QStandardItem(
+                str(p.disp_first_frame()) if p.has_reading else NO_FRAME_TEXT),
+            QStandardItem(
+                f"{p.first_delta_ms(fps):.1f}" if p.has_reading else NO_READING_TEXT),
         ])
 
 
 def populate_summary_model(model: QStandardItemModel, pairs: list, fps: float) -> None:
-    """Fill the Mean/Min/Max/Median rows from `pairs` (the included ones)."""
+    """Fill the Mean/Min/Max/Median rows from `pairs`: the included ones,
+    every one of them with a reading."""
     for row, (label, accessor) in enumerate(SUMMARY_METRICS):
         model.setItem(row, 0, QStandardItem(label))
         if not pairs:
@@ -308,7 +320,10 @@ class ResultsPanel(QWidget):
     # -------------------------------------------------------------- internal
 
     def _refresh_summary(self, pairs: list, fps: float) -> None:
-        included = [p for i, p in enumerate(pairs) if i not in self.excluded]
+        included = [
+            p for i, p in enumerate(pairs)
+            if i not in self.excluded and p.has_reading
+        ]
         populate_summary_model(self.summary_model, included, fps)
 
     def _sync_controls(self, pairs: list) -> None:
@@ -327,12 +342,18 @@ class ResultsPanel(QWidget):
         # Enabled by there being something left to exclude, not by there being
         # something already excluded — unlike the two buttons above.
         self.exclude_flagged_btn.setEnabled(
-            any(i not in self.excluded and not p.is_clean()
+            any(i not in self.excluded and self._excludable_flagged(p)
                 for i, p in enumerate(pairs))
         )
 
+    @staticmethod
+    def _excludable_flagged(pair) -> bool:
+        """A flagged pair Exclude Flagged acts on. One with no reading is
+        flagged too, but is already out of the summary and has no checkbox."""
+        return pair.has_reading and not pair.is_clean()
+
     def _on_item_changed(self, item: QStandardItem) -> None:
-        if item.column() != EXCLUDE_COL:
+        if item.column() != EXCLUDE_COL or not item.isCheckable():
             return
         idx = item.row()
         if item.checkState() == Qt.CheckState.Checked:
@@ -358,7 +379,8 @@ class ResultsPanel(QWidget):
         silently dropping data from a measurement would be worse than reporting
         it with a warning attached."""
         pairs, _ = self._pairs_source()
-        self.excluded.update(i for i, p in enumerate(pairs) if not p.is_clean())
+        self.excluded.update(
+            i for i, p in enumerate(pairs) if self._excludable_flagged(p))
         self.refresh_requested.emit()
 
     def _on_row_clicked(self, index) -> None:

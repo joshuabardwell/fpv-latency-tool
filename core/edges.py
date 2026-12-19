@@ -1,6 +1,9 @@
 """
 Transition edge characterization: how far does a located transition extend?
 
+This is part of the 0.2.x detector. The app no longer uses it; it is kept for
+`scripts/reference_score.py --detector v0` only.
+
 Pure NumPy, no Qt — usable from the GUI and from tests alike.
 
 `core.detection` answers *which* transitions exist, returning the frame of
@@ -95,6 +98,10 @@ W_LOW_SNR = "low-snr"
 W_AMBIGUOUS_EDGE = "ambiguous-edge"
 W_SLOW_RAMP = "slow-ramp"
 W_UNSTEADY_LEVEL = "unsteady-level"
+# Not a property of one transition and never set by this module: a frame was
+# dropped between the two first-pixel frames of a pair (core.timing finds the
+# gaps and defines the slug, core.latency.flag_dropped_frames marks the pairs).
+from core.timing import W_DROPPED_FRAME  # noqa: E402,F401
 
 
 @dataclass(frozen=True)

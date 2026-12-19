@@ -1,0 +1,232 @@
+{
+  "format": 2,
+  "fps": 120.0,
+  "range": [
+    7,
+    489
+  ],
+  "original": {
+    "roi": [
+      730,
+      360,
+      120,
+      200
+    ]
+  },
+  "displays": {
+    "a": {
+      "roi": [
+        300,
+        1056,
+        120,
+        120
+      ]
+    }
+  },
+  "truth": {
+    "status": "Rising edges only (the source ROI going dark to bright). Every flash labelled by eye on enlarged frames. Not yet confirmed by a second person. On most flashes the old dark stripe at the corner of the ROI starts to lighten one or two frames before the new dark stripe appears; the label is that first lightening and `accept` runs through the frame the new stripe appears. Where the first lightening is too slight to be sure of, the label is the first certain frame and `accept` starts a frame earlier.",
+    "polarities": [
+      "rising"
+    ],
+    "edges": [
+      {
+        "polarity": "rising",
+        "original": 19,
+        "displays": {
+          "a": 25
+        },
+        "accept": {
+          "a": [
+            25,
+            26
+          ]
+        }
+      },
+      {
+        "polarity": "rising",
+        "original": 49,
+        "displays": {
+          "a": 56
+        }
+      },
+      {
+        "polarity": "rising",
+        "original": 79,
+        "displays": {
+          "a": 86
+        }
+      },
+      {
+        "polarity": "rising",
+        "original": 109,
+        "displays": {
+          "a": 116
+        }
+      },
+      {
+        "polarity": "rising",
+        "original": 140,
+        "displays": {
+          "a": 146
+        },
+        "accept": {
+          "a": [
+            146,
+            147
+          ]
+        }
+      },
+      {
+        "polarity": "rising",
+        "original": 169,
+        "displays": {
+          "a": 177
+        },
+        "accept": {
+          "a": [
+            176,
+            177
+          ]
+        }
+      },
+      {
+        "polarity": "rising",
+        "original": 199,
+        "displays": {
+          "a": 207
+        },
+        "accept": {
+          "a": [
+            206,
+            207
+          ]
+        }
+      },
+      {
+        "polarity": "rising",
+        "original": 229,
+        "displays": {
+          "a": 235
+        },
+        "accept": {
+          "a": [
+            235,
+            237
+          ]
+        }
+      },
+      {
+        "polarity": "rising",
+        "original": 259,
+        "displays": {
+          "a": 265
+        },
+        "accept": {
+          "a": [
+            265,
+            267
+          ]
+        }
+      },
+      {
+        "polarity": "rising",
+        "original": 289,
+        "displays": {
+          "a": 298
+        },
+        "accept": {
+          "a": [
+            296,
+            298
+          ]
+        }
+      },
+      {
+        "polarity": "rising",
+        "original": 319,
+        "displays": {
+          "a": 325
+        },
+        "accept": {
+          "a": [
+            325,
+            327
+          ]
+        }
+      },
+      {
+        "polarity": "rising",
+        "original": 349,
+        "displays": {
+          "a": 355
+        },
+        "accept": {
+          "a": [
+            355,
+            357
+          ]
+        }
+      },
+      {
+        "polarity": "rising",
+        "original": 379,
+        "displays": {
+          "a": 385
+        },
+        "accept": {
+          "a": [
+            385,
+            387
+          ]
+        }
+      },
+      {
+        "polarity": "rising",
+        "original": 409,
+        "displays": {
+          "a": 415
+        },
+        "accept": {
+          "a": [
+            415,
+            418
+          ]
+        }
+      },
+      {
+        "polarity": "rising",
+        "original": 439,
+        "displays": {
+          "a": 445
+        },
+        "accept": {
+          "a": [
+            445,
+            447
+          ]
+        }
+      },
+      {
+        "polarity": "rising",
+        "original": 469,
+        "displays": {
+          "a": 475
+        },
+        "accept": {
+          "a": [
+            475,
+            477
+          ]
+        }
+      }
+    ]
+  },
+  "frame_count": 506,
+  "frame_size": [
+    1080,
+    1920
+  ],
+  "track": {
+    "anchor": 0
+  }
+}

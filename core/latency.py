@@ -1,6 +1,13 @@
+"""Pairing of the two ROIs' transitions into latency measurements.
+
+This is part of the 0.2.x detector. The app no longer uses it; it is kept for
+`scripts/reference_score.py --detector v0` only.
+"""
+
 from dataclasses import dataclass
 
-from core.edges import TransitionEdge
+from core.edges import TransitionEdge, W_DROPPED_FRAME
+from core.timing import spans_dropped_frame
 
 
 @dataclass
@@ -13,67 +20,38 @@ class LatencyPair:
     # "rising") — keeps working everywhere it already appears.
     orig_edge: TransitionEdge | None = None
     disp_edge: TransitionEdge | None = None
+    # Warnings about the span between the two ends rather than about either
+    # end (see flag_dropped_frames). They take no part in any delta.
+    span_warnings: tuple[str, ...] = ()
 
     def delta_frames(self) -> int:
         """Anchor to anchor: the steepest-step difference, which is what
-        pairing keys on. Deliberately unchanged and still an int — the three
-        reported metrics below are what the UI shows."""
+        pairing keys on. Deliberately unchanged and still an int — the first-pixel
+        latency below is what the UI shows."""
         return self.disp_frame - self.orig_frame
 
     def delta_ms(self, fps: float) -> float:
         return self.delta_frames() / fps * 1000.0
 
-    # --- the three reported metrics ---------------------------------------
-    # First-pixel and full-frame both measure FROM the source's own first-light
-    # frame — not each end's own matching point. Comparing full-frame against
-    # the source's own full_frame depended on that measurement being
-    # trustworthy, and it wasn't always: two edges each individually measured
-    # with first_frame <= full_frame give no guarantee about the relationship
-    # between one edge's full_frame and the other's, so a source whose own
-    # settling was slower or noisier than the display's could make full-frame
-    # latency read BELOW first-pixel latency for the same pair — physically
-    # backwards, since the display can't finish showing a change earlier than
-    # its own reported first-light delay would suggest. Sharing one zero point
-    # ties `full_delta - first_delta` to exactly the DISPLAY's own ramp length
-    # (`disp.full_frame - disp.first_frame`), which is >= 0 by construction, so
-    # full-frame latency can never again read below first-pixel latency.
+    # --- the reported metric ----------------------------------------------
+    # First-pixel latency is the only one. Full-frame latency (display
+    # fully-lit minus source first-light) and the average of the two were
+    # reported through 0.2.x and then removed: full-frame is only meaningful
+    # when the whole frame is inside the Display ROI, and it varies with the
+    # display's frame rate.
     #
-    # Where either end could not be characterized, all three fall back to the
-    # anchor delta rather than reporting nothing: a transition at the very edge
-    # of the analysis range still deserves a usable row.
-
-    def _edge_delta(self, orig_attr: str, disp_attr: str) -> float | None:
-        if self.orig_edge is None or self.disp_edge is None:
-            return None
-        return float(getattr(self.disp_edge, disp_attr) - getattr(self.orig_edge, orig_attr))
+    # Where either end could not be characterized it falls back to the anchor
+    # delta rather than reporting nothing: a transition at the very edge of the
+    # analysis range still deserves a usable row.
 
     def first_delta_frames(self) -> float:
         """Display first-light minus source first-light."""
-        delta = self._edge_delta("first_frame", "first_frame")
-        return float(self.delta_frames()) if delta is None else delta
-
-    def full_delta_frames(self) -> float:
-        """Display fully-lit minus source first-light — the same zero point as
-        first-pixel latency, not the source's own fully-lit frame. That's what
-        guarantees this can never read below first_delta_frames(): the gap
-        between the two is exactly the display's own ramp length, never
-        negative."""
-        delta = self._edge_delta("first_frame", "full_frame")
-        return float(self.delta_frames()) if delta is None else delta
-
-    def avg_delta_frames(self) -> float:
-        """Mean of the two. Commonly a half-frame value, which is a genuine
-        gain in resolution rather than a rounding artifact."""
-        return (self.first_delta_frames() + self.full_delta_frames()) / 2.0
+        if self.orig_edge is None or self.disp_edge is None:
+            return float(self.delta_frames())
+        return float(self.disp_edge.first_frame - self.orig_edge.first_frame)
 
     def first_delta_ms(self, fps: float) -> float:
         return self.first_delta_frames() / fps * 1000.0
-
-    def full_delta_ms(self, fps: float) -> float:
-        return self.full_delta_frames() / fps * 1000.0
-
-    def avg_delta_ms(self, fps: float) -> float:
-        return self.avg_delta_frames() / fps * 1000.0
 
     def orig_first_frame(self) -> int:
         """The frame the source first shows any light — the frame the UI
@@ -81,8 +59,8 @@ class LatencyPair:
         be characterized, matching the delta accessors above.
 
         The anchor (`orig_frame`) is the steepest single-frame step and is an
-        internal matching detail: it is not drawn on the graph and is not one
-        of the three reported metrics."""
+        internal matching detail: it is not drawn on the graph and is not the
+        reported metric."""
         return self.orig_edge.first_frame if self.orig_edge else self.orig_frame
 
     def disp_first_frame(self) -> int:
@@ -92,9 +70,9 @@ class LatencyPair:
     # --- quality ----------------------------------------------------------
 
     def quality_warnings(self) -> tuple[str, ...]:
-        """Both ends' quality flags, deduplicated, source end first. A pair is
-        only as trustworthy as its worse end, so these are unioned rather than
-        reported separately."""
+        """Both ends' quality flags, deduplicated, source end first, then the
+        warnings about the span between them. A pair is only as trustworthy as
+        its worse end, so these are unioned rather than reported separately."""
         seen: list[str] = []
         for edge in (self.orig_edge, self.disp_edge):
             if edge is None:
@@ -102,6 +80,9 @@ class LatencyPair:
             for warning in edge.warnings:
                 if warning not in seen:
                     seen.append(warning)
+        for warning in self.span_warnings:
+            if warning not in seen:
+                seen.append(warning)
         return tuple(seen)
 
     def is_clean(self) -> bool:
@@ -136,6 +117,23 @@ def default_max_latency_frames(orig_period_frames: float | None) -> int:
     if orig_period_frames is None:
         return 0
     return round(DEFAULT_MAX_LATENCY_FRACTION * orig_period_frames)
+
+
+def flag_dropped_frames(pairs: list[LatencyPair], dropped_gaps) -> None:
+    """Mark each pair whose span, Original first-pixel frame to Display
+    first-pixel frame, contains a dropped-frame gap (core.timing). The frames
+    and the latency are left exactly as they were: with a frame missing from
+    the file, frames x frame time is shorter than the time that passed, and
+    the warning says so instead of correcting it.
+
+    `dropped_gaps` holds absolute frame indices, gap i lying between frames i
+    and i + 1. Sets every pair's span_warnings, so calling it again with
+    different gaps replaces the earlier result."""
+    gaps = tuple(dropped_gaps)
+    for pair in pairs:
+        spans = bool(gaps) and spans_dropped_frame(
+            pair.orig_first_frame(), pair.disp_first_frame(), gaps)
+        pair.span_warnings = (W_DROPPED_FRAME,) if spans else ()
 
 
 def pair_transitions(

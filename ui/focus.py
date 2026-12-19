@@ -5,7 +5,7 @@ are written down; DESIGN.md ("Keyboard focus") summarises them.
 Why there are rules at all
 --------------------------
 Every navigation and editing key (arrows, Up/Down transition walk, PgUp/PgDn,
-Home/End, I/O/M, Space, Delete, Esc, Shift+arrows) is handled in
+Home/End, I/O/M/P, Space, Delete, Esc, Shift+arrows) is handled in
 MainWindow.keyPressEvent. Qt delivers a key press to the focus widget first
 and only passes it up the parent chain if that widget ignores it, so the main
 window sees a key only when no child holds focus, or the child that does
