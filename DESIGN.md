@@ -437,6 +437,18 @@ Limits:
 
 ### Tracking in the app
 
+**Switched off.** `ui.cli.TRACKING_ENABLED` is False. The checkbox is hidden,
+so it is never ticked and every analysis runs with `track=False`.
+`--track` and the two drawing-frame flags still parse (help suppressed), and
+`MainWindow._apply_settings` drops a request to track from a command line or
+a settings file with a warning. Everything below is what happens with the
+switch on; the tests in `tests/test_main_window.py` that need it on use the
+`tracking_enabled` fixture. Turned off because the tracker marks a goggle
+screen lost while it is dark, and detector v1 then reads the first lit frames
+against frames from before the previous transition (its reference and band
+tests skip lost frames), which on the Visor G3 clip read every rising flash
+1 to 4 frames late.
+
 Track ROIs is a checkbox in the ROI Selection group, off by default. Off, the
 extraction is the loop it always was and the series, the measurements and the
 CSV are bit for bit what they were before the checkbox existed
